@@ -1,9 +1,10 @@
 //! Pure-Rust media domain core for SnipMux: timestamps, container indexing,
-//! lossless cut lists, Smart Cut planning, silence detection, and audio waveforms.
+//! lossless cut lists, Smart Cut planning, silence detection, subtitles, and waveforms.
 
 pub mod container;
 pub mod probe;
 pub mod silence;
+pub mod subtitle;
 pub mod time;
 pub mod timeline;
 pub mod waveform;
@@ -11,6 +12,10 @@ pub mod waveform;
 pub use container::{ContainerError, probe_fast};
 pub use probe::{Chapter, ColorSpace, KeyframeIndex, MediaInfo, ProbeSource, TrackInfo, TrackKind};
 pub use silence::{SilenceConfig, detect_silences_from_pyramid, non_silent_ranges};
+pub use subtitle::{
+    SubtitleCue, SubtitleError, SubtitleFormat, SubtitleIssue, SubtitleIssueKind,
+    SubtitleLintConfig, SubtitleTrack,
+};
 pub use time::{TimeParseError, TimeRange, TimestampUs, US_PER_MS, US_PER_SEC};
 pub use timeline::{
     CutList, CutMode, EffectiveSegment, ProjectFile, Segment, SmartCutPlan, SnapMode,

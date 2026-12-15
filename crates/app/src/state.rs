@@ -231,6 +231,7 @@ impl AppState {
                         export_container: Some(self.export_container.clone()),
                         selected_streams: sess.selected_streams.iter().copied().collect(),
                         cut_list: sess.cut_list.clone(),
+                        subtitles: None,
                     };
                     match project.to_json_pretty() {
                         Ok(json) => match std::fs::write(&dest, json) {

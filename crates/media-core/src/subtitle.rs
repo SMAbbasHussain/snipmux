@@ -1,0 +1,1060 @@
+use crate::time::{TimeRange, TimestampUs};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use thiserror::Error;
+
+const MAX_SUBTITLE_UNDO: usize = 200;
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum SubtitleError {
+    #[error("subtitle cue {0} not found")]
+    CueNotFound(u64),
+    #[error("invalid cue timing: start ({start}) must be strictly less than end ({end})")]
+    InvalidTiming {
+        start: TimestampUs,
+        end: TimestampUs,
+    },
+    #[error("failed to parse subtitle file: {0}")]
+    Parse(String),
+    #[error("cannot split cue {0} at {1}: split point must fall strictly inside the cue")]
+    InvalidSplitPoint(u64, TimestampUs),
+    #[error("no next cue available to merge with cue {0}")]
+    NoNextCueToMerge(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SubtitleFormat {
+    #[default]
+    Srt,
+    Vtt,
+    Ass,
+}
+
+impl SubtitleFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Srt => "srt",
+            Self::Vtt => "vtt",
+            Self::Ass => "ass",
+        }
+    }
+
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+        match ext.as_str() {
+            "srt" => Some(Self::Srt),
+            "vtt" => Some(Self::Vtt),
+            "ass" | "ssa" => Some(Self::Ass),
+            _ => None,
+        }
+    }
+
+    pub fn detect(content: &str, path: Option<&Path>) -> Self {
+        if let Some(p) = path
+            && let Some(fmt) = Self::from_path(p)
+        {
+            return fmt;
+        }
+        let cleaned = content.trim_start_matches('\u{FEFF}').trim_start();
+        if cleaned.starts_with("WEBVTT") {
+            Self::Vtt
+        } else if cleaned.contains("[Script Info]") || cleaned.contains("[Events]") {
+            Self::Ass
+        } else {
+            Self::Srt
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubtitleCue {
+    pub id: u64,
+    pub start: TimestampUs,
+    pub end: TimestampUs,
+    pub text: String,
+    #[serde(default)]
+    pub style: Option<String>,
+}
+
+impl SubtitleCue {
+    pub const fn duration(&self) -> TimestampUs {
+        TimestampUs(self.end.0.saturating_sub(self.start.0))
+    }
+
+    /// Visible character count ignoring HTML (`<i>`) and ASS override (`{\an8}`) tags and newlines.
+    pub fn visible_char_count(&self) -> usize {
+        strip_markup_tags(&self.text)
+            .chars()
+            .filter(|c| *c != '\n' && *c != '\r')
+            .count()
+    }
+
+    /// Characters per second (CPS) reading speed metric.
+    pub fn cps(&self) -> f32 {
+        let secs = self.duration().as_secs_f64();
+        if secs <= 0.001 {
+            return f32::INFINITY;
+        }
+        (self.visible_char_count() as f64 / secs) as f32
+    }
+
+    pub fn line_count(&self) -> usize {
+        if self.text.trim().is_empty() {
+            0
+        } else {
+            self.text.lines().count()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SubtitleLintConfig {
+    pub max_cps: f32,
+    pub min_duration: TimestampUs,
+    pub max_duration: TimestampUs,
+    pub max_lines: usize,
+}
+
+impl Default for SubtitleLintConfig {
+    fn default() -> Self {
+        Self {
+            max_cps: 20.0,
+            min_duration: TimestampUs::from_millis(500),
+            max_duration: TimestampUs::from_millis(7_000),
+            max_lines: 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SubtitleIssueKind {
+    InvalidTiming,
+    EmptyText,
+    Overlap { next_cue_id: u64, overlap_us: i64 },
+    HighCps { cps: f32 },
+    TooShort { duration: TimestampUs },
+    TooLong { duration: TimestampUs },
+    TooManyLines { lines: usize },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubtitleIssue {
+    pub cue_id: u64,
+    pub kind: SubtitleIssueKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SubtitleSnapshot {
+    cues: Vec<SubtitleCue>,
+    active_cue_id: Option<u64>,
+    next_id: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SubtitleTrack {
+    pub format: SubtitleFormat,
+    pub title: Option<String>,
+    pub language: Option<String>,
+    cues: Vec<SubtitleCue>,
+    active_cue_id: Option<u64>,
+    next_id: u64,
+    #[serde(skip)]
+    undo_stack: Vec<SubtitleSnapshot>,
+    #[serde(skip)]
+    redo_stack: Vec<SubtitleSnapshot>,
+}
+
+impl SubtitleTrack {
+    pub fn new(format: SubtitleFormat) -> Self {
+        Self {
+            format,
+            title: None,
+            language: None,
+            cues: Vec::new(),
+            active_cue_id: None,
+            next_id: 1,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        }
+    }
+
+    pub fn cues(&self) -> &[SubtitleCue] {
+        &self.cues
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cues.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.cues.len()
+    }
+
+    pub fn active_cue_id(&self) -> Option<u64> {
+        self.active_cue_id
+    }
+
+    pub fn active_cue(&self) -> Option<&SubtitleCue> {
+        let id = self.active_cue_id?;
+        self.cues.iter().find(|c| c.id == id)
+    }
+
+    pub fn set_active_cue(&mut self, id: Option<u64>) {
+        self.active_cue_id = id;
+    }
+
+    /// Returns all cues visible at `playhead` (used by the live GPU video caption overlay).
+    pub fn active_cues_at(&self, playhead: TimestampUs) -> Vec<&SubtitleCue> {
+        self.cues
+            .iter()
+            .filter(|c| c.start <= playhead && playhead < c.end)
+            .collect()
+    }
+
+    fn snapshot(&self) -> SubtitleSnapshot {
+        SubtitleSnapshot {
+            cues: self.cues.clone(),
+            active_cue_id: self.active_cue_id,
+            next_id: self.next_id,
+        }
+    }
+
+    fn push_undo(&mut self) {
+        if self.undo_stack.len() >= MAX_SUBTITLE_UNDO {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(self.snapshot());
+        self.redo_stack.clear();
+    }
+
+    fn restore(&mut self, snap: SubtitleSnapshot) {
+        self.cues = snap.cues;
+        self.active_cue_id = snap.active_cue_id;
+        self.next_id = snap.next_id;
+    }
+
+    pub fn undo(&mut self) -> bool {
+        if let Some(prev) = self.undo_stack.pop() {
+            let cur = self.snapshot();
+            self.redo_stack.push(cur);
+            self.restore(prev);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn redo(&mut self) -> bool {
+        if let Some(next) = self.redo_stack.pop() {
+            let cur = self.snapshot();
+            self.undo_stack.push(cur);
+            self.restore(next);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    fn sort_cues(&mut self) {
+        self.cues.sort_by_key(|c| (c.start, c.end, c.id));
+    }
+
+    pub fn add_cue(
+        &mut self,
+        start: TimestampUs,
+        end: TimestampUs,
+        text: impl Into<String>,
+    ) -> Result<u64, SubtitleError> {
+        let s = TimestampUs(start.0.max(0));
+        let e = TimestampUs(end.0.max(0));
+        if e <= s {
+            return Err(SubtitleError::InvalidTiming { start: s, end: e });
+        }
+        self.push_undo();
+        let id = self.next_id;
+        self.next_id += 1;
+        self.cues.push(SubtitleCue {
+            id,
+            start: s,
+            end: e,
+            text: text.into(),
+            style: None,
+        });
+        self.sort_cues();
+        self.active_cue_id = Some(id);
+        Ok(id)
+    }
+
+    pub fn update_cue_text(
+        &mut self,
+        cue_id: u64,
+        text: impl Into<String>,
+    ) -> Result<(), SubtitleError> {
+        let idx = self
+            .cues
+            .iter()
+            .position(|c| c.id == cue_id)
+            .ok_or(SubtitleError::CueNotFound(cue_id))?;
+        let new_text = text.into();
+        if self.cues[idx].text == new_text {
+            return Ok(());
+        }
+        self.push_undo();
+        self.cues[idx].text = new_text;
+        Ok(())
+    }
+
+    pub fn set_cue_timing(
+        &mut self,
+        cue_id: u64,
+        start: TimestampUs,
+        end: TimestampUs,
+    ) -> Result<(), SubtitleError> {
+        let s = TimestampUs(start.0.max(0));
+        let e = TimestampUs(end.0.max(0));
+        if e <= s {
+            return Err(SubtitleError::InvalidTiming { start: s, end: e });
+        }
+        let idx = self
+            .cues
+            .iter()
+            .position(|c| c.id == cue_id)
+            .ok_or(SubtitleError::CueNotFound(cue_id))?;
+        if self.cues[idx].start == s && self.cues[idx].end == e {
+            return Ok(());
+        }
+        self.push_undo();
+        self.cues[idx].start = s;
+        self.cues[idx].end = e;
+        self.sort_cues();
+        Ok(())
+    }
+
+    pub fn delete_cue(&mut self, cue_id: u64) -> Result<(), SubtitleError> {
+        let idx = self
+            .cues
+            .iter()
+            .position(|c| c.id == cue_id)
+            .ok_or(SubtitleError::CueNotFound(cue_id))?;
+        self.push_undo();
+        self.cues.remove(idx);
+        if self.active_cue_id == Some(cue_id) {
+            self.active_cue_id = self
+                .cues
+                .get(idx.min(self.cues.len().saturating_sub(1)))
+                .map(|c| c.id);
+        }
+        Ok(())
+    }
+
+    /// Splits a cue at `split_at`, dividing its text near the midpoint word boundary.
+    pub fn split_cue_at(
+        &mut self,
+        cue_id: u64,
+        split_at: TimestampUs,
+    ) -> Result<u64, SubtitleError> {
+        let idx = self
+            .cues
+            .iter()
+            .position(|c| c.id == cue_id)
+            .ok_or(SubtitleError::CueNotFound(cue_id))?;
+        let cue = &self.cues[idx];
+        if split_at <= cue.start || split_at >= cue.end {
+            return Err(SubtitleError::InvalidSplitPoint(cue_id, split_at));
+        }
+
+        let (left_text, right_text) = split_text_near_middle(&cue.text);
+        let orig_end = cue.end;
+        let orig_style = cue.style.clone();
+
+        self.push_undo();
+        let new_id = self.next_id;
+        self.next_id += 1;
+
+        self.cues[idx].end = split_at;
+        self.cues[idx].text = left_text;
+        self.cues.insert(
+            idx + 1,
+            SubtitleCue {
+                id: new_id,
+                start: split_at,
+                end: orig_end,
+                text: right_text,
+                style: orig_style,
+            },
+        );
+        self.active_cue_id = Some(new_id);
+        Ok(new_id)
+    }
+
+    /// Merges `cue_id` with the immediately following cue.
+    pub fn merge_with_next(&mut self, cue_id: u64) -> Result<(), SubtitleError> {
+        let idx = self
+            .cues
+            .iter()
+            .position(|c| c.id == cue_id)
+            .ok_or(SubtitleError::CueNotFound(cue_id))?;
+        if idx + 1 >= self.cues.len() {
+            return Err(SubtitleError::NoNextCueToMerge(cue_id));
+        }
+        self.push_undo();
+        let next = self.cues.remove(idx + 1);
+        let cur = &mut self.cues[idx];
+        cur.end = cur.end.max(next.end);
+        if !next.text.trim().is_empty() {
+            if cur.text.trim().is_empty() {
+                cur.text = next.text;
+            } else {
+                cur.text = format!("{}\n{}", cur.text.trim_end(), next.text.trim_start());
+            }
+        }
+        Ok(())
+    }
+
+    /// Shifts every cue by `delta_us` (clamping cue starts to `>= 0` while preserving duration where possible).
+    pub fn shift_all(&mut self, delta_us: i64) {
+        if delta_us == 0 || self.cues.is_empty() {
+            return;
+        }
+        self.push_undo();
+        for cue in &mut self.cues {
+            let dur = cue.duration().0.max(1_000);
+            let new_start = cue.start.0.saturating_add(delta_us).max(0);
+            let new_end = cue
+                .end
+                .0
+                .saturating_add(delta_us)
+                .max(new_start.saturating_add(dur.min(100_000)));
+            cue.start = TimestampUs(new_start);
+            cue.end = TimestampUs(new_end);
+        }
+        self.sort_cues();
+    }
+
+    /// Automatically trims overlapping cue end times cleanly in a single undoable operation.
+    pub fn fix_overlaps(&mut self) -> usize {
+        if self.cues.len() < 2 {
+            return 0;
+        }
+        let mut sorted = self.cues.clone();
+        sorted.sort_by_key(|c| (c.start, c.end, c.id));
+        let mut fixed = 0usize;
+        for i in 0..sorted.len() - 1 {
+            let next_start = sorted[i + 1].start;
+            if sorted[i].end > next_start {
+                let target_end = TimestampUs(next_start.0.max(sorted[i].start.0 + 1_000));
+                if sorted[i].end != target_end {
+                    sorted[i].end = target_end;
+                    fixed += 1;
+                }
+            }
+        }
+        if fixed > 0 {
+            self.push_undo();
+            self.cues = sorted;
+        }
+        fixed
+    }
+
+    /// Runs the CPS, overlap, duration, and line-count subtitle linter.
+    pub fn lint(&self, cfg: SubtitleLintConfig) -> Vec<SubtitleIssue> {
+        let mut issues = Vec::new();
+        for (i, cue) in self.cues.iter().enumerate() {
+            if cue.end <= cue.start {
+                issues.push(SubtitleIssue {
+                    cue_id: cue.id,
+                    kind: SubtitleIssueKind::InvalidTiming,
+                });
+                continue;
+            }
+            if cue.text.trim().is_empty() {
+                issues.push(SubtitleIssue {
+                    cue_id: cue.id,
+                    kind: SubtitleIssueKind::EmptyText,
+                });
+            }
+            let dur = cue.duration();
+            if dur < cfg.min_duration {
+                issues.push(SubtitleIssue {
+                    cue_id: cue.id,
+                    kind: SubtitleIssueKind::TooShort { duration: dur },
+                });
+            }
+            if dur > cfg.max_duration {
+                issues.push(SubtitleIssue {
+                    cue_id: cue.id,
+                    kind: SubtitleIssueKind::TooLong { duration: dur },
+                });
+            }
+            let cps = cue.cps();
+            if cps > cfg.max_cps {
+                issues.push(SubtitleIssue {
+                    cue_id: cue.id,
+                    kind: SubtitleIssueKind::HighCps { cps },
+                });
+            }
+            let lines = cue.line_count();
+            if lines > cfg.max_lines {
+                issues.push(SubtitleIssue {
+                    cue_id: cue.id,
+                    kind: SubtitleIssueKind::TooManyLines { lines },
+                });
+            }
+            if let Some(next) = self.cues.get(i + 1)
+                && cue.end > next.start
+            {
+                issues.push(SubtitleIssue {
+                    cue_id: cue.id,
+                    kind: SubtitleIssueKind::Overlap {
+                        next_cue_id: next.id,
+                        overlap_us: cue.end.0.saturating_sub(next.start.0),
+                    },
+                });
+            }
+        }
+        issues
+    }
+
+    /// Remaps and clips cues to match exported cut segments:
+    /// - `merge == true`: returns a single `SubtitleTrack` shifted onto the contiguous merged timeline.
+    /// - `merge == false`: returns one 0-based `SubtitleTrack` per segment (for Separate clip exports).
+    pub fn remap_for_ranges(&self, ranges: &[TimeRange], merge: bool) -> Vec<SubtitleTrack> {
+        if ranges.is_empty() {
+            return Vec::new();
+        }
+
+        if merge {
+            let mut out = SubtitleTrack::new(self.format);
+            out.title = self.title.clone();
+            out.language = self.language.clone();
+            let mut offset_us: i64 = 0;
+
+            for range in ranges {
+                for cue in &self.cues {
+                    let clipped_start = cue.start.max(range.start);
+                    let clipped_end = cue.end.min(range.end);
+                    if clipped_end > clipped_start {
+                        let new_start = TimestampUs(offset_us + (clipped_start.0 - range.start.0));
+                        let new_end = TimestampUs(offset_us + (clipped_end.0 - range.start.0));
+                        let id = out.next_id;
+                        out.next_id += 1;
+                        out.cues.push(SubtitleCue {
+                            id,
+                            start: new_start,
+                            end: new_end,
+                            text: cue.text.clone(),
+                            style: cue.style.clone(),
+                        });
+                    }
+                }
+                offset_us = offset_us.saturating_add(range.duration().0);
+            }
+            out.sort_cues();
+            out.active_cue_id = out.cues.first().map(|c| c.id);
+            vec![out]
+        } else {
+            ranges
+                .iter()
+                .map(|range| {
+                    let mut out = SubtitleTrack::new(self.format);
+                    out.title = self.title.clone();
+                    out.language = self.language.clone();
+                    for cue in &self.cues {
+                        let clipped_start = cue.start.max(range.start);
+                        let clipped_end = cue.end.min(range.end);
+                        if clipped_end > clipped_start {
+                            let new_start = TimestampUs(clipped_start.0 - range.start.0);
+                            let new_end = TimestampUs(clipped_end.0 - range.start.0);
+                            let id = out.next_id;
+                            out.next_id += 1;
+                            out.cues.push(SubtitleCue {
+                                id,
+                                start: new_start,
+                                end: new_end,
+                                text: cue.text.clone(),
+                                style: cue.style.clone(),
+                            });
+                        }
+                    }
+                    out.sort_cues();
+                    out.active_cue_id = out.cues.first().map(|c| c.id);
+                    out
+                })
+                .collect()
+        }
+    }
+
+    pub fn parse_auto(content: &str, path: Option<&Path>) -> Result<Self, SubtitleError> {
+        let fmt = SubtitleFormat::detect(content, path);
+        match fmt {
+            SubtitleFormat::Srt => Self::parse_srt(content),
+            SubtitleFormat::Vtt => Self::parse_vtt(content),
+            SubtitleFormat::Ass => Self::parse_ass(content),
+        }
+    }
+
+    pub fn parse_srt(content: &str) -> Result<Self, SubtitleError> {
+        let cleaned = content.trim_start_matches('\u{FEFF}').replace("\r\n", "\n");
+        let mut track = Self::new(SubtitleFormat::Srt);
+
+        for block in cleaned.split("\n\n") {
+            let lines: Vec<&str> = block
+                .lines()
+                .map(str::trim_end)
+                .filter(|l| !l.trim().is_empty())
+                .collect();
+            if lines.is_empty() {
+                continue;
+            }
+            let Some(arrow_idx) = lines.iter().position(|l| l.contains("-->")) else {
+                continue;
+            };
+            let (start, end) = parse_arrow_timestamps(lines[arrow_idx])?;
+            let text = lines[arrow_idx + 1..].join("\n");
+            if end > start {
+                let id = track.next_id;
+                track.next_id += 1;
+                track.cues.push(SubtitleCue {
+                    id,
+                    start,
+                    end,
+                    text,
+                    style: None,
+                });
+            }
+        }
+        track.sort_cues();
+        track.active_cue_id = track.cues.first().map(|c| c.id);
+        Ok(track)
+    }
+
+    pub fn parse_vtt(content: &str) -> Result<Self, SubtitleError> {
+        let cleaned = content.trim_start_matches('\u{FEFF}').replace("\r\n", "\n");
+        let mut track = Self::new(SubtitleFormat::Vtt);
+
+        for block in cleaned.split("\n\n") {
+            let trimmed = block.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with("WEBVTT")
+                || trimmed.starts_with("NOTE")
+                || trimmed.starts_with("STYLE")
+                || trimmed.starts_with("REGION")
+            {
+                continue;
+            }
+            let lines: Vec<&str> = trimmed.lines().collect();
+            let Some(arrow_idx) = lines.iter().position(|l| l.contains("-->")) else {
+                continue;
+            };
+            let (start, end) = parse_arrow_timestamps(lines[arrow_idx])?;
+            let text = lines[arrow_idx + 1..].join("\n");
+            if end > start {
+                let id = track.next_id;
+                track.next_id += 1;
+                track.cues.push(SubtitleCue {
+                    id,
+                    start,
+                    end,
+                    text,
+                    style: None,
+                });
+            }
+        }
+        track.sort_cues();
+        track.active_cue_id = track.cues.first().map(|c| c.id);
+        Ok(track)
+    }
+
+    pub fn parse_ass(content: &str) -> Result<Self, SubtitleError> {
+        let cleaned = content.trim_start_matches('\u{FEFF}').replace("\r\n", "\n");
+        let mut track = Self::new(SubtitleFormat::Ass);
+
+        let mut in_events = false;
+        let mut start_col = 1usize;
+        let mut end_col = 2usize;
+        let mut style_col = 3usize;
+        let mut text_col = 9usize;
+        let mut total_cols = 10usize;
+
+        for raw_line in cleaned.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with(';') {
+                continue;
+            }
+            if line.starts_with('[') {
+                in_events = line.eq_ignore_ascii_case("[Events]");
+                continue;
+            }
+            if !in_events {
+                if let Some(title) = line.strip_prefix("Title:") {
+                    let t = title.trim();
+                    if !t.is_empty() {
+                        track.title = Some(t.to_string());
+                    }
+                }
+                continue;
+            }
+
+            if let Some(fmt_rest) = line.strip_prefix("Format:") {
+                let cols: Vec<String> = fmt_rest
+                    .split(',')
+                    .map(|c| c.trim().to_ascii_lowercase())
+                    .collect();
+                total_cols = cols.len();
+                for (i, c) in cols.iter().enumerate() {
+                    match c.as_str() {
+                        "start" => start_col = i,
+                        "end" => end_col = i,
+                        "style" => style_col = i,
+                        "text" => text_col = i,
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+
+            if let Some(rest) = line.strip_prefix("Dialogue:") {
+                let fields: Vec<&str> = rest.splitn(total_cols.max(text_col + 1), ',').collect();
+                if fields.len() <= text_col || fields.len() <= start_col || fields.len() <= end_col
+                {
+                    continue;
+                }
+                let Ok(start) = parse_ass_timestamp(fields[start_col].trim()) else {
+                    continue;
+                };
+                let Ok(end) = parse_ass_timestamp(fields[end_col].trim()) else {
+                    continue;
+                };
+                let style = fields
+                    .get(style_col)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let text = fields[text_col].replace(r"\N", "\n").replace(r"\n", "\n");
+                if end > start {
+                    let id = track.next_id;
+                    track.next_id += 1;
+                    track.cues.push(SubtitleCue {
+                        id,
+                        start,
+                        end,
+                        text,
+                        style,
+                    });
+                }
+            }
+        }
+
+        track.sort_cues();
+        track.active_cue_id = track.cues.first().map(|c| c.id);
+        Ok(track)
+    }
+
+    pub fn serialize(&self, format: SubtitleFormat) -> String {
+        match format {
+            SubtitleFormat::Srt => self.to_srt(),
+            SubtitleFormat::Vtt => self.to_vtt(),
+            SubtitleFormat::Ass => self.to_ass(),
+        }
+    }
+
+    pub fn to_srt(&self) -> String {
+        let mut out = String::new();
+        for (i, cue) in self.cues.iter().enumerate() {
+            out.push_str(&format!(
+                "{}\n{} --> {}\n{}\n\n",
+                i + 1,
+                format_srt_ts(cue.start),
+                format_srt_ts(cue.end),
+                cue.text.trim_end_matches('\n')
+            ));
+        }
+        out
+    }
+
+    pub fn to_vtt(&self) -> String {
+        let mut out = String::from("WEBVTT\n\n");
+        for cue in &self.cues {
+            out.push_str(&format!(
+                "{} --> {}\n{}\n\n",
+                format_vtt_ts(cue.start),
+                format_vtt_ts(cue.end),
+                cue.text.trim_end_matches('\n')
+            ));
+        }
+        out
+    }
+
+    pub fn to_ass(&self) -> String {
+        let title = self.title.as_deref().unwrap_or("SnipMux Subtitles");
+        let mut out = format!(
+            "[Script Info]\n\
+             Title: {title}\n\
+             ScriptType: v4.00+\n\
+             WrapStyle: 0\n\
+             ScaledBorderAndShadow: yes\n\
+             PlayResX: 1920\n\
+             PlayResY: 1080\n\n\
+             [V4+ Styles]\n\
+             Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+             Style: Default,Arial,54,&H00FFFFFF,&H000000FF,&H0010141A,&H80000000,-1,0,0,0,100,100,0,0,1,2.5,1,2,40,40,48,1\n\n\
+             [Events]\n\
+             Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        );
+        for cue in &self.cues {
+            let style = cue.style.as_deref().unwrap_or("Default");
+            let escaped = cue.text.replace('\r', "").replace('\n', r"\N");
+            out.push_str(&format!(
+                "Dialogue: 0,{},{},{},,0,0,0,,{}\n",
+                format_ass_ts(cue.start),
+                format_ass_ts(cue.end),
+                style,
+                escaped
+            ));
+        }
+        out
+    }
+}
+
+fn parse_arrow_timestamps(line: &str) -> Result<(TimestampUs, TimestampUs), SubtitleError> {
+    let (lhs, rhs) = line
+        .split_once("-->")
+        .ok_or_else(|| SubtitleError::Parse(format!("missing `-->` in `{line}`")))?;
+    let start_tok = lhs.trim();
+    // Ignore optional VTT cue settings after the end timestamp (e.g. `align:start line:90%`).
+    let end_tok = rhs.split_whitespace().next().unwrap_or("").trim();
+    let start = TimestampUs::parse_hms_ms(start_tok)
+        .map_err(|e| SubtitleError::Parse(format!("bad start `{start_tok}`: {e}")))?;
+    let end = TimestampUs::parse_hms_ms(end_tok)
+        .map_err(|e| SubtitleError::Parse(format!("bad end `{end_tok}`: {e}")))?;
+    Ok((start, end))
+}
+
+fn parse_ass_timestamp(tok: &str) -> Result<TimestampUs, SubtitleError> {
+    // ASS format: H:MM:SS.cc (centiseconds)
+    TimestampUs::parse_hms_ms(tok)
+        .map_err(|e| SubtitleError::Parse(format!("bad ASS timestamp `{tok}`: {e}")))
+}
+
+fn format_srt_ts(t: TimestampUs) -> String {
+    t.format_hms_ms().replace('.', ",")
+}
+
+fn format_vtt_ts(t: TimestampUs) -> String {
+    t.format_hms_ms()
+}
+
+fn format_ass_ts(t: TimestampUs) -> String {
+    let abs_cs = (t.0.max(0)) / 10_000;
+    let cs = abs_cs % 100;
+    let total_secs = abs_cs / 100;
+    let secs = total_secs % 60;
+    let total_mins = total_secs / 60;
+    let mins = total_mins % 60;
+    let hours = total_mins / 60;
+    format!("{hours}:{mins:02}:{secs:02}.{cs:02}")
+}
+
+fn strip_markup_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_angle = false;
+    let mut in_brace = false;
+    for ch in s.chars() {
+        match ch {
+            '<' => in_angle = true,
+            '>' if in_angle => in_angle = false,
+            '{' => in_brace = true,
+            '}' if in_brace => in_brace = false,
+            _ if !in_angle && !in_brace => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn split_text_near_middle(text: &str) -> (String, String) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return (String::new(), String::new());
+    }
+    if let Some((a, b)) = trimmed.split_once('\n') {
+        return (a.trim().to_string(), b.trim().to_string());
+    }
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    if words.len() <= 1 {
+        return (trimmed.to_string(), trimmed.to_string());
+    }
+    let mid = words.len() / 2;
+    (words[..mid].join(" "), words[mid..].join(" "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_srt_vtt_ass_roundtrip_parsers_and_serializers() {
+        let srt = "\u{FEFF}1\r\n00:00:01,250 --> 00:00:03,500\r\nHello <i>world</i>!\r\nSecond line\r\n\r\n2\r\n00:00:04,000 --> 00:00:06,100\r\nNext cue\r\n";
+        let track = SubtitleTrack::parse_auto(srt, None).unwrap();
+        assert_eq!(track.format, SubtitleFormat::Srt);
+        assert_eq!(track.len(), 2);
+        assert_eq!(track.cues()[0].start, TimestampUs::from_millis(1_250));
+        assert_eq!(track.cues()[0].end, TimestampUs::from_millis(3_500));
+        assert_eq!(track.cues()[0].text, "Hello <i>world</i>!\nSecond line");
+        assert_eq!(track.cues()[0].visible_char_count(), 23); // "Hello world!" (12) + "Second line" (11)
+
+        // Round-trip through VTT
+        let vtt_str = track.to_vtt();
+        let from_vtt = SubtitleTrack::parse_auto(&vtt_str, None).unwrap();
+        assert_eq!(from_vtt.format, SubtitleFormat::Vtt);
+        assert_eq!(from_vtt.len(), 2);
+        assert_eq!(from_vtt.cues()[0].text, track.cues()[0].text);
+
+        // Round-trip through ASS
+        let ass_str = track.to_ass();
+        let from_ass = SubtitleTrack::parse_auto(&ass_str, None).unwrap();
+        assert_eq!(from_ass.format, SubtitleFormat::Ass);
+        assert_eq!(from_ass.len(), 2);
+        assert_eq!(from_ass.cues()[0].text, track.cues()[0].text);
+        assert_eq!(from_ass.cues()[1].start, TimestampUs::from_millis(4_000));
+    }
+
+    #[test]
+    fn test_subtitle_linter_and_auto_fix_overlaps() {
+        let mut track = SubtitleTrack::new(SubtitleFormat::Srt);
+        // Fast CPS (>20 CPS) + overlapping with cue 2 + 3 lines
+        let id1 = track
+            .add_cue(
+                TimestampUs::from_millis(0),
+                TimestampUs::from_millis(1_200),
+                "Line one is very long indeed\nLine two\nLine three",
+            )
+            .unwrap();
+        let _id2 = track
+            .add_cue(
+                TimestampUs::from_millis(1_000),
+                TimestampUs::from_millis(1_300), // TooShort (<500ms)
+                "Hi",
+            )
+            .unwrap();
+
+        let issues = track.lint(SubtitleLintConfig::default());
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.cue_id == id1 && matches!(i.kind, SubtitleIssueKind::HighCps { .. }))
+        );
+        assert!(
+            issues.iter().any(|i| i.cue_id == id1
+                && matches!(i.kind, SubtitleIssueKind::TooManyLines { lines: 3 }))
+        );
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.cue_id == id1 && matches!(i.kind, SubtitleIssueKind::Overlap { .. }))
+        );
+        assert!(
+            issues
+                .iter()
+                .any(|i| matches!(i.kind, SubtitleIssueKind::TooShort { .. }))
+        );
+
+        let fixed = track.fix_overlaps();
+        assert_eq!(fixed, 1);
+        assert_eq!(track.cues()[0].end, TimestampUs::from_millis(1_000));
+        assert!(track.undo());
+        assert_eq!(track.cues()[0].end, TimestampUs::from_millis(1_200));
+    }
+
+    #[test]
+    fn test_subtitle_remap_for_merged_and_separate_cuts() {
+        let mut track = SubtitleTrack::new(SubtitleFormat::Srt);
+        // Cue 1: [0.5s .. 2.5s] -> straddles end of seg 1 [0s..2s] -> clipped to [0.5s..2.0s]
+        track
+            .add_cue(
+                TimestampUs::from_millis(500),
+                TimestampUs::from_millis(2_500),
+                "First",
+            )
+            .unwrap();
+        // Cue 2: [2.5s .. 3.5s] -> completely inside cut-out gap [2s..4s] -> dropped!
+        track
+            .add_cue(
+                TimestampUs::from_millis(2_500),
+                TimestampUs::from_millis(3_500),
+                "Dropped",
+            )
+            .unwrap();
+        // Cue 3: [4.5s .. 5.5s] -> inside seg 2 [4s..6s] -> shifted to [2.5s..3.5s] in merged output!
+        track
+            .add_cue(
+                TimestampUs::from_millis(4_500),
+                TimestampUs::from_millis(5_500),
+                "Second",
+            )
+            .unwrap();
+
+        let ranges = vec![
+            TimeRange::new(TimestampUs::ZERO, TimestampUs::from_millis(2_000)).unwrap(),
+            TimeRange::new(
+                TimestampUs::from_millis(4_000),
+                TimestampUs::from_millis(6_000),
+            )
+            .unwrap(),
+        ];
+
+        let merged = track.remap_for_ranges(&ranges, true);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].len(), 2);
+        assert_eq!(merged[0].cues()[0].text, "First");
+        assert_eq!(merged[0].cues()[0].start, TimestampUs::from_millis(500));
+        assert_eq!(merged[0].cues()[0].end, TimestampUs::from_millis(2_000));
+        assert_eq!(merged[0].cues()[1].text, "Second");
+        assert_eq!(merged[0].cues()[1].start, TimestampUs::from_millis(2_500));
+        assert_eq!(merged[0].cues()[1].end, TimestampUs::from_millis(3_500));
+
+        let separate = track.remap_for_ranges(&ranges, false);
+        assert_eq!(separate.len(), 2);
+        assert_eq!(separate[0].cues()[0].start, TimestampUs::from_millis(500));
+        assert_eq!(separate[0].cues()[0].end, TimestampUs::from_millis(2_000));
+        assert_eq!(separate[1].cues()[0].start, TimestampUs::from_millis(500));
+        assert_eq!(separate[1].cues()[0].end, TimestampUs::from_millis(1_500));
+    }
+
+    #[test]
+    fn test_cue_split_merge_shift_and_undo() {
+        let mut track = SubtitleTrack::new(SubtitleFormat::Srt);
+        let id1 = track
+            .add_cue(
+                TimestampUs::from_millis(1_000),
+                TimestampUs::from_millis(5_000),
+                "Hello brave new world",
+            )
+            .unwrap();
+        let id2 = track
+            .split_cue_at(id1, TimestampUs::from_millis(3_000))
+            .unwrap();
+        assert_eq!(track.len(), 2);
+        assert_eq!(track.cues()[0].text, "Hello brave");
+        assert_eq!(track.cues()[1].text, "new world");
+        assert_eq!(track.cues()[1].id, id2);
+
+        track.merge_with_next(id1).unwrap();
+        assert_eq!(track.len(), 1);
+        assert_eq!(track.cues()[0].text, "Hello brave\nnew world");
+
+        track.shift_all(500_000);
+        assert_eq!(track.cues()[0].start, TimestampUs::from_millis(1_500));
+        assert_eq!(track.cues()[0].end, TimestampUs::from_millis(5_500));
+
+        assert!(track.undo());
+        assert_eq!(track.cues()[0].start, TimestampUs::from_millis(1_000));
+    }
+}

@@ -1,4 +1,5 @@
 use crate::probe::{Chapter, KeyframeIndex};
+use crate::subtitle::SubtitleTrack;
 use crate::time::{TimeRange, TimestampUs};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -552,6 +553,8 @@ pub struct ProjectFile {
     pub export_container: Option<String>,
     pub selected_streams: Vec<usize>,
     pub cut_list: CutList,
+    #[serde(default)]
+    pub subtitles: Option<SubtitleTrack>,
 }
 
 impl ProjectFile {
@@ -664,6 +667,7 @@ mod tests {
             export_container: Some("mkv".into()),
             selected_streams: vec![0, 1],
             cut_list: cuts.clone(),
+            subtitles: None,
         };
         let encoded = project.to_json_pretty().unwrap();
         let decoded = ProjectFile::from_json(&encoded).unwrap();
