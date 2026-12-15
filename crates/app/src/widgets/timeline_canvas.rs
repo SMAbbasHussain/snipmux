@@ -3,9 +3,9 @@ use iced::mouse;
 use iced::widget::canvas::{self, Action, Canvas, Frame, Geometry, Path, Stroke, Text};
 use iced::{Color, Element, Event, Font, Length, Point, Rectangle, Renderer, Size, Theme};
 use media_core::{
-    Chapter, CutList, KeyframeIndex, PeakPyramid, SnapMode, SubtitleIssue, SubtitleTrack,
-    TimeRange, TimestampUs,
+    Chapter, CutList, KeyframeIndex, PeakPyramid, SnapMode, SubtitleTrack, TimeRange, TimestampUs,
 };
+use std::collections::HashSet;
 use std::sync::Arc;
 
 const RULER_HEIGHT: f32 = 26.0;
@@ -54,7 +54,8 @@ pub struct TimelineCanvas<'a> {
     pub snap_mode: SnapMode,
     pub waveform: Option<&'a Arc<PeakPyramid>>,
     pub subtitles: Option<&'a SubtitleTrack>,
-    pub subtitle_issues: &'a [SubtitleIssue],
+    pub subtitle_issue_ids: &'a HashSet<u64>,
+    pub static_cache: &'a canvas::Cache,
 }
 
 impl<'a> TimelineCanvas<'a> {
@@ -109,11 +110,11 @@ impl<'a> TimelineCanvas<'a> {
             return None;
         }
         let active_id = track.active_cue_id();
-        let ordered = track
-            .cues()
+        let visible = track.cues_in_window(self.view_start, self.view_end);
+        let ordered = visible
             .iter()
             .filter(|c| Some(c.id) == active_id)
-            .chain(track.cues().iter().filter(|c| Some(c.id) != active_id));
+            .chain(visible.iter().filter(|c| Some(c.id) != active_id));
         for cue in ordered {
             if cue.end < self.view_start || cue.start > self.view_end {
                 continue;
@@ -150,7 +151,10 @@ impl<'a> TimelineCanvas<'a> {
         if pos.y < sub_top {
             return None;
         }
-        for cue in track.cues() {
+        for cue in track.cues_in_window(self.view_start, self.view_end) {
+            if cue.end < self.view_start || cue.start > self.view_end {
+                continue;
+            }
             let x0 = self.time_to_x(cue.start, width);
             let x1 = self.time_to_x(cue.end, width);
             if pos.x >= x0 && pos.x <= x1 {
@@ -398,162 +402,175 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Vec<Geometry<Renderer>> {
-        let mut frame = Frame::new(renderer, bounds.size());
         let w = bounds.width;
         let h = bounds.height;
         let track_top = RULER_HEIGHT;
         let sub_top = self.data.subtitle_lane_top(h);
         let track_h = (sub_top - track_top).max(1.0);
 
-        // Background
-        frame.fill_rectangle(Point::ORIGIN, bounds.size(), theme::BG_CANVAS);
-        frame.fill_rectangle(Point::ORIGIN, Size::new(w, RULER_HEIGHT), theme::BG_PANEL);
-
-        // Ruler border
-        frame.stroke(
-            &Path::line(Point::new(0.0, track_top), Point::new(w, track_top)),
-            Stroke::default()
-                .with_color(theme::BORDER_SUBTLE)
-                .with_width(1.0),
-        );
-
-        let span_us = (self.data.view_end.0 - self.data.view_start.0).max(1);
-
-        // 1. Adaptive Time Ruler Ticks
-        draw_ruler(&mut frame, &self.data, w, span_us);
-
-        // 2. Audio Waveform (Multi-LOD PeakPyramid)
-        if let Some(pyramid) = self.data.waveform
-            && let Some(range) = TimeRange::new(self.data.view_start, self.data.view_end)
-        {
-            let cols = (w.round() as usize).clamp(16, 1600);
-            let peaks = pyramid.query_peaks(range, cols);
-            let col_w = w / cols as f32;
-            let mid_y = track_top + track_h * 0.54;
-            let max_amp = track_h * 0.36;
-
-            // Subtle waveform center axis
-            frame.stroke(
-                &Path::line(Point::new(0.0, mid_y), Point::new(w, mid_y)),
-                Stroke::default()
-                    .with_color(Color::from_rgba(0.22, 0.28, 0.36, 0.45))
-                    .with_width(1.0),
-            );
-
-            let bar_color = Color::from_rgba(0.22, 0.74, 0.97, 0.55);
-            for (i, b) in peaks.iter().enumerate() {
-                let top = mid_y - b.max_f32() * max_amp;
-                let bot = mid_y - b.min_f32() * max_amp;
-                let bar_h = (bot - top).max(1.0);
-                frame.fill_rectangle(
-                    Point::new(i as f32 * col_w, top),
-                    Size::new((col_w - 0.35).max(1.0), bar_h),
-                    bar_color,
-                );
-            }
-        }
-
-        // 3. Segments (Keep vs Cut shading + Draggable In/Out Handles)
-        let effective = self
+        // Layer 1 (Cached): background, ruler, 1,600-bar waveform, segments, keyframes, chapters,
+        // and subtitle cue lane. Reused directly across 60fps playback and playhead scrubbing;
+        // `canvas::Cache` auto-invalidates on resize and is cleared by `LoadedSession` on data edits.
+        let static_geo = self
             .data
-            .cut_list
-            .effective_cut_ranges(self.data.keyframes, self.data.snap_mode);
-        let active_id = self.data.cut_list.active_segment_id();
+            .static_cache
+            .draw(renderer, bounds.size(), |frame| {
+                // Background
+                frame.fill_rectangle(Point::ORIGIN, bounds.size(), theme::BG_CANVAS);
+                frame.fill_rectangle(Point::ORIGIN, Size::new(w, RULER_HEIGHT), theme::BG_PANEL);
 
-        for seg in self.data.cut_list.segments() {
-            let x0 = self.data.time_to_x(seg.start, w).clamp(0.0, w);
-            let x1 = self.data.time_to_x(seg.end, w).clamp(0.0, w);
-            if x1 <= x0 {
-                continue;
-            }
-            let is_active = Some(seg.id) == active_id;
-
-            let fill = if seg.enabled {
-                if is_active {
-                    Color::from_rgba(0.176, 0.831, 0.749, 0.16)
-                } else {
-                    Color::from_rgba(0.176, 0.831, 0.749, 0.08)
-                }
-            } else {
-                Color::from_rgba(0.03, 0.04, 0.06, 0.62)
-            };
-
-            frame.fill_rectangle(
-                Point::new(x0, track_top + 1.0),
-                Size::new(x1 - x0, track_h - 2.0),
-                fill,
-            );
-
-            if seg.enabled {
-                let edge_color = if is_active {
-                    theme::ACCENT_CYAN
-                } else {
-                    Color::from_rgba(0.176, 0.831, 0.749, 0.55)
-                };
-                // Top keep rail
-                frame.fill_rectangle(
-                    Point::new(x0, track_top + 1.0),
-                    Size::new(x1 - x0, if is_active { 3.5 } else { 2.0 }),
-                    edge_color,
+                // Ruler border
+                frame.stroke(
+                    &Path::line(Point::new(0.0, track_top), Point::new(w, track_top)),
+                    Stroke::default()
+                        .with_color(theme::BORDER_SUBTLE)
+                        .with_width(1.0),
                 );
 
-                // In/Out grab handles
-                let handle_w = if is_active { 4.5 } else { 2.5 };
-                frame.fill_rectangle(
-                    Point::new(x0, track_top + 1.0),
-                    Size::new(handle_w, track_h - 2.0),
-                    edge_color,
-                );
-                frame.fill_rectangle(
-                    Point::new((x1 - handle_w).max(x0), track_top + 1.0),
-                    Size::new(handle_w, track_h - 2.0),
-                    edge_color,
-                );
+                let span_us = (self.data.view_end.0 - self.data.view_start.0).max(1);
 
-                // Segment label chip if wide enough
-                if x1 - x0 > 72.0 {
-                    frame.fill_text(Text {
-                        content: seg.label.clone(),
-                        position: Point::new(x0 + 9.0, track_top + 8.0),
-                        color: if is_active {
-                            theme::TEXT_PRIMARY
-                        } else {
-                            theme::TEXT_MUTED
-                        },
-                        size: 11.0.into(),
-                        font: Font::DEFAULT,
-                        ..Text::default()
-                    });
-                }
+                // 1. Adaptive Time Ruler Ticks
+                draw_ruler(frame, &self.data, w, span_us);
 
-                // Draw amber snapped-keyframe guide if Previous/NearestKeyframe shifted the in-point.
-                if let Some(eff) = effective.iter().find(|e| e.source_id == seg.id)
-                    && eff.snapped_delta_us != 0
+                // 2. Audio Waveform (Multi-LOD PeakPyramid)
+                if let Some(pyramid) = self.data.waveform
+                    && let Some(range) = TimeRange::new(self.data.view_start, self.data.view_end)
                 {
-                    let snap_x = self.data.time_to_x(eff.effective_start, w).clamp(0.0, w);
-                    frame.stroke(
-                        &Path::line(Point::new(snap_x, track_top), Point::new(snap_x, sub_top)),
-                        Stroke::default()
-                            .with_color(Color::from_rgba(0.961, 0.620, 0.043, 0.75))
-                            .with_width(1.5),
-                    );
-                }
-            }
-        }
+                    let cols = (w.round() as usize).clamp(16, 1600);
+                    let peaks = pyramid.query_peaks(range, cols);
+                    let col_w = w / cols as f32;
+                    let mid_y = track_top + track_h * 0.54;
+                    let max_amp = track_h * 0.36;
 
-        // 4. Keyframe Amber Tick Markers, Chapter Markers & Subtitle Cue Lane
-        draw_keyframes(&mut frame, &self.data, w, track_top);
-        draw_chapters(&mut frame, &self.data, w, track_top, sub_top);
-        if let Some(sub_track) = self.data.subtitles
-            && !sub_track.is_empty()
-        {
-            draw_subtitle_lane(&mut frame, &self.data, sub_track, w, sub_top, h);
-        }
+                    // Subtle waveform center axis
+                    frame.stroke(
+                        &Path::line(Point::new(0.0, mid_y), Point::new(w, mid_y)),
+                        Stroke::default()
+                            .with_color(Color::from_rgba(0.22, 0.28, 0.36, 0.45))
+                            .with_width(1.0),
+                    );
+
+                    let bar_color = Color::from_rgba(0.22, 0.74, 0.97, 0.55);
+                    for (i, b) in peaks.iter().enumerate() {
+                        let top = mid_y - b.max_f32() * max_amp;
+                        let bot = mid_y - b.min_f32() * max_amp;
+                        let bar_h = (bot - top).max(1.0);
+                        frame.fill_rectangle(
+                            Point::new(i as f32 * col_w, top),
+                            Size::new((col_w - 0.35).max(1.0), bar_h),
+                            bar_color,
+                        );
+                    }
+                }
+
+                // 3. Segments (Keep vs Cut shading + Draggable In/Out Handles)
+                let effective = self
+                    .data
+                    .cut_list
+                    .effective_cut_ranges(self.data.keyframes, self.data.snap_mode);
+                let active_id = self.data.cut_list.active_segment_id();
+
+                for seg in self.data.cut_list.segments() {
+                    let x0 = self.data.time_to_x(seg.start, w).clamp(0.0, w);
+                    let x1 = self.data.time_to_x(seg.end, w).clamp(0.0, w);
+                    if x1 <= x0 {
+                        continue;
+                    }
+                    let is_active = Some(seg.id) == active_id;
+
+                    let fill = if seg.enabled {
+                        if is_active {
+                            Color::from_rgba(0.176, 0.831, 0.749, 0.16)
+                        } else {
+                            Color::from_rgba(0.176, 0.831, 0.749, 0.08)
+                        }
+                    } else {
+                        Color::from_rgba(0.03, 0.04, 0.06, 0.62)
+                    };
+
+                    frame.fill_rectangle(
+                        Point::new(x0, track_top + 1.0),
+                        Size::new(x1 - x0, track_h - 2.0),
+                        fill,
+                    );
+
+                    if seg.enabled {
+                        let edge_color = if is_active {
+                            theme::ACCENT_CYAN
+                        } else {
+                            Color::from_rgba(0.176, 0.831, 0.749, 0.55)
+                        };
+                        // Top keep rail
+                        frame.fill_rectangle(
+                            Point::new(x0, track_top + 1.0),
+                            Size::new(x1 - x0, if is_active { 3.5 } else { 2.0 }),
+                            edge_color,
+                        );
+
+                        // In/Out grab handles
+                        let handle_w = if is_active { 4.5 } else { 2.5 };
+                        frame.fill_rectangle(
+                            Point::new(x0, track_top + 1.0),
+                            Size::new(handle_w, track_h - 2.0),
+                            edge_color,
+                        );
+                        frame.fill_rectangle(
+                            Point::new((x1 - handle_w).max(x0), track_top + 1.0),
+                            Size::new(handle_w, track_h - 2.0),
+                            edge_color,
+                        );
+
+                        // Segment label chip if wide enough
+                        if x1 - x0 > 72.0 {
+                            frame.fill_text(Text {
+                                content: seg.label.clone(),
+                                position: Point::new(x0 + 9.0, track_top + 8.0),
+                                color: if is_active {
+                                    theme::TEXT_PRIMARY
+                                } else {
+                                    theme::TEXT_MUTED
+                                },
+                                size: 11.0.into(),
+                                font: Font::DEFAULT,
+                                ..Text::default()
+                            });
+                        }
+
+                        // Draw amber snapped-keyframe guide if Previous/NearestKeyframe shifted the in-point.
+                        if let Some(eff) = effective.iter().find(|e| e.source_id == seg.id)
+                            && eff.snapped_delta_us != 0
+                        {
+                            let snap_x = self.data.time_to_x(eff.effective_start, w).clamp(0.0, w);
+                            frame.stroke(
+                                &Path::line(
+                                    Point::new(snap_x, track_top),
+                                    Point::new(snap_x, sub_top),
+                                ),
+                                Stroke::default()
+                                    .with_color(Color::from_rgba(0.961, 0.620, 0.043, 0.75))
+                                    .with_width(1.5),
+                            );
+                        }
+                    }
+                }
+
+                // 4. Keyframe Amber Tick Markers, Chapter Markers & Subtitle Cue Lane
+                draw_keyframes(frame, &self.data, w, track_top);
+                draw_chapters(frame, &self.data, w, track_top, sub_top);
+                if let Some(sub_track) = self.data.subtitles
+                    && !sub_track.is_empty()
+                {
+                    draw_subtitle_lane(frame, &self.data, sub_track, w, sub_top, h);
+                }
+            });
+
+        // Layer 2 (Dynamic overlay): hover crosshair + razor coral playhead only (~6 primitives).
+        let mut overlay = Frame::new(renderer, bounds.size());
 
         // 5. Hover Cursor Hairline & Timecode (anchored above the subtitle lane so cues stay unobstructed)
         if let Some(pos) = cursor.position_in(bounds) {
             let hover_t = self.data.x_to_time(pos.x, w);
-            frame.stroke(
+            overlay.stroke(
                 &Path::line(Point::new(pos.x, track_top), Point::new(pos.x, h)),
                 Stroke::default()
                     .with_color(Color::from_rgba(0.90, 0.93, 0.96, 0.25))
@@ -567,12 +584,12 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
             } else {
                 pos.x + 6.0
             };
-            frame.fill_rectangle(
+            overlay.fill_rectangle(
                 Point::new(text_x - 3.0, tooltip_y),
                 Size::new(tooltip_w, 16.0),
                 Color::from_rgba(0.07, 0.09, 0.12, 0.88),
             );
-            frame.fill_text(Text {
+            overlay.fill_text(Text {
                 content: label,
                 position: Point::new(text_x, tooltip_y + 2.0),
                 color: theme::TEXT_PRIMARY,
@@ -585,7 +602,7 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
         // 6. Razor Coral Playhead
         let ph_x = self.data.time_to_x(self.data.playhead, w);
         if ph_x >= -2.0 && ph_x <= w + 2.0 {
-            frame.stroke(
+            overlay.stroke(
                 &Path::line(Point::new(ph_x, 0.0), Point::new(ph_x, h)),
                 Stroke::default()
                     .with_color(theme::ACCENT_CORAL)
@@ -600,10 +617,10 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
                 b.line_to(Point::new(ph_x - 6.0, 7.0));
                 b.close();
             });
-            frame.fill(&cap, theme::ACCENT_CORAL);
+            overlay.fill(&cap, theme::ACCENT_CORAL);
         }
 
-        vec![frame.into_geometry()]
+        vec![static_geo, overlay.into_geometry()]
     }
 
     fn mouse_interaction(
@@ -768,7 +785,7 @@ fn draw_subtitle_lane(
     let pad_y = 5.0;
     let pill_h = (lane_h - pad_y * 2.0).max(10.0);
 
-    for cue in track.cues() {
+    for cue in track.cues_in_window(data.view_start, data.view_end) {
         if cue.end < data.view_start || cue.start > data.view_end {
             continue;
         }
@@ -776,7 +793,7 @@ fn draw_subtitle_lane(
         let x1 = data.time_to_x(cue.end, w).clamp(0.0, w);
         let pill_w = (x1 - x0).max(2.0);
         let is_active = Some(cue.id) == active_id;
-        let has_issue = data.subtitle_issues.iter().any(|i| i.cue_id == cue.id);
+        let has_issue = data.subtitle_issue_ids.contains(&cue.id);
 
         let fill = if is_active {
             Color::from_rgba(0.220, 0.741, 0.973, 0.30)

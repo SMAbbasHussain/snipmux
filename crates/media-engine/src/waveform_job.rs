@@ -99,7 +99,15 @@ pub fn spawn_waveform_extraction(
                             }
                             pyramid.push_pcm_chunk(&samples);
 
-                            if last_publish.elapsed() >= Duration::from_millis(80) && !tx.is_closed() {
+                            let buckets = pyramid.level_len(0);
+                            let publish_interval = if buckets < 1_000 {
+                                Duration::from_millis(80)
+                            } else if buckets < 10_000 {
+                                Duration::from_millis(160)
+                            } else {
+                                Duration::from_millis(300)
+                            };
+                            if last_publish.elapsed() >= publish_interval && !tx.is_closed() {
                                 let _ = tx.send(Arc::new(pyramid.clone()));
                                 last_publish = Instant::now();
                             }

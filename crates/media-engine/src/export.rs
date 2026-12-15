@@ -7,9 +7,11 @@ use media_core::{
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::task::JoinSet;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -43,6 +45,114 @@ impl Drop for TempFileGuard {
             let _ = std::fs::remove_file(p);
         }
     }
+}
+
+/// Computes bounded worker concurrency so multi-segment exports saturate CPU/NVMe
+/// without thrashing disk I/O or exhausting memory.
+fn export_parallelism(total_jobs: usize) -> usize {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    (cpus / 2).clamp(2, 4).min(total_jobs.max(1))
+}
+
+/// Aggregates concurrent per-segment progress into a single smooth, monotonic `ExportProgress` stream.
+struct ParallelProgress {
+    slots: Vec<AtomicU32>,
+    completed: AtomicUsize,
+    base_frac: f32,
+    span_frac: f32,
+    total: usize,
+    label: &'static str,
+    tx: mpsc::UnboundedSender<ExportProgress>,
+}
+
+impl ParallelProgress {
+    fn new(
+        total: usize,
+        base_frac: f32,
+        span_frac: f32,
+        label: &'static str,
+        tx: mpsc::UnboundedSender<ExportProgress>,
+    ) -> Arc<Self> {
+        let mut slots = Vec::with_capacity(total);
+        for _ in 0..total {
+            slots.push(AtomicU32::new(0));
+        }
+        Arc::new(Self {
+            slots,
+            completed: AtomicUsize::new(0),
+            base_frac,
+            span_frac,
+            total: total.max(1),
+            label,
+            tx,
+        })
+    }
+
+    fn update(&self, idx: usize, local_frac: f32) {
+        if let Some(slot) = self.slots.get(idx) {
+            let permille = (local_frac.clamp(0.0, 1.0) * 10_000.0).round() as u32;
+            slot.fetch_max(permille, Ordering::Relaxed);
+        }
+        self.emit();
+    }
+
+    fn mark_done(&self, idx: usize) {
+        if let Some(slot) = self.slots.get(idx) {
+            slot.store(10_000, Ordering::Relaxed);
+        }
+        self.completed.fetch_add(1, Ordering::Relaxed);
+        self.emit();
+    }
+
+    fn emit(&self) {
+        let sum: u64 = self
+            .slots
+            .iter()
+            .map(|s| s.load(Ordering::Relaxed) as u64)
+            .sum();
+        let avg = sum as f32 / (self.total as f32 * 10_000.0);
+        let done = self.completed.load(Ordering::Relaxed);
+        let cur = (done + 1).min(self.total);
+        let _ = self.tx.send(ExportProgress {
+            fraction: (self.base_frac + avg * self.span_frac).clamp(0.0, 0.999),
+            current_segment: cur,
+            total_segments: self.total,
+            status: format!("{} ({done}/{} done)...", self.label, self.total),
+        });
+    }
+}
+
+/// Links external caller cancellation with an internal abort trigger so if any parallel worker fails,
+/// all sibling workers are signalled to terminate immediately.
+fn spawn_cancel_bridge(
+    mut external: watch::Receiver<bool>,
+) -> (watch::Sender<bool>, watch::Receiver<bool>) {
+    let initial = *external.borrow();
+    let (tx, rx) = watch::channel(initial);
+    if !initial {
+        let tx_clone = tx.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = tx_clone.closed() => break,
+                    changed = external.changed() => {
+                        match changed {
+                            Ok(()) if *external.borrow() => {
+                                let _ = tx_clone.send(true);
+                                break;
+                            }
+                            Ok(()) => {}
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+        });
+    }
+    (tx, rx)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -196,6 +306,7 @@ fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
 }
 
 /// Executes lossless (`-c copy`) or frame-accurate Smart Cut export in single, separate, or merged mode.
+/// Independent segments run concurrently with bounded parallelism while preserving deterministic output order.
 pub async fn run_lossless_export(
     tools: &ToolPaths,
     req: ExportRequest,
@@ -246,6 +357,7 @@ pub async fn run_lossless_export(
     };
 
     // Remap and apply subtitles (Sidecar, SoftMux, or BurnIn) to each produced output clip.
+    // Separate clips are processed in parallel with bounded concurrency for fast multi-clip Burn-In/Soft-Mux.
     if has_sub_step && let Some(ref sub_track) = req.subtitles {
         let cut_ranges = extract_export_ranges(&req);
         let is_merge = produced_clips.len() == 1;
@@ -256,27 +368,17 @@ pub async fn run_lossless_export(
             .has_selected_video(&req.selected_streams)
             || req.smart_cut_hints.stream_kinds.is_empty();
 
-        for (i, clip_path) in produced_clips.iter().enumerate() {
-            if let Some(remapped_track) = remapped.get(i) {
-                let frac = video_progress_scale
-                    + (1.0 - video_progress_scale)
-                        * (i as f32 / produced_clips.len().max(1) as f32);
+        if produced_clips.len() == 1 {
+            if let Some(remapped_track) = remapped.first() {
                 let _ = progress_tx.send(ExportProgress {
-                    fraction: frac.clamp(0.0, 0.99),
-                    current_segment: i + 1,
-                    total_segments: produced_clips.len(),
-                    status: match req.subtitle_export {
-                        SubtitleExportMode::Sidecar(_) => {
-                            "Writing remapped subtitle sidecar...".into()
-                        }
-                        SubtitleExportMode::SoftMux => "Soft-muxing subtitles losslessly...".into(),
-                        SubtitleExportMode::BurnIn => "Burning subtitles into video...".into(),
-                        SubtitleExportMode::None => String::new(),
-                    },
+                    fraction: video_progress_scale,
+                    current_segment: 1,
+                    total_segments: 1,
+                    status: subtitle_status_label(req.subtitle_export).into(),
                 });
                 if let Some(sidecar) = apply_subtitle_to_clip_with_video_flag(
                     tools,
-                    clip_path,
+                    &produced_clips[0],
                     remapped_track,
                     req.subtitle_export,
                     has_video,
@@ -287,7 +389,74 @@ pub async fn run_lossless_export(
                     all_outputs.push(sidecar);
                 }
             }
+        } else {
+            let max_workers = export_parallelism(produced_clips.len());
+            let sem = Arc::new(Semaphore::new(max_workers));
+            let (abort_tx, shared_cancel) = spawn_cancel_bridge(cancel_rx.clone());
+            let agg = ParallelProgress::new(
+                produced_clips.len(),
+                video_progress_scale,
+                1.0 - video_progress_scale,
+                subtitle_status_label(req.subtitle_export),
+                progress_tx.clone(),
+            );
+            let mut set: JoinSet<Result<(usize, Option<PathBuf>), MediaEngineError>> =
+                JoinSet::new();
+
+            for (i, clip_path) in produced_clips.iter().cloned().enumerate() {
+                let Some(remapped_track) = remapped.get(i).cloned() else {
+                    agg.mark_done(i);
+                    continue;
+                };
+                let permit_sem = sem.clone();
+                let tools_c = tools.clone();
+                let mode = req.subtitle_export;
+                let mut task_cancel = shared_cancel.clone();
+                let agg_c = agg.clone();
+                set.spawn(async move {
+                    let _permit = permit_sem
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| MediaEngineError::Cancelled)?;
+                    let sidecar = apply_subtitle_to_clip_with_video_flag(
+                        &tools_c,
+                        &clip_path,
+                        &remapped_track,
+                        mode,
+                        has_video,
+                        &mut task_cancel,
+                    )
+                    .await?;
+                    agg_c.mark_done(i);
+                    Ok((i, sidecar))
+                });
+            }
+
+            let mut sidecars: Vec<Option<PathBuf>> = vec![None; produced_clips.len()];
+            while let Some(joined) = set.join_next().await {
+                match joined {
+                    Ok(Ok((i, sidecar))) => {
+                        sidecars[i] = sidecar;
+                    }
+                    Ok(Err(e)) => {
+                        let _ = abort_tx.send(true);
+                        set.abort_all();
+                        return Err(e);
+                    }
+                    Err(e) => {
+                        let _ = abort_tx.send(true);
+                        set.abort_all();
+                        return Err(MediaEngineError::Internal(format!(
+                            "subtitle task panicked: {e}"
+                        )));
+                    }
+                }
+            }
+            for sc in sidecars.into_iter().flatten() {
+                all_outputs.push(sc);
+            }
         }
+
         let _ = progress_tx.send(ExportProgress {
             fraction: 1.0,
             current_segment: produced_clips.len(),
@@ -315,6 +484,15 @@ pub async fn run_lossless_export(
         },
     });
     Ok(produced_clips)
+}
+
+fn subtitle_status_label(mode: SubtitleExportMode) -> &'static str {
+    match mode {
+        SubtitleExportMode::Sidecar(_) => "Writing remapped subtitle sidecar",
+        SubtitleExportMode::SoftMux => "Soft-muxing subtitles losslessly",
+        SubtitleExportMode::BurnIn => "Burning subtitles into video",
+        SubtitleExportMode::None => "",
+    }
 }
 
 fn extract_export_ranges(req: &ExportRequest) -> Vec<TimeRange> {
@@ -361,11 +539,11 @@ async fn run_stream_copy_export(
 
     let total_segments = req.segments.len();
 
-    // Fast path: 1 segment -> write to sibling temp file and swap atomically so cancellations
-    // never leave a corrupted partial output file.
+    // Fast path: 1 segment -> direct lossless `-c copy` via sibling temp file.
     if total_segments == 1 {
         let seg = &req.segments[0];
         let mut tmp_guard = TempFileGuard::new(sibling_temp_output(&req.output));
+        let tx = progress_tx.clone();
         run_single_segment_cut(
             tools,
             &req.input,
@@ -375,8 +553,14 @@ async fn run_stream_copy_export(
             &req.selected_streams,
             &req.smart_cut_hints,
             true,
-            (0, 1, 0.0, progress_scale),
-            &progress_tx,
+            move |local_frac| {
+                let _ = tx.send(ExportProgress {
+                    fraction: (local_frac * progress_scale).clamp(0.0, 0.999),
+                    current_segment: 1,
+                    total_segments: 1,
+                    status: "Stream-copying segment 1/1...".into(),
+                });
+            },
             cancel_rx,
         )
         .await?;
@@ -387,7 +571,7 @@ async fn run_stream_copy_export(
 
     match req.mode {
         ExportMode::Separate => {
-            let mut outputs = Vec::with_capacity(total_segments);
+            let mut seg_paths = Vec::with_capacity(total_segments);
             for (idx, seg) in req.segments.iter().enumerate() {
                 let seg_path = build_segment_output_path(&req.output, idx + 1, &seg.label);
                 if paths_refer_to_same_file(&req.input, &seg_path) {
@@ -395,56 +579,152 @@ async fn run_stream_copy_export(
                         "segment output path would overwrite source input file".into(),
                     ));
                 }
-                let base_frac = (idx as f32 / total_segments as f32) * progress_scale;
-                let span_frac = progress_scale / total_segments as f32;
-                let mut tmp_guard = TempFileGuard::new(sibling_temp_output(&seg_path));
-                run_single_segment_cut(
-                    tools,
-                    &req.input,
-                    tmp_guard.path(),
-                    seg.effective_start,
-                    seg.effective_duration(),
-                    &req.selected_streams,
-                    &req.smart_cut_hints,
-                    true,
-                    (idx, total_segments, base_frac, span_frac),
-                    &progress_tx,
-                    cancel_rx,
-                )
-                .await?;
-                replace_file(tmp_guard.path(), &seg_path).await?;
-                tmp_guard.disarm();
-                outputs.push(seg_path);
+                seg_paths.push(seg_path);
             }
-            Ok(outputs)
+
+            let max_workers = export_parallelism(total_segments);
+            let sem = Arc::new(Semaphore::new(max_workers));
+            let (abort_tx, shared_cancel) = spawn_cancel_bridge(cancel_rx.clone());
+            let agg = ParallelProgress::new(
+                total_segments,
+                0.0,
+                progress_scale,
+                "Stream-copying segments in parallel",
+                progress_tx,
+            );
+            let mut set: JoinSet<Result<(usize, PathBuf), MediaEngineError>> = JoinSet::new();
+
+            for (idx, (seg, seg_path)) in req.segments.iter().zip(seg_paths).enumerate() {
+                let sem_c = sem.clone();
+                let tools_c = tools.clone();
+                let input_c = req.input.clone();
+                let streams_c = req.selected_streams.clone();
+                let hints_c = req.smart_cut_hints.clone();
+                let start = seg.effective_start;
+                let dur = seg.effective_duration();
+                let mut task_cancel = shared_cancel.clone();
+                let agg_c = agg.clone();
+
+                set.spawn(async move {
+                    let _permit = sem_c
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| MediaEngineError::Cancelled)?;
+                    let mut tmp_guard = TempFileGuard::new(sibling_temp_output(&seg_path));
+                    let agg_prog = agg_c.clone();
+                    run_single_segment_cut(
+                        &tools_c,
+                        &input_c,
+                        tmp_guard.path(),
+                        start,
+                        dur,
+                        &streams_c,
+                        &hints_c,
+                        true,
+                        move |f| agg_prog.update(idx, f),
+                        &mut task_cancel,
+                    )
+                    .await?;
+                    replace_file(tmp_guard.path(), &seg_path).await?;
+                    tmp_guard.disarm();
+                    agg_c.mark_done(idx);
+                    Ok((idx, seg_path))
+                });
+            }
+
+            let mut outputs: Vec<Option<PathBuf>> = vec![None; total_segments];
+            while let Some(joined) = set.join_next().await {
+                match joined {
+                    Ok(Ok((idx, path))) => outputs[idx] = Some(path),
+                    Ok(Err(e)) => {
+                        let _ = abort_tx.send(true);
+                        set.abort_all();
+                        return Err(e);
+                    }
+                    Err(e) => {
+                        let _ = abort_tx.send(true);
+                        set.abort_all();
+                        return Err(MediaEngineError::Internal(format!(
+                            "segment export task panicked: {e}"
+                        )));
+                    }
+                }
+            }
+            Ok(outputs.into_iter().flatten().collect())
         }
         ExportMode::Merge => {
             let temp_dir = create_temp_work_dir(&req.output, "merge").await?;
             let _temp_guard = TempDirGuard(temp_dir.clone());
-            let ext = output_ext(&req.output);
-
-            let mut part_paths = Vec::with_capacity(total_segments);
+            let ext = output_ext(&req.output).to_string();
             let cut_weight = 0.80f32 * progress_scale;
+
+            let max_workers = export_parallelism(total_segments);
+            let sem = Arc::new(Semaphore::new(max_workers));
+            let (abort_tx, shared_cancel) = spawn_cancel_bridge(cancel_rx.clone());
+            let agg = ParallelProgress::new(
+                total_segments,
+                0.0,
+                cut_weight,
+                "Stream-copying merge parts in parallel",
+                progress_tx.clone(),
+            );
+            let mut set: JoinSet<Result<(usize, PathBuf), MediaEngineError>> = JoinSet::new();
+
             for (idx, seg) in req.segments.iter().enumerate() {
                 let part_path = temp_dir.join(format!("part_{:04}.{ext}", idx + 1));
-                let base_frac = (idx as f32 / total_segments as f32) * cut_weight;
-                let span_frac = cut_weight / total_segments as f32;
-                run_single_segment_cut(
-                    tools,
-                    &req.input,
-                    &part_path,
-                    seg.effective_start,
-                    seg.effective_duration(),
-                    &req.selected_streams,
-                    &req.smart_cut_hints,
-                    false,
-                    (idx, total_segments, base_frac, span_frac),
-                    &progress_tx,
-                    cancel_rx,
-                )
-                .await?;
-                part_paths.push(part_path);
+                let sem_c = sem.clone();
+                let tools_c = tools.clone();
+                let input_c = req.input.clone();
+                let streams_c = req.selected_streams.clone();
+                let hints_c = req.smart_cut_hints.clone();
+                let start = seg.effective_start;
+                let dur = seg.effective_duration();
+                let mut task_cancel = shared_cancel.clone();
+                let agg_c = agg.clone();
+
+                set.spawn(async move {
+                    let _permit = sem_c
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| MediaEngineError::Cancelled)?;
+                    let agg_prog = agg_c.clone();
+                    run_single_segment_cut(
+                        &tools_c,
+                        &input_c,
+                        &part_path,
+                        start,
+                        dur,
+                        &streams_c,
+                        &hints_c,
+                        false,
+                        move |f| agg_prog.update(idx, f),
+                        &mut task_cancel,
+                    )
+                    .await?;
+                    agg_c.mark_done(idx);
+                    Ok((idx, part_path))
+                });
             }
+
+            let mut ordered_parts: Vec<Option<PathBuf>> = vec![None; total_segments];
+            while let Some(joined) = set.join_next().await {
+                match joined {
+                    Ok(Ok((idx, path))) => ordered_parts[idx] = Some(path),
+                    Ok(Err(e)) => {
+                        let _ = abort_tx.send(true);
+                        set.abort_all();
+                        return Err(e);
+                    }
+                    Err(e) => {
+                        let _ = abort_tx.send(true);
+                        set.abort_all();
+                        return Err(MediaEngineError::Internal(format!(
+                            "merge part task panicked: {e}"
+                        )));
+                    }
+                }
+            }
+            let part_paths: Vec<PathBuf> = ordered_parts.into_iter().flatten().collect();
 
             let total_dur_us: i64 = req
                 .segments
@@ -453,6 +733,8 @@ async fn run_stream_copy_export(
                 .sum();
 
             let mut tmp_guard = TempFileGuard::new(sibling_temp_output(&req.output));
+            let tx_merge = progress_tx.clone();
+            let merge_span = progress_scale - cut_weight;
             concat_parts(
                 tools,
                 &temp_dir,
@@ -460,9 +742,14 @@ async fn run_stream_copy_export(
                 tmp_guard.path(),
                 true,
                 TimestampUs(total_dur_us),
-                cut_weight,
-                progress_scale - cut_weight,
-                &progress_tx,
+                move |local_frac| {
+                    let _ = tx_merge.send(ExportProgress {
+                        fraction: (cut_weight + local_frac * merge_span).clamp(0.0, 0.999),
+                        current_segment: total_segments,
+                        total_segments,
+                        status: "Merging segments losslessly...".into(),
+                    });
+                },
                 cancel_rx,
             )
             .await?;
@@ -489,25 +776,22 @@ async fn run_smart_cut_export(
 
     let temp_dir = create_temp_work_dir(&req.output, "smartcut").await?;
     let _temp_guard = TempDirGuard(temp_dir.clone());
-    let ext = output_ext(&req.output);
+    let ext = output_ext(&req.output).to_string();
     let total = plans.len();
     let has_video = req
         .smart_cut_hints
         .has_selected_video(&req.selected_streams)
         || req.smart_cut_hints.stream_kinds.is_empty();
 
-    let mut produced_segments = Vec::with_capacity(total);
     let seg_weight = if total > 1 && req.mode == ExportMode::Merge {
         0.85f32 * progress_scale
     } else {
         progress_scale
     };
 
+    // Pre-validate destinations before spawning parallel tasks.
+    let mut seg_dests = Vec::with_capacity(total);
     for (idx, plan) in plans.iter().enumerate() {
-        let base = (idx as f32 / total as f32) * seg_weight;
-        let span = seg_weight / total as f32;
-
-        let is_final_dest = total == 1 || req.mode == ExportMode::Separate;
         let seg_dest = if total == 1 {
             req.output.clone()
         } else if req.mode == ExportMode::Separate {
@@ -521,136 +805,208 @@ async fn run_smart_cut_export(
         } else {
             temp_dir.join(format!("smart_seg_{:04}.{ext}", idx + 1))
         };
-
-        // If no video stream is selected (audio-only export), Smart Cut partial-GOP video re-encode
-        // is unnecessary — stream-copy the full exact range directly!
-        let (effective_lead, effective_body) = if !has_video {
-            let combined = match (plan.leading_reencode, plan.stream_copy_body) {
-                (Some(a), Some(b)) => TimeRange::new(a.start, b.end),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            };
-            (None, combined)
-        } else {
-            (plan.leading_reencode, plan.stream_copy_body)
-        };
-
-        let mut final_tmp =
-            is_final_dest.then(|| TempFileGuard::new(sibling_temp_output(&seg_dest)));
-        let write_target: &Path = final_tmp
-            .as_ref()
-            .map(TempFileGuard::path)
-            .unwrap_or(&seg_dest);
-
-        match (effective_lead, effective_body) {
-            (None, Some(body)) => {
-                // Already keyframe aligned (or audio-only) -> 100% pure lossless `-c copy`!
-                run_single_segment_cut(
-                    tools,
-                    &req.input,
-                    write_target,
-                    body.start,
-                    body.duration(),
-                    &req.selected_streams,
-                    &req.smart_cut_hints,
-                    is_final_dest,
-                    (idx, total, base, span),
-                    &progress_tx,
-                    cancel_rx,
-                )
-                .await?;
-            }
-            (Some(lead), None) => {
-                // Entire short clip lies inside a single GOP -> frame-accurate partial re-encode.
-                run_partial_gop_reencode(
-                    tools,
-                    &req.input,
-                    write_target,
-                    lead,
-                    &req.selected_streams,
-                    &req.smart_cut_hints,
-                    is_final_dest,
-                    (idx, total, base, span),
-                    &progress_tx,
-                    cancel_rx,
-                )
-                .await?;
-            }
-            (Some(lead), Some(body)) => {
-                // Smart Cut: re-encode ONLY the leading partial GOP, stream-copy the rest, concat!
-                let lead_path = temp_dir.join(format!("seg_{:04}_lead.{ext}", idx + 1));
-                let body_path = temp_dir.join(format!("seg_{:04}_body.{ext}", idx + 1));
-
-                run_partial_gop_reencode(
-                    tools,
-                    &req.input,
-                    &lead_path,
-                    lead,
-                    &req.selected_streams,
-                    &req.smart_cut_hints,
-                    false,
-                    (idx, total, base, span * 0.45),
-                    &progress_tx,
-                    cancel_rx,
-                )
-                .await?;
-
-                // Add a tiny +500us epsilon when seeking to `next_kf` so integer-truncated fractional
-                // frame timestamps (23.976/29.97 fps) never land 1us before the IDR and jump back a GOP.
-                let body_seek = if body.duration().0 > 2_000 {
-                    TimestampUs(body.start.0.saturating_add(500))
-                } else {
-                    body.start
-                };
-                let body_dur = TimestampUs(body.end.0.saturating_sub(body_seek.0).max(1));
-
-                run_single_segment_cut(
-                    tools,
-                    &req.input,
-                    &body_path,
-                    body_seek,
-                    body_dur,
-                    &req.selected_streams,
-                    &req.smart_cut_hints,
-                    false,
-                    (idx, total, base + span * 0.45, span * 0.40),
-                    &progress_tx,
-                    cancel_rx,
-                )
-                .await?;
-
-                concat_parts(
-                    tools,
-                    &temp_dir,
-                    &[lead_path, body_path],
-                    write_target,
-                    is_final_dest,
-                    plan.total_duration(),
-                    base + span * 0.85,
-                    span * 0.15,
-                    &progress_tx,
-                    cancel_rx,
-                )
-                .await?;
-            }
-            (None, None) => {
-                return Err(MediaEngineError::InvalidExport(
-                    "empty Smart Cut segment".into(),
-                ));
-            }
-        }
-
-        if let Some(ref mut tmp) = final_tmp {
-            replace_file(tmp.path(), &seg_dest).await?;
-            tmp.disarm();
-        }
-        produced_segments.push(seg_dest);
+        seg_dests.push(seg_dest);
     }
 
-    if total > 1 && req.mode == ExportMode::Merge {
+    let max_workers = export_parallelism(total);
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    let reencode_threads = if max_workers > 1 {
+        Some((cpus / max_workers).max(1))
+    } else {
+        None
+    };
+    let sem = Arc::new(Semaphore::new(max_workers));
+    let (abort_tx, shared_cancel) = spawn_cancel_bridge(cancel_rx.clone());
+    let agg = ParallelProgress::new(
+        total,
+        0.0,
+        seg_weight,
+        "Smart Cutting segments",
+        progress_tx.clone(),
+    );
+    let is_merge_multi = total > 1 && req.mode == ExportMode::Merge;
+    let is_final_dest = !is_merge_multi;
+    let mut set: JoinSet<Result<(usize, Vec<PathBuf>), MediaEngineError>> = JoinSet::new();
+
+    for (idx, (plan, seg_dest)) in plans.iter().cloned().zip(seg_dests).enumerate() {
+        let sem_c = sem.clone();
+        let tools_c = tools.clone();
+        let input_c = req.input.clone();
+        let streams_c = req.selected_streams.clone();
+        let hints_c = req.smart_cut_hints.clone();
+        let temp_dir_c = temp_dir.clone();
+        let ext_c = ext.clone();
+        let mut task_cancel = shared_cancel.clone();
+        let agg_c = agg.clone();
+
+        set.spawn(async move {
+            let _permit = sem_c
+                .acquire_owned()
+                .await
+                .map_err(|_| MediaEngineError::Cancelled)?;
+
+            // If no video stream is selected (audio-only export), Smart Cut partial-GOP video re-encode
+            // is unnecessary — stream-copy the full exact range directly!
+            let (effective_lead, effective_body) = if !has_video {
+                let combined = match (plan.leading_reencode, plan.stream_copy_body) {
+                    (Some(a), Some(b)) => TimeRange::new(a.start, b.end),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                (None, combined)
+            } else {
+                (plan.leading_reencode, plan.stream_copy_body)
+            };
+
+            let mut final_tmp =
+                is_final_dest.then(|| TempFileGuard::new(sibling_temp_output(&seg_dest)));
+            let write_target: &Path = final_tmp
+                .as_ref()
+                .map(TempFileGuard::path)
+                .unwrap_or(&seg_dest);
+
+            let produced_parts: Vec<PathBuf> = match (effective_lead, effective_body) {
+                (None, Some(body)) => {
+                    let agg_p = agg_c.clone();
+                    run_single_segment_cut(
+                        &tools_c,
+                        &input_c,
+                        write_target,
+                        body.start,
+                        body.duration(),
+                        &streams_c,
+                        &hints_c,
+                        is_final_dest,
+                        move |f| agg_p.update(idx, f),
+                        &mut task_cancel,
+                    )
+                    .await?;
+                    vec![seg_dest.clone()]
+                }
+                (Some(lead), None) => {
+                    let agg_p = agg_c.clone();
+                    run_partial_gop_reencode(
+                        &tools_c,
+                        &input_c,
+                        write_target,
+                        lead,
+                        &streams_c,
+                        &hints_c,
+                        is_final_dest,
+                        reencode_threads,
+                        move |f| agg_p.update(idx, f),
+                        &mut task_cancel,
+                    )
+                    .await?;
+                    vec![seg_dest.clone()]
+                }
+                (Some(lead), Some(body)) => {
+                    // Run leading partial-GOP re-encode AND stream-copy body CONCURRENTLY via `try_join!`
+                    let lead_path = temp_dir_c.join(format!("seg_{:04}_lead.{ext_c}", idx + 1));
+                    let body_path = temp_dir_c.join(format!("seg_{:04}_body.{ext_c}", idx + 1));
+
+                    let body_seek = if body.duration().0 > 2_000 {
+                        TimestampUs(body.start.0.saturating_add(500))
+                    } else {
+                        body.start
+                    };
+                    let body_dur = TimestampUs(body.end.0.saturating_sub(body_seek.0).max(1));
+
+                    let mut cancel_lead = task_cancel.clone();
+                    let mut cancel_body = task_cancel.clone();
+                    let agg_lead = agg_c.clone();
+                    let agg_body = agg_c.clone();
+
+                    let lead_fut = run_partial_gop_reencode(
+                        &tools_c,
+                        &input_c,
+                        &lead_path,
+                        lead,
+                        &streams_c,
+                        &hints_c,
+                        false,
+                        reencode_threads,
+                        move |f| agg_lead.update(idx, f * 0.60),
+                        &mut cancel_lead,
+                    );
+                    let body_fut = run_single_segment_cut(
+                        &tools_c,
+                        &input_c,
+                        &body_path,
+                        body_seek,
+                        body_dur,
+                        &streams_c,
+                        &hints_c,
+                        false,
+                        move |f| agg_body.update(idx, 0.60 + f * 0.30),
+                        &mut cancel_body,
+                    );
+                    tokio::try_join!(lead_fut, body_fut)?;
+
+                    if is_merge_multi {
+                        // Skip per-segment intermediate concat: feed `[lead_path, body_path]` directly
+                        // into the single final merge concat to halve disk I/O!
+                        vec![lead_path, body_path]
+                    } else {
+                        let agg_cat = agg_c.clone();
+                        concat_parts(
+                            &tools_c,
+                            &temp_dir_c,
+                            &[lead_path, body_path],
+                            write_target,
+                            is_final_dest,
+                            plan.total_duration(),
+                            move |f| agg_cat.update(idx, 0.90 + f * 0.10),
+                            &mut task_cancel,
+                        )
+                        .await?;
+                        vec![seg_dest.clone()]
+                    }
+                }
+                (None, None) => {
+                    return Err(MediaEngineError::InvalidExport(
+                        "empty Smart Cut segment".into(),
+                    ));
+                }
+            };
+
+            if let Some(ref mut tmp) = final_tmp {
+                replace_file(tmp.path(), &seg_dest).await?;
+                tmp.disarm();
+            }
+            agg_c.mark_done(idx);
+            Ok((idx, produced_parts))
+        });
+    }
+
+    let mut ordered_parts: Vec<Option<Vec<PathBuf>>> = vec![None; total];
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok(Ok((idx, parts))) => ordered_parts[idx] = Some(parts),
+            Ok(Err(e)) => {
+                let _ = abort_tx.send(true);
+                set.abort_all();
+                return Err(e);
+            }
+            Err(e) => {
+                let _ = abort_tx.send(true);
+                set.abort_all();
+                return Err(MediaEngineError::Internal(format!(
+                    "Smart Cut task panicked: {e}"
+                )));
+            }
+        }
+    }
+    let produced_segments: Vec<PathBuf> = ordered_parts.into_iter().flatten().flatten().collect();
+
+    if is_merge_multi {
         let total_dur_us: i64 = plans.iter().map(|p| p.total_duration().0.max(1)).sum();
         let mut tmp_guard = TempFileGuard::new(sibling_temp_output(&req.output));
+        let tx_merge = progress_tx.clone();
+        let merge_span = progress_scale - seg_weight;
         concat_parts(
             tools,
             &temp_dir,
@@ -658,9 +1014,14 @@ async fn run_smart_cut_export(
             tmp_guard.path(),
             true,
             TimestampUs(total_dur_us),
-            seg_weight,
-            progress_scale - seg_weight,
-            &progress_tx,
+            move |local_frac| {
+                let _ = tx_merge.send(ExportProgress {
+                    fraction: (seg_weight + local_frac * merge_span).clamp(0.0, 0.999),
+                    current_segment: total,
+                    total_segments: total,
+                    status: "Merging Smart Cut segments losslessly...".into(),
+                });
+            },
             cancel_rx,
         )
         .await?;
@@ -681,7 +1042,7 @@ fn subtitle_codec_for_container(output: &Path) -> &'static str {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_partial_gop_reencode(
+async fn run_partial_gop_reencode<F>(
     tools: &ToolPaths,
     input: &Path,
     output: &Path,
@@ -689,15 +1050,17 @@ async fn run_partial_gop_reencode(
     selected_streams: &[usize],
     hints: &SmartCutCodecHints,
     is_final_output: bool,
-    progress_window: (usize, usize, f32, f32),
-    progress_tx: &mpsc::UnboundedSender<ExportProgress>,
+    threads: Option<usize>,
+    on_progress: F,
     cancel_rx: &mut watch::Receiver<bool>,
-) -> Result<(), MediaEngineError> {
+) -> Result<(), MediaEngineError>
+where
+    F: Fn(f32),
+{
     if *cancel_rx.borrow() {
         return Err(MediaEngineError::Cancelled);
     }
 
-    let (seg_idx, total_segments, base_frac, span_frac) = progress_window;
     let dur = range.duration();
     if dur.0 <= 0 {
         return Err(MediaEngineError::InvalidExport(
@@ -730,6 +1093,9 @@ async fn run_partial_gop_reencode(
 
     let pix_fmt = hints.pix_fmt.as_deref().unwrap_or("yuv420p");
     cmd.args(["-c:v", v_encoder, "-pix_fmt", pix_fmt]);
+    if let Some(t) = threads {
+        cmd.args(["-threads", &t.to_string()]);
+    }
     match v_encoder {
         "libx264" | "libx265" => {
             cmd.args(["-crf", "16", "-preset", "fast"]);
@@ -816,22 +1182,7 @@ async fn run_partial_gop_reencode(
     cmd.arg(output);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
-    run_ffmpeg_with_progress(
-        cmd,
-        dur,
-        move |local_frac| ExportProgress {
-            fraction: (base_frac + local_frac * span_frac).clamp(0.0, 0.999),
-            current_segment: seg_idx + 1,
-            total_segments,
-            status: format!(
-                "Smart Cut: re-encoding leading GOP {}/{total_segments}...",
-                seg_idx + 1
-            ),
-        },
-        progress_tx,
-        cancel_rx,
-    )
-    .await
+    run_ffmpeg_with_progress(cmd, dur, on_progress, cancel_rx).await
 }
 
 fn map_video_encoder(codec: Option<&str>) -> Result<&'static str, MediaEngineError> {
@@ -867,7 +1218,7 @@ fn map_audio_encoder(codec: Option<&str>) -> &'static str {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_single_segment_cut(
+async fn run_single_segment_cut<F>(
     tools: &ToolPaths,
     input: &Path,
     output: &Path,
@@ -876,15 +1227,16 @@ async fn run_single_segment_cut(
     selected_streams: &[usize],
     hints: &SmartCutCodecHints,
     is_final_output: bool,
-    progress_window: (usize, usize, f32, f32),
-    progress_tx: &mpsc::UnboundedSender<ExportProgress>,
+    on_progress: F,
     cancel_rx: &mut watch::Receiver<bool>,
-) -> Result<(), MediaEngineError> {
+) -> Result<(), MediaEngineError>
+where
+    F: Fn(f32),
+{
     if *cancel_rx.borrow() {
         return Err(MediaEngineError::Cancelled);
     }
 
-    let (seg_idx, total_segments, base_frac, span_frac) = progress_window;
     if dur.0 <= 0 {
         return Err(MediaEngineError::InvalidExport(
             "segment duration must be positive".into(),
@@ -914,42 +1266,29 @@ async fn run_single_segment_cut(
     cmd.arg(output);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
-    run_ffmpeg_with_progress(
-        cmd,
-        dur,
-        move |local_frac| ExportProgress {
-            fraction: (base_frac + local_frac * span_frac).clamp(0.0, 0.999),
-            current_segment: seg_idx + 1,
-            total_segments,
-            status: format!("Stream-copying segment {}/{total_segments}...", seg_idx + 1),
-        },
-        progress_tx,
-        cancel_rx,
-    )
-    .await
+    run_ffmpeg_with_progress(cmd, dur, on_progress, cancel_rx).await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn concat_parts(
+async fn concat_parts<F>(
     tools: &ToolPaths,
     temp_dir: &Path,
     part_paths: &[PathBuf],
     output: &Path,
     is_final_output: bool,
     total_dur: TimestampUs,
-    base_frac: f32,
-    span_frac: f32,
-    progress_tx: &mpsc::UnboundedSender<ExportProgress>,
+    on_progress: F,
     cancel_rx: &mut watch::Receiver<bool>,
-) -> Result<(), MediaEngineError> {
+) -> Result<(), MediaEngineError>
+where
+    F: Fn(f32),
+{
     if *cancel_rx.borrow() {
         return Err(MediaEngineError::Cancelled);
     }
 
     let uid = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let manifest_path = temp_dir.join(format!("concat_list_{uid}.txt"));
-    // FFmpeg concat resolves relative entries relative to the manifest directory!
-    // Strip `temp_dir` prefix so both relative and absolute `req.output` paths work seamlessly.
     let manifest_entries: Vec<PathBuf> = part_paths
         .iter()
         .map(|p| {
@@ -983,30 +1322,17 @@ async fn concat_parts(
     cmd.arg(output);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
-    run_ffmpeg_with_progress(
-        cmd,
-        total_dur,
-        move |local_frac| ExportProgress {
-            fraction: (base_frac + local_frac * span_frac).clamp(0.0, 0.999),
-            current_segment: 1,
-            total_segments: 1,
-            status: "Merging segments losslessly...".into(),
-        },
-        progress_tx,
-        cancel_rx,
-    )
-    .await
+    run_ffmpeg_with_progress(cmd, total_dur, on_progress, cancel_rx).await
 }
 
 async fn run_ffmpeg_with_progress<F>(
     mut cmd: tokio::process::Command,
     expected_dur: TimestampUs,
-    make_progress: F,
-    progress_tx: &mpsc::UnboundedSender<ExportProgress>,
+    on_progress: F,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), MediaEngineError>
 where
-    F: Fn(f32) -> ExportProgress,
+    F: Fn(f32),
 {
     let mut child = cmd.spawn()?;
     let stdout = child
@@ -1049,7 +1375,7 @@ where
                             && let Ok(us) = val.trim().parse::<i64>()
                         {
                             let frac = (us.max(0) as f32 / expected_us).clamp(0.0, 1.0);
-                            let _ = progress_tx.send(make_progress(frac));
+                            on_progress(frac);
                         }
                     }
                     None => break,

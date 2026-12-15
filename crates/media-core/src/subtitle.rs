@@ -83,10 +83,7 @@ impl SubtitleCue {
 
     /// Visible character count ignoring HTML (`<i>`) and ASS override (`{\an8}`) tags and newlines.
     pub fn visible_char_count(&self) -> usize {
-        strip_markup_tags(&self.text)
-            .chars()
-            .filter(|c| *c != '\n' && *c != '\r')
-            .count()
+        visible_char_count_of(&self.text)
     }
 
     /// Characters per second (CPS) reading speed metric.
@@ -163,6 +160,8 @@ pub struct SubtitleTrack {
     active_cue_id: Option<u64>,
     next_id: u64,
     #[serde(skip)]
+    max_cue_duration_us: i64,
+    #[serde(skip)]
     undo_stack: Vec<SubtitleSnapshot>,
     #[serde(skip)]
     redo_stack: Vec<SubtitleSnapshot>,
@@ -183,6 +182,7 @@ impl SubtitleTrack {
             cues: Vec::new(),
             active_cue_id: None,
             next_id: 1,
+            max_cue_duration_us: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
@@ -213,9 +213,29 @@ impl SubtitleTrack {
         self.active_cue_id = id;
     }
 
-    /// Returns all cues visible at `playhead` (used by the live GPU video caption overlay).
+    /// Returns a tight slice of cues that may overlap `[start, end]` in O(log N) time
+    /// using sorted cue starts and the cached maximum cue duration.
+    pub fn cues_in_window(&self, start: TimestampUs, end: TimestampUs) -> &[SubtitleCue] {
+        if self.cues.is_empty() || end < start {
+            return &[];
+        }
+        let end_idx = self.cues.partition_point(|c| c.start <= end);
+        if end_idx == 0 {
+            return &[];
+        }
+        let start_idx = if self.max_cue_duration_us > 0 {
+            let lower = TimestampUs(start.0.saturating_sub(self.max_cue_duration_us));
+            self.cues[..end_idx].partition_point(|c| c.start < lower)
+        } else {
+            0
+        };
+        &self.cues[start_idx..end_idx]
+    }
+
+    /// Returns all cues visible at `playhead` in O(log N + k) time using sorted cue starts
+    /// and the cached maximum cue duration (exact even with overlapping multi-speaker cues).
     pub fn active_cues_at(&self, playhead: TimestampUs) -> Vec<&SubtitleCue> {
-        self.cues
+        self.cues_in_window(playhead, playhead)
             .iter()
             .filter(|c| c.start <= playhead && playhead < c.end)
             .collect()
@@ -250,6 +270,7 @@ impl SubtitleTrack {
         self.push_undo();
         self.cues.clear();
         self.active_cue_id = None;
+        self.max_cue_duration_us = 0;
     }
 
     /// Sanitizes cues, ordering, and `next_id` after deserialization from external JSON.
@@ -266,10 +287,20 @@ impl SubtitleTrack {
         }
     }
 
+    fn recompute_max_duration(&mut self) {
+        self.max_cue_duration_us = self
+            .cues
+            .iter()
+            .map(|c| c.duration().0.max(0))
+            .max()
+            .unwrap_or(0);
+    }
+
     fn restore(&mut self, snap: SubtitleSnapshot) {
         self.cues = snap.cues;
         self.active_cue_id = snap.active_cue_id;
         self.next_id = snap.next_id;
+        self.recompute_max_duration();
     }
 
     pub fn undo(&mut self) -> bool {
@@ -304,6 +335,7 @@ impl SubtitleTrack {
 
     fn sort_cues(&mut self) {
         self.cues.sort_by_key(|c| (c.start, c.end, c.id));
+        self.recompute_max_duration();
     }
 
     pub fn add_cue(
@@ -406,7 +438,10 @@ impl SubtitleTrack {
             .position(|c| c.id == cue_id)
             .ok_or(SubtitleError::CueNotFound(cue_id))?;
         self.push_undo();
-        self.cues.remove(idx);
+        let removed = self.cues.remove(idx);
+        if removed.duration().0 >= self.max_cue_duration_us {
+            self.recompute_max_duration();
+        }
         if self.active_cue_id == Some(cue_id) {
             self.active_cue_id = self
                 .cues
@@ -534,6 +569,7 @@ impl SubtitleTrack {
             self.push_undo();
             sorted.sort_by_key(|c| (c.start, c.end, c.id));
             self.cues = sorted;
+            self.recompute_max_duration();
         }
         fixed
     }
@@ -618,7 +654,7 @@ impl SubtitleTrack {
                     continue;
                 }
                 let mut next_source_ids: Vec<(u64, usize)> = Vec::new();
-                for cue in &self.cues {
+                for cue in self.cues_in_window(range.start, range.end) {
                     let clipped_start = cue.start.max(range.start);
                     let clipped_end = cue.end.min(range.end);
                     if clipped_end > clipped_start {
@@ -667,7 +703,7 @@ impl SubtitleTrack {
                     if range.end <= range.start {
                         return out;
                     }
-                    for cue in &self.cues {
+                    for cue in self.cues_in_window(range.start, range.end) {
                         let clipped_start = cue.start.max(range.start);
                         let clipped_end = cue.end.min(range.end);
                         if clipped_end > clipped_start {
@@ -1028,25 +1064,59 @@ fn format_ass_ts(t: TimestampUs) -> String {
     format!("{hours}:{mins:02}:{secs:02}.{cs:02}")
 }
 
+/// Zero-allocation visible character count matching `strip_markup_tags` while excluding newlines.
+fn visible_char_count_of(s: &str) -> usize {
+    if !s.as_bytes().iter().any(|&b| b == b'<' || b == b'{') {
+        return s.chars().filter(|&c| c != '\n' && c != '\r').count();
+    }
+    let bytes = s.as_bytes();
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = s[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        if ch == '<' || ch == '{' {
+            let close = if ch == '<' { b'>' } else { b'}' };
+            let open = bytes[i];
+            if let Some(rel) = bytes[i + 1..].iter().position(|&b| b == close || b == open)
+                && bytes[i + 1 + rel] == close
+            {
+                i += rel + 2;
+                continue;
+            }
+        }
+        if ch != '\n' && ch != '\r' {
+            count += 1;
+        }
+        i += ch_len;
+    }
+    count
+}
+
 /// Strips well-formed HTML (`<i>...</i>`) and ASS override (`{\an8}`) markup tags while preserving
 /// literal unmatched characters such as `"I <3 Rust"` or `"a < b"`.
 pub fn strip_markup_tags(s: &str) -> String {
+    if !s.as_bytes().iter().any(|&b| b == b'<' || b == b'{') {
+        return s.to_string();
+    }
+    let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
-    let chars: Vec<char> = s.chars().collect();
     let mut i = 0usize;
-    while i < chars.len() {
-        let ch = chars[i];
+    while i < bytes.len() {
+        let ch = s[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
         if ch == '<' || ch == '{' {
-            let close = if ch == '<' { '>' } else { '}' };
-            if let Some(rel) = chars[i + 1..].iter().position(|&c| c == close || c == ch)
-                && chars[i + 1 + rel] == close
+            let close = if ch == '<' { b'>' } else { b'}' };
+            let open = bytes[i];
+            if let Some(rel) = bytes[i + 1..].iter().position(|&b| b == close || b == open)
+                && bytes[i + 1 + rel] == close
             {
                 i += rel + 2;
                 continue;
             }
         }
         out.push(ch);
-        i += 1;
+        i += ch_len;
     }
     out
 }

@@ -6,7 +6,7 @@ use crate::widgets::timeline_canvas::{TimelineCanvas, TimelineEvent};
 use crate::widgets::track_panel;
 use crate::widgets::video_viewport::VideoViewport;
 use iced::keyboard::{self, Key, Modifiers, key::Named};
-use iced::widget::{button, column, container, row, stack, text};
+use iced::widget::{button, canvas, column, container, row, stack, text};
 use iced::{Alignment, Color, Element, Event, Font, Length, Padding, Subscription, Task, window};
 use media_core::{
     CutList, CutMode, MediaInfo, PeakPyramid, ProbeSource, ProjectFile, SilenceConfig, SnapMode,
@@ -19,7 +19,7 @@ use media_engine::{
     WhisperModelPreset, Yuv420Frame, discover_local_models, extract_embedded_subtitle, probe_media,
     run_lossless_export, run_whisper_transcription, spawn_waveform_extraction,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -88,11 +88,13 @@ struct LoadedSession {
     cut_list: CutList,
     subtitles: Option<SubtitleTrack>,
     subtitle_issues: Vec<SubtitleIssue>,
+    subtitle_issue_ids: HashSet<u64>,
     selected_streams: BTreeSet<usize>,
     playhead: TimestampUs,
     view_start: TimestampUs,
     view_end: TimestampUs,
     playing: bool,
+    awaiting_scrub_frame: bool,
     clock: MasterClock,
     audio: AudioPlayer,
     decoder: Option<VideoDecoderHandle>,
@@ -100,15 +102,22 @@ struct LoadedSession {
     waveform_rx: Option<watch::Receiver<Arc<PeakPyramid>>>,
     waveform_cancel: Option<watch::Sender<bool>>,
     latest_waveform: Option<Arc<PeakPyramid>>,
+    timeline_cache: canvas::Cache,
 }
 
 impl LoadedSession {
+    fn invalidate_timeline_cache(&self) {
+        self.timeline_cache.clear();
+    }
+
     fn refresh_subtitle_issues(&mut self) {
         self.subtitle_issues = self
             .subtitles
             .as_ref()
             .map(|t| t.lint(SubtitleLintConfig::default()))
             .unwrap_or_default();
+        self.subtitle_issue_ids = self.subtitle_issues.iter().map(|i| i.cue_id).collect();
+        self.invalidate_timeline_cache();
     }
 
     fn has_selected_video(&self) -> bool {
@@ -273,16 +282,39 @@ impl AppState {
         }
     }
 
-    pub fn subscription(&self) -> Subscription<Message> {
-        let events = iced::event::listen().map(Message::GlobalEvent);
-        if self.session.is_some()
+    /// Adaptive UI polling interval to achieve 0% idle CPU when paused and settled:
+    /// - 60 Hz (`16 ms`) during active playback or pending scrub decode.
+    /// - 20 Hz (`50 ms`) when only background waveform/export/transcription progress is running.
+    /// - `None` (0 timers, 0 wakeups/sec) when idle.
+    pub fn tick_interval(&self) -> Option<Duration> {
+        let needs_fast_tick = self.session.as_ref().is_some_and(|s| {
+            s.playing
+                || s.awaiting_scrub_frame
+                || s.decoder.as_ref().is_some_and(|d| d.has_pending_scrub())
+        });
+        if needs_fast_tick {
+            return Some(Duration::from_millis(16));
+        }
+        let has_bg_work = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.waveform_rx.is_some())
             || matches!(
                 self.export_phase,
                 ExportPhase::Running(_) | ExportPhase::Cancelling
             )
-            || matches!(self.transcribe_phase, TranscribePhase::Running(_))
-        {
-            let tick = iced::time::every(Duration::from_millis(16)).map(|_| Message::Tick);
+            || matches!(self.transcribe_phase, TranscribePhase::Running(_));
+        if has_bg_work {
+            Some(Duration::from_millis(50))
+        } else {
+            None
+        }
+    }
+
+    pub fn subscription(&self) -> Subscription<Message> {
+        let events = iced::event::listen().map(Message::GlobalEvent);
+        if let Some(interval) = self.tick_interval() {
+            let tick = iced::time::every(interval).map(|_| Message::Tick);
             Subscription::batch([events, tick])
         } else {
             events
@@ -509,6 +541,8 @@ impl AppState {
                     .as_ref()
                     .map(|t| t.lint(SubtitleLintConfig::default()))
                     .unwrap_or_default();
+                let subtitle_issue_ids: HashSet<u64> =
+                    subtitle_issues.iter().map(|i| i.cue_id).collect();
 
                 // Explicitly drop previous session (audio stream + decoder + waveform worker) BEFORE
                 // opening the new `cpal::Stream` so exclusive audio backends never collide!
@@ -525,6 +559,7 @@ impl AppState {
                 } else {
                     None
                 };
+                let awaiting_scrub_frame = decoder.is_some();
 
                 let (waveform_rx, waveform_cancel) = match info.primary_audio_track() {
                     Some(aud) => {
@@ -546,11 +581,13 @@ impl AppState {
                     cut_list,
                     subtitles: restored_subtitles,
                     subtitle_issues,
+                    subtitle_issue_ids,
                     selected_streams,
                     playhead: TimestampUs::ZERO,
                     view_start: TimestampUs::ZERO,
                     view_end: TimestampUs(duration.0.max(1)),
                     playing: false,
+                    awaiting_scrub_frame,
                     clock,
                     audio,
                     decoder,
@@ -558,6 +595,7 @@ impl AppState {
                     waveform_rx,
                     waveform_cancel,
                     latest_waveform: None,
+                    timeline_cache: canvas::Cache::new(),
                 });
                 Task::none()
             }
@@ -574,29 +612,58 @@ impl AppState {
 
             Message::Tick => {
                 if let Some(ref mut sess) = self.session {
-                    if let Some(ref dec) = sess.decoder
-                        && let Some(frame) = dec.latest_frame()
-                    {
-                        let is_newer = sess
-                            .latest_frame
-                            .as_ref()
-                            .is_none_or(|cur| frame.generation != cur.generation);
-                        if is_newer {
-                            sess.latest_frame = Some(frame);
+                    if let Some(ref dec) = sess.decoder {
+                        // Observe scrub settle BEFORE reading `latest_frame()` so the SeqCst
+                        // happens-before chain guarantees we never clear `awaiting_scrub_frame`
+                        // before picking up the final decoded frame.
+                        let settled = !dec.has_pending_scrub();
+                        if let Some(frame) = dec.latest_frame() {
+                            let is_newer = sess
+                                .latest_frame
+                                .as_ref()
+                                .is_none_or(|cur| frame.generation != cur.generation);
+                            if is_newer {
+                                sess.latest_frame = Some(frame);
+                            }
                         }
+                        if sess.awaiting_scrub_frame && settled {
+                            sess.awaiting_scrub_frame = false;
+                        }
+                    } else {
+                        sess.awaiting_scrub_frame = false;
                     }
                     if let Some(ref mut rx) = sess.waveform_rx {
-                        if rx.has_changed().unwrap_or(false) {
-                            let latest = rx.borrow_and_update().clone();
-                            let done = latest.is_finished();
-                            sess.latest_waveform = Some(latest);
-                            if done {
-                                sess.waveform_rx = None;
+                        match rx.has_changed() {
+                            Ok(true) => {
+                                let latest = rx.borrow_and_update().clone();
+                                let done = latest.is_finished();
+                                sess.latest_waveform = Some(latest);
+                                sess.invalidate_timeline_cache();
+                                if done {
+                                    sess.waveform_rx = None;
+                                }
                             }
-                        } else if sess.latest_waveform.is_none() {
-                            let initial = rx.borrow().clone();
-                            if initial.is_finished() || initial.level_len(0) > 0 {
-                                sess.latest_waveform = Some(initial);
+                            Ok(false) => {
+                                if sess.latest_waveform.is_none() {
+                                    let initial = rx.borrow().clone();
+                                    if initial.is_finished() || initial.level_len(0) > 0 {
+                                        let done = initial.is_finished();
+                                        sess.latest_waveform = Some(initial);
+                                        sess.invalidate_timeline_cache();
+                                        if done {
+                                            sess.waveform_rx = None;
+                                        }
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                // Worker finished and dropped its sender: take final snapshot and stop polling.
+                                let final_wf = rx.borrow().clone();
+                                if final_wf.level_len(0) > 0 || final_wf.is_finished() {
+                                    sess.latest_waveform = Some(final_wf);
+                                    sess.invalidate_timeline_cache();
+                                }
+                                sess.waveform_rx = None;
                             }
                         }
                     }
@@ -608,6 +675,7 @@ impl AppState {
                                 dec.pause();
                             }
                             sess.playing = false;
+                            sess.awaiting_scrub_frame = false;
                             sess.playhead = sess.info.duration;
                         } else {
                             sess.playhead = now_pts;
@@ -642,6 +710,7 @@ impl AppState {
                             dec.pause();
                         }
                         sess.playing = false;
+                        sess.awaiting_scrub_frame = false;
                     } else {
                         let start = if sess.playhead >= sess.info.duration {
                             TimestampUs::ZERO
@@ -655,6 +724,7 @@ impl AppState {
                             dec.start_playback(start);
                         }
                         sess.playing = true;
+                        sess.awaiting_scrub_frame = false;
                     }
                 }
                 Task::none()
@@ -692,9 +762,11 @@ impl AppState {
             Message::SetInAtPlayhead => {
                 if let Some(ref mut sess) = self.session
                     && let Some(id) = sess.cut_list.active_segment_id()
-                    && let Err(e) = sess.cut_list.set_in_point(id, sess.playhead)
                 {
-                    self.status_message = Some(e.to_string());
+                    match sess.cut_list.set_in_point(id, sess.playhead) {
+                        Ok(()) => sess.invalidate_timeline_cache(),
+                        Err(e) => self.status_message = Some(e.to_string()),
+                    }
                 }
                 Task::none()
             }
@@ -702,9 +774,11 @@ impl AppState {
             Message::SetOutAtPlayhead => {
                 if let Some(ref mut sess) = self.session
                     && let Some(id) = sess.cut_list.active_segment_id()
-                    && let Err(e) = sess.cut_list.set_out_point(id, sess.playhead)
                 {
-                    self.status_message = Some(e.to_string());
+                    match sess.cut_list.set_out_point(id, sess.playhead) {
+                        Ok(()) => sess.invalidate_timeline_cache(),
+                        Err(e) => self.status_message = Some(e.to_string()),
+                    }
                 }
                 Task::none()
             }
@@ -720,6 +794,9 @@ impl AppState {
                     CutMode::KeyframeSnap(SnapMode::Exact) => CutMode::SmartCut,
                     CutMode::SmartCut => CutMode::KeyframeSnap(SnapMode::PreviousKeyframe),
                 };
+                if let Some(ref sess) = self.session {
+                    sess.invalidate_timeline_cache();
+                }
                 Task::none()
             }
 
@@ -733,6 +810,7 @@ impl AppState {
                         self.editing_cue = None;
                     } else {
                         sess.cut_list.undo();
+                        sess.invalidate_timeline_cache();
                         self.renaming_segment = None;
                     }
                 }
@@ -749,6 +827,7 @@ impl AppState {
                         self.editing_cue = None;
                     } else {
                         sess.cut_list.redo();
+                        sess.invalidate_timeline_cache();
                         self.renaming_segment = None;
                     }
                 }
@@ -759,6 +838,7 @@ impl AppState {
                 if let Some(ref mut sess) = self.session {
                     sess.view_start = TimestampUs::ZERO;
                     sess.view_end = TimestampUs(sess.info.duration.0.max(1));
+                    sess.invalidate_timeline_cache();
                 }
                 Task::none()
             }
@@ -794,6 +874,7 @@ impl AppState {
                         if let Some(ref mut sess) = self.session {
                             let _ = sess.cut_list.set_active_segment(id);
                             sess.cut_list.push_undo_checkpoint();
+                            sess.invalidate_timeline_cache();
                         }
                     }
                     TimelineEvent::MoveSegmentStart { id, time } => {
@@ -812,6 +893,7 @@ impl AppState {
                             if clamped < cur_end
                                 && sess.cut_list.set_in_point_no_undo(id, clamped).is_ok()
                             {
+                                sess.invalidate_timeline_cache();
                                 target = Some(clamped);
                             }
                         }
@@ -835,6 +917,7 @@ impl AppState {
                                 if clamped > cur_start
                                     && sess.cut_list.set_out_point_no_undo(id, clamped).is_ok()
                                 {
+                                    sess.invalidate_timeline_cache();
                                     target = Some(clamped);
                                 }
                             }
@@ -848,6 +931,7 @@ impl AppState {
                             && let Some(ref mut sub) = sess.subtitles
                         {
                             sub.set_active_cue(Some(id));
+                            sess.invalidate_timeline_cache();
                             self.renaming_segment = None;
                             self.editing_cue = None;
                             self.sidebar_tab = SidebarTab::Subtitles;
@@ -860,6 +944,7 @@ impl AppState {
                         {
                             sub.set_active_cue(Some(id));
                             sub.push_undo_checkpoint();
+                            sess.invalidate_timeline_cache();
                             self.renaming_segment = None;
                             self.editing_cue = None;
                             self.sidebar_tab = SidebarTab::Subtitles;
@@ -936,8 +1021,9 @@ impl AppState {
                     SegmentAction::CommitRename => {
                         if let Some((id, label)) = self.renaming_segment.take()
                             && let Some(ref mut sess) = self.session
+                            && sess.cut_list.rename_segment(id, label).is_ok()
                         {
-                            let _ = sess.cut_list.rename_segment(id, label);
+                            sess.invalidate_timeline_cache();
                         }
                     }
                     SegmentAction::CancelRename => {
@@ -970,6 +1056,7 @@ impl AppState {
                                     .collect();
                                 match sess.cut_list.replace_with_ranges(&labeled) {
                                     Ok(()) => {
+                                        sess.invalidate_timeline_cache();
                                         self.renaming_segment = None;
                                         self.status_message = Some(format!(
                                             "Auto-cut removed {} silence gap(s) -> {} clip(s)",
@@ -985,19 +1072,24 @@ impl AppState {
                         }
                     }
                     SegmentAction::Select(id) => {
-                        if let Some(ref mut sess) = self.session {
-                            let _ = sess.cut_list.set_active_segment(id);
+                        if let Some(ref mut sess) = self.session
+                            && sess.cut_list.set_active_segment(id).is_ok()
+                        {
+                            sess.invalidate_timeline_cache();
                         }
                     }
                     SegmentAction::Toggle(id) => {
-                        if let Some(ref mut sess) = self.session {
-                            let _ = sess.cut_list.toggle_segment(id);
+                        if let Some(ref mut sess) = self.session
+                            && sess.cut_list.toggle_segment(id).is_ok()
+                        {
+                            sess.invalidate_timeline_cache();
                         }
                     }
                     SegmentAction::Delete(id) => {
                         if let Some(ref mut sess) = self.session {
                             match sess.cut_list.delete_segment(id) {
                                 Ok(()) => {
+                                    sess.invalidate_timeline_cache();
                                     if self
                                         .renaming_segment
                                         .as_ref()
@@ -1014,10 +1106,11 @@ impl AppState {
                         self.seek_to(t);
                     }
                     SegmentAction::SplitAtPlayhead => {
-                        if let Some(ref mut sess) = self.session
-                            && let Err(e) = sess.cut_list.split_at(sess.playhead)
-                        {
-                            self.status_message = Some(e.to_string());
+                        if let Some(ref mut sess) = self.session {
+                            match sess.cut_list.split_at(sess.playhead) {
+                                Ok(_) => sess.invalidate_timeline_cache(),
+                                Err(e) => self.status_message = Some(e.to_string()),
+                            }
                         }
                     }
                     SegmentAction::AddAtPlayhead => {
@@ -1036,14 +1129,16 @@ impl AppState {
                                     sess.info.duration,
                                 )
                             };
-                            if let Err(err) = sess.cut_list.add_segment(s, e, "") {
-                                self.status_message = Some(err.to_string());
+                            match sess.cut_list.add_segment(s, e, "") {
+                                Ok(_) => sess.invalidate_timeline_cache(),
+                                Err(err) => self.status_message = Some(err.to_string()),
                             }
                         }
                     }
                     SegmentAction::InvertAll => {
                         if let Some(ref mut sess) = self.session {
                             sess.cut_list.invert_enabled();
+                            sess.invalidate_timeline_cache();
                         }
                     }
                     SegmentAction::LoadChapters => {
@@ -1051,6 +1146,7 @@ impl AppState {
                             let count = sess.info.chapters.len();
                             match sess.cut_list.load_from_chapters(&sess.info.chapters) {
                                 Ok(()) => {
+                                    sess.invalidate_timeline_cache();
                                     self.renaming_segment = None;
                                     self.status_message =
                                         Some(format!("Loaded {count} chapter(s) as segments"));
@@ -1062,6 +1158,7 @@ impl AppState {
                     SegmentAction::ResetAll => {
                         if let Some(ref mut sess) = self.session {
                             sess.cut_list.reset();
+                            sess.invalidate_timeline_cache();
                             self.renaming_segment = None;
                         }
                     }
@@ -1622,6 +1719,7 @@ impl AppState {
                     && let Some(ref mut sub) = sess.subtitles
                 {
                     sub.set_active_cue(Some(id));
+                    sess.invalidate_timeline_cache();
                     self.editing_cue = None;
                 }
                 self.seek_to(t);
@@ -1828,6 +1926,7 @@ impl AppState {
                             .iter()
                             .find(|c| c.id == next_cue_id)
                             .map(|c| c.start);
+                        sess.invalidate_timeline_cache();
                         start.map(|t| (t, detail))
                     } else {
                         None
@@ -2016,6 +2115,7 @@ impl AppState {
             sess.clock.seek(clamped);
             if let Some(ref dec) = sess.decoder {
                 dec.request_scrub_frame(clamped);
+                sess.awaiting_scrub_frame = true;
             }
         }
     }
@@ -2039,6 +2139,7 @@ impl AppState {
             }
             sess.view_start = TimestampUs(new_start);
             sess.view_end = TimestampUs(new_end.max(new_start + 1));
+            sess.invalidate_timeline_cache();
         }
     }
 
@@ -2050,6 +2151,7 @@ impl AppState {
                 (sess.view_start.0.saturating_add(delta_us)).clamp(0, (total - span).max(0));
             sess.view_start = TimestampUs(new_start);
             sess.view_end = TimestampUs((new_start + span).min(total));
+            sess.invalidate_timeline_cache();
         }
     }
 
@@ -2484,7 +2586,8 @@ impl AppState {
                 snap_mode: self.effective_snap_mode(),
                 waveform: sess.latest_waveform.as_ref(),
                 subtitles: sess.subtitles.as_ref(),
-                subtitle_issues: &sess.subtitle_issues,
+                subtitle_issue_ids: &sess.subtitle_issue_ids,
+                static_cache: &sess.timeline_cache,
             }
             .view(Message::Timeline),
         )
@@ -3016,5 +3119,52 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[tokio::test]
+    async fn test_app_state_phase7_adaptive_idle_tick_interval() {
+        let (mut app, _) = AppState::boot(None);
+        // Welcome screen with no session -> 0 timers / 0 wakeups/sec.
+        assert_eq!(app.tick_interval(), None);
+
+        // Open a video: initially awaiting frame 0 -> 60 Hz fast tick (16 ms).
+        let _ = app.update(Message::MediaProbed(0, Ok(sample_media_info())));
+        assert_eq!(app.tick_interval(), Some(Duration::from_millis(16)));
+
+        // Once scrub settles and waveform completes, paused session drops to 0 timers (0% idle CPU)!
+        if let Some(ref mut sess) = app.session {
+            if let Some(ref dec) = sess.decoder {
+                dec.pause();
+            }
+            sess.waveform_rx = None;
+        }
+        let _ = app.update(Message::Tick);
+        assert_eq!(
+            app.tick_interval(),
+            None,
+            "paused & settled session must run zero idle timers"
+        );
+
+        // Seeking re-activates fast 16 ms tick until scrub completes.
+        let _ = app.update(Message::Seek(TimestampUs::from_millis(2_000)));
+        assert_eq!(app.tick_interval(), Some(Duration::from_millis(16)));
+        if let Some(ref mut sess) = app.session
+            && let Some(ref dec) = sess.decoder
+        {
+            dec.pause();
+        }
+        let _ = app.update(Message::Tick);
+        assert_eq!(app.tick_interval(), None);
+
+        // Background export while paused runs at lighter 20 Hz (50 ms), then drops back to None.
+        app.export_phase = ExportPhase::Running(ExportProgress {
+            fraction: 0.5,
+            current_segment: 1,
+            total_segments: 2,
+            status: "Copying...".into(),
+        });
+        assert_eq!(app.tick_interval(), Some(Duration::from_millis(50)));
+        app.export_phase = ExportPhase::Ready;
+        assert_eq!(app.tick_interval(), None);
     }
 }

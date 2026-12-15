@@ -50,6 +50,8 @@ pub struct VideoDecoderHandle {
     cmd_tx: watch::Sender<DecoderCommand>,
     frame_rx: watch::Receiver<Option<Arc<Yuv420Frame>>>,
     seq: AtomicU64,
+    requested_scrub_seq: AtomicU64,
+    completed_scrub_seq: Arc<AtomicU64>,
     active_workers: Arc<AtomicUsize>,
     peak_active_workers: Arc<AtomicUsize>,
     preview_width: u32,
@@ -78,6 +80,7 @@ impl VideoDecoderHandle {
 
         let (cmd_tx, cmd_rx) = watch::channel(DecoderCommand::Idle);
         let (frame_tx, frame_rx) = watch::channel::<Option<Arc<Yuv420Frame>>>(None);
+        let completed_scrub_seq = Arc::new(AtomicU64::new(0));
         let active_workers = Arc::new(AtomicUsize::new(0));
         let peak_active_workers = Arc::new(AtomicUsize::new(0));
 
@@ -94,6 +97,7 @@ impl VideoDecoderHandle {
                 clock,
                 cmd_rx,
                 frame_tx,
+                completed_scrub_seq.clone(),
                 active_workers.clone(),
                 peak_active_workers.clone(),
             ));
@@ -103,6 +107,8 @@ impl VideoDecoderHandle {
             cmd_tx,
             frame_rx,
             seq: AtomicU64::new(1),
+            requested_scrub_seq: AtomicU64::new(0),
+            completed_scrub_seq,
             active_workers,
             peak_active_workers,
             preview_width: preview_w,
@@ -116,16 +122,30 @@ impl VideoDecoderHandle {
 
     pub fn request_scrub_frame(&self, pts: TimestampUs) {
         let seq = self.seq.fetch_add(1, Ordering::SeqCst);
+        self.requested_scrub_seq.store(seq, Ordering::SeqCst);
         let _ = self.cmd_tx.send(DecoderCommand::Scrub { seq, pts });
     }
 
     pub fn start_playback(&self, from: TimestampUs) {
         let seq = self.seq.fetch_add(1, Ordering::SeqCst);
+        let cur_req = self.requested_scrub_seq.load(Ordering::SeqCst);
+        self.completed_scrub_seq
+            .fetch_max(cur_req, Ordering::SeqCst);
         let _ = self.cmd_tx.send(DecoderCommand::Play { seq, from });
     }
 
     pub fn pause(&self) {
+        let cur_req = self.requested_scrub_seq.load(Ordering::SeqCst);
+        self.completed_scrub_seq
+            .fetch_max(cur_req, Ordering::SeqCst);
         let _ = self.cmd_tx.send(DecoderCommand::Idle);
+    }
+
+    /// Returns `true` while the most recently requested scrub decode has not yet finished
+    /// publishing its frame (or terminating on decode error).
+    pub fn has_pending_scrub(&self) -> bool {
+        self.requested_scrub_seq.load(Ordering::SeqCst)
+            > self.completed_scrub_seq.load(Ordering::SeqCst)
     }
 
     pub fn latest_frame(&self) -> Option<Arc<Yuv420Frame>> {
@@ -181,6 +201,7 @@ async fn decoder_actor_loop(
     clock: MasterClock,
     mut cmd_rx: watch::Receiver<DecoderCommand>,
     frame_tx: watch::Sender<Option<Arc<Yuv420Frame>>>,
+    completed_scrub_seq: Arc<AtomicU64>,
     active_workers: Arc<AtomicUsize>,
     peak_active_workers: Arc<AtomicUsize>,
 ) {
@@ -200,7 +221,7 @@ async fn decoder_actor_loop(
                     break 'actor;
                 }
             }
-            DecoderCommand::Scrub { pts, .. } => {
+            DecoderCommand::Scrub { seq, pts } => {
                 let requested_pts = pts.clamp(TimestampUs::ZERO, duration);
                 // Keep seek target slightly before EOF so scrubbing to exact `duration` still decodes the last frame.
                 let seek_pts = if duration.0 > frame_step_us && requested_pts >= duration {
@@ -241,6 +262,7 @@ async fn decoder_actor_loop(
                     .stderr(Stdio::null());
 
                 let Ok(mut child) = command.spawn() else {
+                    completed_scrub_seq.fetch_max(seq, Ordering::SeqCst);
                     if !cmd_rx.has_changed().unwrap_or(false) && cmd_rx.changed().await.is_err() {
                         break 'actor;
                     }
@@ -249,6 +271,7 @@ async fn decoder_actor_loop(
                 let Some(mut stdout) = child.stdout.take() else {
                     let _ = child.kill().await;
                     let _ = child.wait().await;
+                    completed_scrub_seq.fetch_max(seq, Ordering::SeqCst);
                     continue 'actor;
                 };
 
@@ -268,19 +291,24 @@ async fn decoder_actor_loop(
                     }
                 };
 
-                if read_result.is_ok() && !cmd_rx.has_changed().unwrap_or(true) {
-                    let gen_id = GLOBAL_FRAME_GEN.fetch_add(1, Ordering::Relaxed);
-                    let frame = build_yuv_frame(
-                        gen_id,
-                        width,
-                        height,
-                        requested_pts,
-                        color_space,
-                        &buf,
-                        y_len,
-                        uv_len,
-                    );
-                    let _ = frame_tx.send(Some(Arc::new(frame)));
+                if !cmd_rx.has_changed().unwrap_or(true) {
+                    if read_result.is_ok() {
+                        let gen_id = GLOBAL_FRAME_GEN.fetch_add(1, Ordering::Relaxed);
+                        let frame = build_yuv_frame(
+                            gen_id,
+                            width,
+                            height,
+                            requested_pts,
+                            color_space,
+                            &buf,
+                            y_len,
+                            uv_len,
+                        );
+                        let _ = frame_tx.send(Some(Arc::new(frame)));
+                    }
+                    // Publish completion strictly AFTER `frame_tx.send` so UI consumers observing
+                    // `!has_pending_scrub()` are guaranteed to read the new frame.
+                    completed_scrub_seq.fetch_max(seq, Ordering::SeqCst);
                 }
 
                 // Wait for next command if none is already pending.
