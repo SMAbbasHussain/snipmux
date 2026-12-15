@@ -13,7 +13,8 @@ pub use audio::{AudioPlayer, MasterClock};
 pub use decoder::{DecoderStats, VideoDecoderHandle, Yuv420Frame, compute_even_preview_dims};
 pub use discovery::ToolPaths;
 pub use export::{
-    ExportMode, ExportProgress, ExportRequest, format_concat_manifest, run_lossless_export,
+    ExportMode, ExportProgress, ExportRequest, SmartCutCodecHints, format_concat_manifest,
+    run_lossless_export,
 };
 pub use ffprobe::probe_with_ffprobe;
 pub use probe_pipeline::probe_media;

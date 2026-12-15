@@ -1,7 +1,7 @@
 use crate::theme;
 use iced::widget::{button, column, container, progress_bar, row, text};
 use iced::{Alignment, Element, Font, Length};
-use media_core::{EffectiveSegment, TimestampUs};
+use media_core::{CutMode, EffectiveSegment, TimestampUs};
 use media_engine::{ExportMode, ExportProgress};
 use std::path::PathBuf;
 
@@ -25,8 +25,11 @@ pub enum ExportPhase {
     Failed(String),
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn view<'a, Message: Clone + 'a>(
     segments: &[EffectiveSegment],
+    cut_mode: CutMode,
+    smart_reencode_edges: usize,
     stream_count: usize,
     mode: ExportMode,
     container_ext: &str,
@@ -34,16 +37,33 @@ pub fn view<'a, Message: Clone + 'a>(
     on_action: impl Fn(ExportModalAction) -> Message + Copy + 'a,
 ) -> Element<'a, Message> {
     let total_us: i64 = segments.iter().map(|s| s.effective_duration().0).sum();
-    let has_keyframe_warning = segments.iter().any(|s| s.requires_keyframe_warning);
+    let has_keyframe_warning =
+        cut_mode != CutMode::SmartCut && segments.iter().any(|s| s.requires_keyframe_warning);
     let is_running = matches!(phase, ExportPhase::Running(_));
 
+    let (title_label, badge_text, badge_color) = match cut_mode {
+        CutMode::SmartCut if smart_reencode_edges > 0 => (
+            "Smart Cut Export",
+            format!("SMART CUT · {smart_reencode_edges} PARTIAL GOP"),
+            theme::ACCENT_BLUE,
+        ),
+        CutMode::SmartCut => (
+            "Smart Cut Export",
+            "100% STREAM COPY (ALIGNED)".to_string(),
+            theme::ACCENT_CYAN,
+        ),
+        CutMode::KeyframeSnap(_) => (
+            "Lossless Export (-c copy)",
+            "ZERO RE-ENCODE".to_string(),
+            theme::ACCENT_CYAN,
+        ),
+    };
+
     let title_row = row![
-        text("Lossless Export (-c copy)")
-            .size(18)
-            .color(theme::TEXT_PRIMARY),
-        container(text("ZERO RE-ENCODE").size(10).font(Font::MONOSPACE))
+        text(title_label).size(18).color(theme::TEXT_PRIMARY),
+        container(text(badge_text).size(10).font(Font::MONOSPACE))
             .padding([3, 7])
-            .style(theme::pill_badge(theme::ACCENT_CYAN)),
+            .style(theme::pill_badge(badge_color)),
     ]
     .spacing(10)
     .align_y(Alignment::Center);

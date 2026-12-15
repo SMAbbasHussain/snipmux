@@ -7,10 +7,14 @@ use crate::widgets::video_viewport::VideoViewport;
 use iced::keyboard::{self, Key, Modifiers, key::Named};
 use iced::widget::{button, column, container, row, stack, text};
 use iced::{Alignment, Element, Event, Font, Length, Subscription, Task, window};
-use media_core::{CutList, MediaInfo, PeakPyramid, ProbeSource, SnapMode, TimestampUs};
+use media_core::{
+    CutList, CutMode, MediaInfo, PeakPyramid, ProbeSource, ProjectFile, SilenceConfig, SnapMode,
+    TimestampUs, detect_silences_from_pyramid, non_silent_ranges,
+};
 use media_engine::{
-    AudioPlayer, ExportMode, ExportProgress, ExportRequest, MasterClock, ToolPaths,
-    VideoDecoderHandle, Yuv420Frame, probe_media, run_lossless_export, spawn_waveform_extraction,
+    AudioPlayer, ExportMode, ExportProgress, ExportRequest, MasterClock, SmartCutCodecHints,
+    ToolPaths, VideoDecoderHandle, Yuv420Frame, probe_media, run_lossless_export,
+    spawn_waveform_extraction,
 };
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -24,6 +28,10 @@ const MIN_TIMELINE_VIEW_US: i64 = 500_000; // 0.5s max zoom-in
 pub enum Message {
     OpenFileDialog,
     OpenPath(PathBuf),
+    SaveProjectDialog,
+    SaveProjectTo(Option<PathBuf>),
+    LoadProjectDialog,
+    LoadProjectFrom(Option<PathBuf>),
     MediaProbed(Result<MediaInfo, String>),
     Tick,
     TogglePlayPause,
@@ -32,7 +40,7 @@ pub enum Message {
     StepKeyframe(i32),
     SetInAtPlayhead,
     SetOutAtPlayhead,
-    CycleSnapMode,
+    CycleCutMode,
     Undo,
     Redo,
     ZoomFit,
@@ -77,8 +85,11 @@ pub struct AppState {
     tools: Option<ToolPaths>,
     tool_error: Option<String>,
     loading_path: Option<PathBuf>,
+    pending_project: Option<ProjectFile>,
     status_message: Option<String>,
-    snap_mode: SnapMode,
+    cut_mode: CutMode,
+    silence_cfg: SilenceConfig,
+    renaming_segment: Option<(u64, String)>,
     session: Option<LoadedSession>,
     export_open: bool,
     export_mode: ExportMode,
@@ -99,8 +110,11 @@ impl AppState {
             tools,
             tool_error,
             loading_path: None,
+            pending_project: None,
             status_message: None,
-            snap_mode: SnapMode::PreviousKeyframe,
+            cut_mode: CutMode::default(),
+            silence_cfg: SilenceConfig::default(),
+            renaming_segment: None,
             session: None,
             export_open: false,
             export_mode: ExportMode::Merge,
@@ -111,6 +125,13 @@ impl AppState {
         };
 
         let task = match initial_path {
+            Some(p)
+                if p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("json")) =>
+            {
+                Task::done(Message::LoadProjectFrom(Some(p)))
+            }
             Some(p) => Task::done(Message::OpenPath(p)),
             None => Task::none(),
         };
@@ -141,6 +162,13 @@ impl AppState {
         }
     }
 
+    fn effective_snap_mode(&self) -> SnapMode {
+        match self.cut_mode {
+            CutMode::KeyframeSnap(s) => s,
+            CutMode::SmartCut => SnapMode::Exact,
+        }
+    }
+
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::OpenFileDialog => Task::perform(
@@ -164,6 +192,96 @@ impl AppState {
                 },
             ),
 
+            Message::SaveProjectDialog => {
+                let Some(ref sess) = self.session else {
+                    return Task::none();
+                };
+                let stem = sess
+                    .info
+                    .path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("project");
+                let default_name = format!("{stem}.snipmux.json");
+                let default_dir = sess.info.path.parent().map(PathBuf::from);
+                Task::perform(
+                    async move {
+                        let mut dlg = rfd::AsyncFileDialog::new()
+                            .set_title("Save SnipMux Project")
+                            .set_file_name(&default_name)
+                            .add_filter("SnipMux Project", &["json"]);
+                        if let Some(d) = default_dir {
+                            dlg = dlg.set_directory(d);
+                        }
+                        dlg.save_file().await.map(|h| h.path().to_path_buf())
+                    },
+                    Message::SaveProjectTo,
+                )
+            }
+
+            Message::SaveProjectTo(None) => Task::none(),
+
+            Message::SaveProjectTo(Some(dest)) => {
+                if let Some(ref sess) = self.session {
+                    let project = ProjectFile {
+                        version: ProjectFile::CURRENT_VERSION,
+                        media_path: sess.info.path.clone(),
+                        snap_mode: self.effective_snap_mode(),
+                        cut_mode: self.cut_mode,
+                        export_container: Some(self.export_container.clone()),
+                        selected_streams: sess.selected_streams.iter().copied().collect(),
+                        cut_list: sess.cut_list.clone(),
+                    };
+                    match project.to_json_pretty() {
+                        Ok(json) => match std::fs::write(&dest, json) {
+                            Ok(()) => {
+                                self.status_message =
+                                    Some(format!("Saved project: {}", dest.display()));
+                            }
+                            Err(e) => {
+                                self.status_message = Some(format!("Failed to write project: {e}"));
+                            }
+                        },
+                        Err(e) => {
+                            self.status_message = Some(format!("Failed to serialize project: {e}"));
+                        }
+                    }
+                }
+                Task::none()
+            }
+
+            Message::LoadProjectDialog => Task::perform(
+                async {
+                    rfd::AsyncFileDialog::new()
+                        .set_title("Open SnipMux Project")
+                        .add_filter("SnipMux Project", &["json"])
+                        .pick_file()
+                        .await
+                        .map(|h| h.path().to_path_buf())
+                },
+                Message::LoadProjectFrom,
+            ),
+
+            Message::LoadProjectFrom(None) => Task::none(),
+
+            Message::LoadProjectFrom(Some(path)) => match std::fs::read_to_string(&path) {
+                Ok(raw) => match ProjectFile::from_json(&raw) {
+                    Ok(proj) => {
+                        let media_path = proj.media_path.clone();
+                        self.pending_project = Some(proj);
+                        self.update(Message::OpenPath(media_path))
+                    }
+                    Err(e) => {
+                        self.status_message = Some(format!("Invalid project JSON: {e}"));
+                        Task::none()
+                    }
+                },
+                Err(e) => {
+                    self.status_message = Some(format!("Failed to read project: {e}"));
+                    Task::none()
+                }
+            },
+
             Message::OpenPath(path) => {
                 let Some(tools) = self.tools.clone() else {
                     self.status_message = Some(
@@ -176,6 +294,7 @@ impl AppState {
                 self.loading_path = Some(path.clone());
                 self.status_message = Some(format!("Indexing {}...", path.display()));
                 self.export_open = false;
+                self.renaming_segment = None;
                 Task::perform(
                     async move { probe_media(&tools, &path).await.map_err(|e| e.to_string()) },
                     Message::MediaProbed,
@@ -194,12 +313,18 @@ impl AppState {
                     probe_ms = info.probe_elapsed_us as f64 / 1000.0,
                     source = source_label,
                     keyframes = info.keyframes.len(),
+                    chapters = info.chapters.len(),
                     "opened media file"
                 );
                 self.status_message = Some(format!(
-                    "Indexed in {:.2} ms ({source_label}) · {} keyframes",
+                    "Indexed in {:.2} ms ({source_label}) · {} keyframes{}",
                     info.probe_elapsed_us as f64 / 1000.0,
-                    info.keyframes.len()
+                    info.keyframes.len(),
+                    if info.chapters.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · {} chapters", info.chapters.len())
+                    }
                 ));
 
                 // Default export container matches source container when supported.
@@ -215,10 +340,37 @@ impl AppState {
                     "mkv".into()
                 };
 
-                let selected_streams: BTreeSet<usize> =
+                let mut selected_streams: BTreeSet<usize> =
                     info.default_selected_streams().into_iter().collect();
                 let duration = info.duration;
-                let cut_list = CutList::new(duration);
+                let mut cut_list = CutList::new(duration);
+
+                // Restore pending `.snipmux.json` project state if this open came from LoadProject.
+                if let Some(proj) = self.pending_project.take() {
+                    cut_list = proj.cut_list;
+                    self.cut_mode = proj.cut_mode;
+                    if let Some(c) = proj.export_container
+                        && export_modal::CONTAINERS.contains(&c.as_str())
+                    {
+                        self.export_container = c;
+                    }
+                    let valid_stream_ids: BTreeSet<usize> =
+                        info.tracks.iter().map(|t| t.index).collect();
+                    let restored: BTreeSet<usize> = proj
+                        .selected_streams
+                        .into_iter()
+                        .filter(|id| valid_stream_ids.contains(id))
+                        .collect();
+                    if !restored.is_empty() {
+                        selected_streams = restored;
+                    }
+                    self.status_message = Some(format!(
+                        "Restored project ({} segments) · {:.2} ms ({source_label})",
+                        cut_list.segments().len(),
+                        info.probe_elapsed_us as f64 / 1000.0,
+                    ));
+                }
+
                 let clock = MasterClock::new();
                 let audio = AudioPlayer::new(clock.clone());
 
@@ -262,6 +414,7 @@ impl AppState {
 
             Message::MediaProbed(Err(err)) => {
                 self.loading_path = None;
+                self.pending_project = None;
                 self.status_message = Some(format!("Failed to open media: {err}"));
                 Task::none()
             }
@@ -359,10 +512,9 @@ impl AppState {
             Message::SetInAtPlayhead => {
                 if let Some(ref mut sess) = self.session
                     && let Some(id) = sess.cut_list.active_segment_id()
+                    && let Err(e) = sess.cut_list.set_in_point(id, sess.playhead)
                 {
-                    if let Err(e) = sess.cut_list.set_in_point(id, sess.playhead) {
-                        self.status_message = Some(e.to_string());
-                    }
+                    self.status_message = Some(e.to_string());
                 }
                 Task::none()
             }
@@ -370,19 +522,23 @@ impl AppState {
             Message::SetOutAtPlayhead => {
                 if let Some(ref mut sess) = self.session
                     && let Some(id) = sess.cut_list.active_segment_id()
+                    && let Err(e) = sess.cut_list.set_out_point(id, sess.playhead)
                 {
-                    if let Err(e) = sess.cut_list.set_out_point(id, sess.playhead) {
-                        self.status_message = Some(e.to_string());
-                    }
+                    self.status_message = Some(e.to_string());
                 }
                 Task::none()
             }
 
-            Message::CycleSnapMode => {
-                self.snap_mode = match self.snap_mode {
-                    SnapMode::PreviousKeyframe => SnapMode::NearestKeyframe,
-                    SnapMode::NearestKeyframe => SnapMode::Exact,
-                    SnapMode::Exact => SnapMode::PreviousKeyframe,
+            Message::CycleCutMode => {
+                self.cut_mode = match self.cut_mode {
+                    CutMode::KeyframeSnap(SnapMode::PreviousKeyframe) => {
+                        CutMode::KeyframeSnap(SnapMode::NearestKeyframe)
+                    }
+                    CutMode::KeyframeSnap(SnapMode::NearestKeyframe) => {
+                        CutMode::KeyframeSnap(SnapMode::Exact)
+                    }
+                    CutMode::KeyframeSnap(SnapMode::Exact) => CutMode::SmartCut,
+                    CutMode::SmartCut => CutMode::KeyframeSnap(SnapMode::PreviousKeyframe),
                 };
                 Task::none()
             }
@@ -418,10 +574,10 @@ impl AppState {
             }
 
             Message::ToggleStream(idx) => {
-                if let Some(ref mut sess) = self.session {
-                    if !sess.selected_streams.remove(&idx) {
-                        sess.selected_streams.insert(idx);
-                    }
+                if let Some(ref mut sess) = self.session
+                    && !sess.selected_streams.remove(&idx)
+                {
+                    sess.selected_streams.insert(idx);
                 }
                 Task::none()
             }
@@ -455,28 +611,139 @@ impl AppState {
             }
 
             Message::Segment(action) => {
-                if let Some(ref mut sess) = self.session {
-                    match action {
-                        SegmentAction::Select(id) => {
+                match action {
+                    SegmentAction::SetSilenceDb(db) => {
+                        self.silence_cfg.threshold_db = db;
+                    }
+                    SegmentAction::StartRename(id) => {
+                        if let Some(ref sess) = self.session
+                            && let Some(seg) = sess.cut_list.segments().iter().find(|s| s.id == id)
+                        {
+                            self.renaming_segment = Some((id, seg.label.clone()));
+                        }
+                    }
+                    SegmentAction::RenameChanged(draft) => {
+                        if let Some((_, ref mut cur)) = self.renaming_segment {
+                            *cur = draft;
+                        }
+                    }
+                    SegmentAction::CommitRename => {
+                        if let Some((id, label)) = self.renaming_segment.take()
+                            && let Some(ref mut sess) = self.session
+                        {
+                            let _ = sess.cut_list.rename_segment(id, label);
+                        }
+                    }
+                    SegmentAction::CancelRename => {
+                        self.renaming_segment = None;
+                    }
+                    SegmentAction::AutoSplitSilence => {
+                        if let Some(ref mut sess) = self.session
+                            && let Some(ref wf) = sess.latest_waveform
+                        {
+                            let silences = detect_silences_from_pyramid(
+                                wf,
+                                sess.info.duration,
+                                self.silence_cfg,
+                            );
+                            if silences.is_empty() {
+                                self.status_message = Some(format!(
+                                    "No silences found below {} dB",
+                                    self.silence_cfg.threshold_db as i32
+                                ));
+                            } else {
+                                let keeps = non_silent_ranges(
+                                    &silences,
+                                    sess.info.duration,
+                                    self.silence_cfg.padding,
+                                );
+                                let labeled: Vec<_> = keeps
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, r)| (r, format!("Clip {}", i + 1)))
+                                    .collect();
+                                match sess.cut_list.replace_with_ranges(&labeled) {
+                                    Ok(()) => {
+                                        self.status_message = Some(format!(
+                                            "Auto-cut removed {} silence gap(s) -> {} clip(s)",
+                                            silences.len(),
+                                            labeled.len()
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        self.status_message = Some(e.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    SegmentAction::Select(id) => {
+                        if let Some(ref mut sess) = self.session {
                             let _ = sess.cut_list.set_active_segment(id);
                         }
-                        SegmentAction::Toggle(id) => {
+                    }
+                    SegmentAction::Toggle(id) => {
+                        if let Some(ref mut sess) = self.session {
                             let _ = sess.cut_list.toggle_segment(id);
                         }
-                        SegmentAction::Delete(id) => {
-                            if let Err(e) = sess.cut_list.delete_segment(id) {
-                                self.status_message = Some(e.to_string());
+                    }
+                    SegmentAction::Delete(id) => {
+                        if let Some(ref mut sess) = self.session
+                            && let Err(e) = sess.cut_list.delete_segment(id)
+                        {
+                            self.status_message = Some(e.to_string());
+                        }
+                    }
+                    SegmentAction::JumpTo(t) => {
+                        self.seek_to(t);
+                    }
+                    SegmentAction::SplitAtPlayhead => {
+                        if let Some(ref mut sess) = self.session
+                            && let Err(e) = sess.cut_list.split_at(sess.playhead)
+                        {
+                            self.status_message = Some(e.to_string());
+                        }
+                    }
+                    SegmentAction::AddAtPlayhead => {
+                        if let Some(ref mut sess) = self.session {
+                            let default_len = TimestampUs::from_micros(5_000_000);
+                            let start = sess.playhead;
+                            let end =
+                                (start + default_len).clamp(TimestampUs::ZERO, sess.info.duration);
+                            let (s, e) = if end > start {
+                                (start, end)
+                            } else {
+                                (
+                                    start
+                                        .saturating_sub(default_len)
+                                        .clamp(TimestampUs::ZERO, start),
+                                    sess.info.duration,
+                                )
+                            };
+                            if let Err(err) = sess.cut_list.add_segment(s, e, "") {
+                                self.status_message = Some(err.to_string());
                             }
                         }
-                        SegmentAction::JumpTo(t) => {
-                            self.seek_to(t);
+                    }
+                    SegmentAction::InvertAll => {
+                        if let Some(ref mut sess) = self.session {
+                            sess.cut_list.invert_enabled();
                         }
-                        SegmentAction::SplitAtPlayhead => {
-                            if let Err(e) = sess.cut_list.split_at(sess.playhead) {
-                                self.status_message = Some(e.to_string());
+                    }
+                    SegmentAction::LoadChapters => {
+                        if let Some(ref mut sess) = self.session {
+                            let count = sess.info.chapters.len();
+                            match sess.cut_list.load_from_chapters(&sess.info.chapters) {
+                                Ok(()) => {
+                                    self.status_message =
+                                        Some(format!("Loaded {count} chapter(s) as segments"));
+                                }
+                                Err(e) => self.status_message = Some(e.to_string()),
                             }
                         }
-                        SegmentAction::ResetAll => {
+                    }
+                    SegmentAction::ResetAll => {
+                        if let Some(ref mut sess) = self.session {
                             sess.cut_list.reset();
                         }
                     }
@@ -562,9 +829,20 @@ impl AppState {
                 let (Some(tools), Some(sess)) = (self.tools.clone(), self.session.as_ref()) else {
                     return Task::none();
                 };
-                let segments = sess
-                    .cut_list
-                    .effective_cut_ranges(&sess.info.keyframes, self.snap_mode);
+                let (segments, smart_cut_plans, total_segs) = match self.cut_mode {
+                    CutMode::KeyframeSnap(snap) => {
+                        let segs = sess
+                            .cut_list
+                            .effective_cut_ranges(&sess.info.keyframes, snap);
+                        let n = segs.len();
+                        (segs, None, n)
+                    }
+                    CutMode::SmartCut => {
+                        let plans = sess.cut_list.smart_cut_plans(&sess.info.keyframes);
+                        let n = plans.len();
+                        (Vec::new(), Some(plans), n)
+                    }
+                };
                 let selected_streams: Vec<usize> = sess.selected_streams.iter().copied().collect();
 
                 let (prog_tx, prog_rx) = mpsc::unbounded_channel();
@@ -575,14 +853,20 @@ impl AppState {
                 self.export_phase = ExportPhase::Running(ExportProgress {
                     fraction: 0.0,
                     current_segment: 1,
-                    total_segments: segments.len().max(1),
-                    status: "Starting lossless stream copy...".into(),
+                    total_segments: total_segs.max(1),
+                    status: if self.cut_mode == CutMode::SmartCut {
+                        "Starting Smart Cut export...".into()
+                    } else {
+                        "Starting lossless stream copy...".into()
+                    },
                 });
 
                 let req = ExportRequest {
                     input: sess.info.path.clone(),
                     output: dest,
                     segments,
+                    smart_cut_plans,
+                    smart_cut_hints: SmartCutCodecHints::from_media_info(&sess.info),
                     selected_streams,
                     mode: self.export_mode,
                 };
@@ -613,7 +897,15 @@ impl AppState {
 
             Message::GlobalEvent(ev) => match ev {
                 Event::Window(window::Event::FileDropped(path)) => {
-                    self.update(Message::OpenPath(path))
+                    if path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                    {
+                        self.update(Message::LoadProjectFrom(Some(path)))
+                    } else {
+                        self.update(Message::OpenPath(path))
+                    }
                 }
                 Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
                     self.handle_shortcut(key, modifiers)
@@ -623,10 +915,22 @@ impl AppState {
         }
     }
 
+    fn is_typing_in_input(&self) -> bool {
+        self.renaming_segment.is_some()
+    }
+
     fn handle_shortcut(&mut self, key: Key, modifiers: Modifiers) -> Task<Message> {
         if self.export_open {
             if key == Key::Named(Named::Escape) {
                 return self.update(Message::ExportModal(ExportModalAction::Close));
+            }
+            return Task::none();
+        }
+
+        // Never hijack typing inside inline text fields!
+        if self.is_typing_in_input() {
+            if key == Key::Named(Named::Escape) {
+                return self.update(Message::Segment(SegmentAction::CancelRename));
             }
             return Task::none();
         }
@@ -657,7 +961,9 @@ impl AppState {
                 }
             }
             Key::Character(ref c) => match c.to_ascii_lowercase().as_str() {
+                "o" if ctrl && modifiers.shift() => self.update(Message::LoadProjectDialog),
                 "o" if ctrl => self.update(Message::OpenFileDialog),
+                "s" if ctrl => self.update(Message::SaveProjectDialog),
                 "e" if ctrl => self.update(Message::OpenExportModal),
                 "z" if ctrl && modifiers.shift() => self.update(Message::Redo),
                 "z" if ctrl => self.update(Message::Undo),
@@ -737,9 +1043,20 @@ impl AppState {
         {
             let eff = sess
                 .cut_list
-                .effective_cut_ranges(&sess.info.keyframes, self.snap_mode);
+                .effective_cut_ranges(&sess.info.keyframes, self.effective_snap_mode());
+            let smart_edges = if self.cut_mode == CutMode::SmartCut {
+                sess.cut_list
+                    .smart_cut_plans(&sess.info.keyframes)
+                    .iter()
+                    .filter(|p| p.leading_reencode.is_some())
+                    .count()
+            } else {
+                0
+            };
             let modal = export_modal::view(
                 &eff,
+                self.cut_mode,
+                smart_edges,
                 sess.selected_streams.len(),
                 self.export_mode,
                 &self.export_container,
@@ -758,41 +1075,54 @@ impl AppState {
                 .size(14)
                 .font(Font::MONOSPACE)
                 .color(theme::ACCENT_CYAN),
-            container(text("PURE RUST · LOSSLESS").size(9.5).font(Font::MONOSPACE))
+            container(text("PURE RUST").size(9.5).font(Font::MONOSPACE))
                 .padding([2, 6])
                 .style(theme::pill_badge(theme::ACCENT_BLUE)),
         ]
-        .spacing(8)
+        .spacing(6)
         .align_y(Alignment::Center);
 
-        let open_btn = button(text("Open File (Ctrl+O)").size(12))
-            .padding([6, 12])
+        let open_btn = button(text("Open").size(11.5))
+            .padding([6, 10])
             .style(theme::secondary_button)
             .on_press(Message::OpenFileDialog);
 
-        let snap_label = match self.snap_mode {
-            SnapMode::PreviousKeyframe => "Snap: Prev Keyframe",
-            SnapMode::NearestKeyframe => "Snap: Nearest Keyframe",
-            SnapMode::Exact => "Snap: Exact (Mid-GOP)",
+        let proj_save_btn = button(text("Save Proj").size(11.5))
+            .padding([6, 9])
+            .style(theme::secondary_button)
+            .on_press_maybe(self.session.is_some().then_some(Message::SaveProjectDialog));
+
+        let proj_load_btn = button(text("Load Proj").size(11.5))
+            .padding([6, 9])
+            .style(theme::secondary_button)
+            .on_press(Message::LoadProjectDialog);
+
+        let cut_mode_label = match self.cut_mode {
+            CutMode::KeyframeSnap(SnapMode::PreviousKeyframe) => "Mode: Prev Keyframe",
+            CutMode::KeyframeSnap(SnapMode::NearestKeyframe) => "Mode: Nearest KF",
+            CutMode::KeyframeSnap(SnapMode::Exact) => "Mode: Exact (-c copy)",
+            CutMode::SmartCut => "Mode: Smart Cut",
         };
-        let snap_btn = button(text(snap_label).size(11.5))
+        let cut_mode_btn = button(text(cut_mode_label).size(11.5))
             .padding([6, 10])
-            .style(theme::active_pill_button(self.snap_mode != SnapMode::Exact))
-            .on_press(Message::CycleSnapMode);
+            .style(theme::active_pill_button(
+                self.cut_mode != CutMode::KeyframeSnap(SnapMode::Exact),
+            ))
+            .on_press(Message::CycleCutMode);
 
         let can_undo = self.session.as_ref().is_some_and(|s| s.cut_list.can_undo());
         let can_redo = self.session.as_ref().is_some_and(|s| s.cut_list.can_redo());
 
         let undo_btn = button(text("Undo").size(11.5))
-            .padding([6, 10])
+            .padding([6, 9])
             .style(theme::secondary_button)
             .on_press_maybe(can_undo.then_some(Message::Undo));
         let redo_btn = button(text("Redo").size(11.5))
-            .padding([6, 10])
+            .padding([6, 9])
             .style(theme::secondary_button)
             .on_press_maybe(can_redo.then_some(Message::Redo));
 
-        let export_btn = button(text("Export Lossless (Ctrl+E)").size(12))
+        let export_btn = button(text("Export (Ctrl+E)").size(12))
             .padding([6, 14])
             .style(theme::primary_button)
             .on_press_maybe(self.session.is_some().then_some(Message::OpenExportModal));
@@ -801,9 +1131,9 @@ impl AppState {
             self.status_message
                 .as_deref()
                 .or(self.tool_error.as_deref())
-                .unwrap_or("Ready — drop any MP4, MKV, MOV, WebM, or TS file"),
+                .unwrap_or("Ready — drop any MP4, MKV, MOV, WebM, TS, or .snipmux.json"),
         )
-        .size(11.5)
+        .size(11.0)
         .font(Font::MONOSPACE)
         .color(if self.tool_error.is_some() {
             theme::ACCENT_CORAL
@@ -815,13 +1145,15 @@ impl AppState {
             row![
                 brand,
                 open_btn,
-                snap_btn,
+                proj_save_btn,
+                proj_load_btn,
+                cut_mode_btn,
                 undo_btn,
                 redo_btn,
-                container(status).width(Length::Fill).padding([0, 10]),
+                container(status).width(Length::Fill).padding([0, 8]),
                 export_btn,
             ]
-            .spacing(8)
+            .spacing(6)
             .align_y(Alignment::Center),
         )
         .padding([8, 12])
@@ -833,16 +1165,25 @@ impl AppState {
     fn view_welcome_screen(&self) -> Element<'_, Message> {
         let mut inner = column![
             text("SnipMux").size(34).color(theme::TEXT_PRIMARY),
-            text("Pure-Rust GPU Lossless Video Trimmer & Remuxer")
+            text("Pure-Rust GPU Lossless Video Trimmer, Smart Cutter & Remuxer")
                 .size(14)
                 .color(theme::ACCENT_CYAN),
-            text("Drop any MP4, MKV, MOV, WebM, or MPEG-TS file onto this window — zero re-encoding, instant keyframe indexing.")
-                .size(12.5)
-                .color(theme::TEXT_MUTED),
-            button(text("Open Video File").size(14))
-                .padding([10, 22])
-                .style(theme::primary_button)
-                .on_press(Message::OpenFileDialog),
+            text(
+                "Drop any MP4, MKV, MOV, WebM, MPEG-TS, or .snipmux.json project onto this window."
+            )
+            .size(12.5)
+            .color(theme::TEXT_MUTED),
+            row![
+                button(text("Open Video File").size(14))
+                    .padding([10, 22])
+                    .style(theme::primary_button)
+                    .on_press(Message::OpenFileDialog),
+                button(text("Load Project").size(14))
+                    .padding([10, 18])
+                    .style(theme::secondary_button)
+                    .on_press(Message::LoadProjectDialog),
+            ]
+            .spacing(10),
         ]
         .spacing(14)
         .align_x(Alignment::Center);
@@ -867,7 +1208,7 @@ impl AppState {
         container(
             container(inner)
                 .padding(36)
-                .max_width(580)
+                .max_width(600)
                 .style(theme::panel_card),
         )
         .width(Length::Fill)
@@ -987,7 +1328,8 @@ impl AppState {
                 playhead: sess.playhead,
                 cut_list: &sess.cut_list,
                 keyframes: &sess.info.keyframes,
-                snap_mode: self.snap_mode,
+                chapters: &sess.info.chapters,
+                snap_mode: self.effective_snap_mode(),
                 waveform: sess.latest_waveform.as_ref(),
             }
             .view(Message::Timeline),
@@ -1001,11 +1343,20 @@ impl AppState {
             .width(Length::FillPortion(3))
             .height(Length::Fill);
 
+        let renaming_ref = self
+            .renaming_segment
+            .as_ref()
+            .map(|(id, s)| (*id, s.as_str()));
+
         let right_sidebar = column![
             container(segment_list::view(
                 &sess.cut_list,
                 &sess.info.keyframes,
-                self.snap_mode,
+                self.cut_mode,
+                sess.info.chapters.len(),
+                sess.latest_waveform.is_some(),
+                self.silence_cfg,
+                renaming_ref,
                 Message::Segment,
             ))
             .height(Length::FillPortion(3)),
@@ -1017,7 +1368,7 @@ impl AppState {
             .height(Length::FillPortion(2)),
         ]
         .spacing(8)
-        .width(310)
+        .width(324)
         .height(Length::Fill);
 
         container(
@@ -1050,7 +1401,7 @@ fn open_folder_in_os(dir: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use media_core::{KeyframeIndex, TrackInfo, TrackKind};
+    use media_core::{Chapter, KeyframeIndex, TrackInfo, TrackKind};
 
     fn sample_media_info() -> MediaInfo {
         MediaInfo {
@@ -1100,47 +1451,78 @@ mod tests {
                 TimestampUs::from_micros(6_000_000),
                 TimestampUs::from_micros(8_000_000),
             ]),
-            chapters: Vec::new(),
+            chapters: vec![
+                Chapter {
+                    title: "Intro".into(),
+                    start: TimestampUs::ZERO,
+                    end: TimestampUs::from_micros(4_000_000),
+                },
+                Chapter {
+                    title: "Body".into(),
+                    start: TimestampUs::from_micros(4_000_000),
+                    end: TimestampUs::from_micros(10_000_000),
+                },
+            ],
             probe_source: ProbeSource::PureRustMp4,
             probe_elapsed_us: 1_200,
         }
     }
 
     #[tokio::test]
-    async fn test_app_state_edit_undo_redo_and_export_modal_flow() {
+    async fn test_app_state_v02_smart_cut_chapters_rename_and_project_roundtrip() {
         let (mut app, _) = AppState::boot(None);
-        // Ensure tools exist so MediaProbed can spawn decoder safely.
         assert!(app.tools.is_some());
 
         let _ = app.update(Message::MediaProbed(Ok(sample_media_info())));
         assert!(app.session.is_some());
-        assert_eq!(app.title(), "SnipMux — demo.mp4");
 
-        // Scrub to 3s, set in-point, scrub to 7s, split, undo, redo.
-        let _ = app.update(Message::Seek(TimestampUs::from_micros(3_000_000)));
-        let _ = app.update(Message::SetInAtPlayhead);
-        let _ = app.update(Message::Seek(TimestampUs::from_micros(6_000_000)));
-        let _ = app.update(Message::Segment(SegmentAction::SplitAtPlayhead));
+        // Cycle CutMode through Nearest -> Exact -> SmartCut.
+        let _ = app.update(Message::CycleCutMode);
+        assert_eq!(
+            app.cut_mode,
+            CutMode::KeyframeSnap(SnapMode::NearestKeyframe)
+        );
+        let _ = app.update(Message::CycleCutMode);
+        assert_eq!(app.cut_mode, CutMode::KeyframeSnap(SnapMode::Exact));
+        let _ = app.update(Message::CycleCutMode);
+        assert_eq!(app.cut_mode, CutMode::SmartCut);
 
+        // Load chapters as segments.
+        let _ = app.update(Message::Segment(SegmentAction::LoadChapters));
         assert_eq!(app.session.as_ref().unwrap().cut_list.segments().len(), 2);
-        let _ = app.update(Message::Undo);
-        assert_eq!(app.session.as_ref().unwrap().cut_list.segments().len(), 1);
-        let _ = app.update(Message::Redo);
-        assert_eq!(app.session.as_ref().unwrap().cut_list.segments().len(), 2);
+        assert_eq!(
+            app.session.as_ref().unwrap().cut_list.segments()[0].label,
+            "Intro"
+        );
 
-        // Toggle audio stream off, cycle snap mode, open & close export modal.
-        let _ = app.update(Message::ToggleStream(1));
-        assert!(!app.session.as_ref().unwrap().selected_streams.contains(&1));
-        let _ = app.update(Message::CycleSnapMode);
-        assert_eq!(app.snap_mode, SnapMode::NearestKeyframe);
-
-        let _ = app.update(Message::OpenExportModal);
-        assert!(app.export_open);
-        let _ = app.update(Message::ExportModal(ExportModalAction::SetMode(
-            ExportMode::Separate,
+        // Start inline rename: global single-key 's' shortcut must NOT split while typing!
+        let first_id = app.session.as_ref().unwrap().cut_list.segments()[0].id;
+        let _ = app.update(Message::Segment(SegmentAction::StartRename(first_id)));
+        assert!(app.is_typing_in_input());
+        let _ = app.update(Message::Seek(TimestampUs::from_micros(2_000_000)));
+        let _ = app.handle_shortcut(Key::Character("s".into()), Modifiers::empty());
+        assert_eq!(
+            app.session.as_ref().unwrap().cut_list.segments().len(),
+            2,
+            "shortcut 's' must be suppressed while renaming"
+        );
+        let _ = app.update(Message::Segment(SegmentAction::RenameChanged(
+            "Cold Open".into(),
         )));
-        assert_eq!(app.export_mode, ExportMode::Separate);
-        let _ = app.update(Message::ExportModal(ExportModalAction::Close));
-        assert!(!app.export_open);
+        let _ = app.update(Message::Segment(SegmentAction::CommitRename));
+        assert!(!app.is_typing_in_input());
+        assert_eq!(
+            app.session.as_ref().unwrap().cut_list.segments()[0].label,
+            "Cold Open"
+        );
+
+        // Save project JSON and verify reload restores CutMode + renamed segments.
+        let proj_file = std::env::temp_dir().join("snipmux_state_test.snipmux.json");
+        let _ = app.update(Message::SaveProjectTo(Some(proj_file.clone())));
+        assert!(proj_file.is_file());
+        let parsed = ProjectFile::from_json(&std::fs::read_to_string(&proj_file).unwrap()).unwrap();
+        assert_eq!(parsed.cut_mode, CutMode::SmartCut);
+        assert_eq!(parsed.cut_list.segments()[0].label, "Cold Open");
+        let _ = std::fs::remove_file(&proj_file);
     }
 }

@@ -1,7 +1,7 @@
 use crate::theme;
-use iced::widget::{button, checkbox, column, container, row, scrollable, text};
-use iced::{Alignment, Element, Font, Length};
-use media_core::{CutList, KeyframeIndex, SnapMode, TimestampUs};
+use iced::widget::{button, checkbox, column, container, row, scrollable, text, text_input};
+use iced::{Alignment, Color, Element, Font, Length};
+use media_core::{CutList, CutMode, KeyframeIndex, SilenceConfig, SnapMode, TimestampUs};
 
 #[derive(Debug, Clone)]
 pub enum SegmentAction {
@@ -10,16 +10,34 @@ pub enum SegmentAction {
     Delete(u64),
     JumpTo(TimestampUs),
     SplitAtPlayhead,
+    AddAtPlayhead,
+    InvertAll,
+    LoadChapters,
     ResetAll,
+    StartRename(u64),
+    RenameChanged(String),
+    CommitRename,
+    CancelRename,
+    SetSilenceDb(f32),
+    AutoSplitSilence,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn view<'a, Message: Clone + 'a>(
     cut_list: &'a CutList,
     keyframes: &'a KeyframeIndex,
-    snap_mode: SnapMode,
+    cut_mode: CutMode,
+    chapter_count: usize,
+    has_waveform: bool,
+    silence_cfg: SilenceConfig,
+    renaming: Option<(u64, &'a str)>,
     on_action: impl Fn(SegmentAction) -> Message + Copy + 'a,
 ) -> Element<'a, Message> {
-    let effective = cut_list.effective_cut_ranges(keyframes, snap_mode);
+    let snap_for_preview = match cut_mode {
+        CutMode::KeyframeSnap(s) => s,
+        CutMode::SmartCut => SnapMode::Exact,
+    };
+    let effective = cut_list.effective_cut_ranges(keyframes, snap_for_preview);
     let enabled_count = effective.len();
     let total_kept_us: i64 = effective.iter().map(|e| e.effective_duration().0).sum();
     let active_id = cut_list.active_segment_id();
@@ -38,34 +56,106 @@ pub fn view<'a, Message: Clone + 'a>(
     .spacing(8)
     .align_y(Alignment::Center);
 
-    let quick_actions = row![
-        button(text("Split (S)").size(11.5))
-            .padding([5, 10])
+    let mut quick_actions = row![
+        button(text("Split").size(11))
+            .padding([4, 8])
             .style(theme::secondary_button)
             .on_press(on_action(SegmentAction::SplitAtPlayhead)),
-        button(text("Reset").size(11.5))
-            .padding([5, 10])
+        button(text("+ Add").size(11))
+            .padding([4, 8])
+            .style(theme::secondary_button)
+            .on_press(on_action(SegmentAction::AddAtPlayhead)),
+        button(text("Invert").size(11))
+            .padding([4, 8])
+            .style(theme::secondary_button)
+            .on_press(on_action(SegmentAction::InvertAll)),
+        button(text("Reset").size(11))
+            .padding([4, 8])
             .style(theme::secondary_button)
             .on_press(on_action(SegmentAction::ResetAll)),
     ]
-    .spacing(6);
+    .spacing(5);
+
+    if chapter_count > 0 {
+        quick_actions = quick_actions.push(
+            button(text(format!("Ch({chapter_count})")).size(11))
+                .padding([4, 8])
+                .style(theme::active_pill_button(true))
+                .on_press(on_action(SegmentAction::LoadChapters)),
+        );
+    }
+
+    // Compact pure-Rust silence auto-split controls (instant over PeakPyramid).
+    let silence_bar = container(
+        row![
+            text("Silence:").size(10.5).color(theme::TEXT_MUTED),
+            db_preset_btn(-40.0, silence_cfg.threshold_db, on_action),
+            db_preset_btn(-32.0, silence_cfg.threshold_db, on_action),
+            db_preset_btn(-24.0, silence_cfg.threshold_db, on_action),
+            button(text("Auto-Cut").size(10.5))
+                .padding([3, 8])
+                .style(theme::secondary_button)
+                .on_press_maybe(has_waveform.then(|| on_action(SegmentAction::AutoSplitSilence))),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center),
+    )
+    .padding([5, 7])
+    .width(Length::Fill)
+    .style(theme::panel_card);
 
     let mut list = column![].spacing(6);
     for seg in cut_list.segments() {
         let is_active = Some(seg.id) == active_id;
         let eff = effective.iter().find(|e| e.source_id == seg.id);
-        let warn_keyframe = eff.is_some_and(|e| e.requires_keyframe_warning);
+        let warn_keyframe =
+            cut_mode != CutMode::SmartCut && eff.is_some_and(|e| e.requires_keyframe_warning);
+        let smart_edge = cut_mode == CutMode::SmartCut
+            && !keyframes.is_empty()
+            && !keyframes.is_keyframe(seg.start, media_core::timeline::KEYFRAME_MATCH_TOLERANCE_US);
         let id = seg.id;
         let seg_start = seg.start;
+
+        let is_renaming = renaming.is_some_and(|(rid, _)| rid == id);
+
+        let label_widget: Element<'a, Message> = if let Some((_, draft)) = renaming
+            && is_renaming
+        {
+            row![
+                text_input("Segment name...", draft)
+                    .size(11.5)
+                    .padding([3, 6])
+                    .on_input(move |s| on_action(SegmentAction::RenameChanged(s)))
+                    .on_submit(on_action(SegmentAction::CommitRename)),
+                button(text("OK").size(10))
+                    .padding([3, 6])
+                    .style(theme::primary_button)
+                    .on_press(on_action(SegmentAction::CommitRename)),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center)
+            .into()
+        } else {
+            row![
+                button(text(&seg.label).size(12))
+                    .padding([2, 6])
+                    .style(theme::active_pill_button(is_active))
+                    .on_press(on_action(SegmentAction::Select(id))),
+                button(text("Ren").size(10))
+                    .padding([2, 5])
+                    .style(theme::secondary_button)
+                    .on_press(on_action(SegmentAction::StartRename(id))),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center)
+            .into()
+        };
 
         let mut top_row = row![
             checkbox(seg.enabled)
                 .on_toggle(move |_| on_action(SegmentAction::Toggle(id)))
                 .size(15),
-            button(text(&seg.label).size(12))
-                .padding([2, 6])
-                .style(theme::active_pill_button(is_active))
-                .on_press(on_action(SegmentAction::Select(id))),
+            label_widget,
         ]
         .spacing(6)
         .align_y(Alignment::Center);
@@ -75,6 +165,12 @@ pub fn view<'a, Message: Clone + 'a>(
                 container(text("MID-GOP").size(9.5).font(Font::MONOSPACE))
                     .padding([1, 4])
                     .style(theme::pill_badge(theme::ACCENT_AMBER)),
+            );
+        } else if smart_edge {
+            top_row = top_row.push(
+                container(text("SMART").size(9.5).font(Font::MONOSPACE))
+                    .padding([1, 4])
+                    .style(theme::pill_badge(theme::ACCENT_BLUE)),
             );
         }
 
@@ -114,12 +210,35 @@ pub fn view<'a, Message: Clone + 'a>(
         list = list.push(card);
     }
 
-    container(column![header, quick_actions, scrollable(list).height(Length::Fill),].spacing(8))
-        .padding(10)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(theme::panel_card)
-        .into()
+    container(
+        column![
+            header,
+            quick_actions,
+            silence_bar,
+            scrollable(list).height(Length::Fill),
+        ]
+        .spacing(7),
+    )
+    .padding(10)
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(theme::panel_card)
+    .into()
 }
 
-use iced::Color;
+fn db_preset_btn<'a, Message: Clone + 'a>(
+    db: f32,
+    current_db: f32,
+    on_action: impl Fn(SegmentAction) -> Message + Copy + 'a,
+) -> Element<'a, Message> {
+    let active = (db - current_db).abs() < 1.0;
+    button(
+        text(format!("{}dB", db as i32))
+            .size(10)
+            .font(Font::MONOSPACE),
+    )
+    .padding([3, 5])
+    .style(theme::active_pill_button(active))
+    .on_press(on_action(SegmentAction::SetSilenceDb(db)))
+    .into()
+}

@@ -2,7 +2,7 @@ use crate::theme;
 use iced::mouse;
 use iced::widget::canvas::{self, Action, Canvas, Frame, Geometry, Path, Stroke, Text};
 use iced::{Color, Element, Event, Font, Length, Point, Rectangle, Renderer, Size, Theme};
-use media_core::{CutList, KeyframeIndex, PeakPyramid, SnapMode, TimeRange, TimestampUs};
+use media_core::{Chapter, CutList, KeyframeIndex, PeakPyramid, SnapMode, TimeRange, TimestampUs};
 use std::sync::Arc;
 
 const RULER_HEIGHT: f32 = 26.0;
@@ -39,6 +39,7 @@ pub struct TimelineCanvas<'a> {
     pub playhead: TimestampUs,
     pub cut_list: &'a CutList,
     pub keyframes: &'a KeyframeIndex,
+    pub chapters: &'a [Chapter],
     pub snap_mode: SnapMode,
     pub waveform: Option<&'a Arc<PeakPyramid>>,
 }
@@ -378,8 +379,9 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
             }
         }
 
-        // 4. Keyframe Amber Tick Markers
+        // 4. Keyframe Amber Tick Markers & Chapter Markers
         draw_keyframes(&mut frame, &self.data, w, track_top);
+        draw_chapters(&mut frame, &self.data, w, track_top, h);
 
         // 5. Hover Cursor Hairline & Timecode
         if let Some(pos) = cursor.position_in(bounds) {
@@ -533,6 +535,33 @@ fn draw_keyframes(frame: &mut Frame, data: &TimelineCanvas<'_>, w: f32, track_to
             Size::new(2.0, 8.0),
             color,
         );
+    }
+}
+
+fn draw_chapters(frame: &mut Frame, data: &TimelineCanvas<'_>, w: f32, track_top: f32, h: f32) {
+    if data.chapters.is_empty() {
+        return;
+    }
+    let marker_color = Color::from_rgba(0.655, 0.545, 0.980, 0.72); // subtle violet
+    for ch in data.chapters {
+        if ch.start < data.view_start || ch.start > data.view_end {
+            continue;
+        }
+        let x = data.time_to_x(ch.start, w);
+        frame.stroke(
+            &Path::line(Point::new(x, track_top), Point::new(x, h)),
+            Stroke::default().with_color(marker_color).with_width(1.2),
+        );
+        if x + 48.0 < w {
+            frame.fill_text(Text {
+                content: ch.title.clone(),
+                position: Point::new(x + 4.0, track_top + 22.0),
+                color: Color::from_rgba(0.769, 0.710, 0.992, 0.85),
+                size: 10.0.into(),
+                font: Font::DEFAULT,
+                ..Text::default()
+            });
+        }
     }
 }
 

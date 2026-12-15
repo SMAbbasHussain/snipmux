@@ -1,7 +1,7 @@
 use media_core::{CutList, SnapMode, TimestampUs};
 use media_engine::{
-    ExportMode, ExportRequest, ToolPaths, format_concat_manifest, probe_media, probe_with_ffprobe,
-    run_lossless_export,
+    ExportMode, ExportRequest, SmartCutCodecHints, ToolPaths, format_concat_manifest, probe_media,
+    probe_with_ffprobe, run_lossless_export,
 };
 use std::path::PathBuf;
 use std::process::Command;
@@ -79,6 +79,8 @@ async fn test_lossless_single_cut_zero_reencode() {
         input: input.clone(),
         output: output.clone(),
         segments: eff,
+        smart_cut_plans: None,
+        smart_cut_hints: SmartCutCodecHints::default(),
         selected_streams: vec![0],
         mode: ExportMode::Merge,
     };
@@ -163,6 +165,8 @@ async fn test_lossless_multi_segment_merge_with_tricky_filename() {
         input,
         output: output.clone(),
         segments: eff,
+        smart_cut_plans: None,
+        smart_cut_hints: SmartCutCodecHints::default(),
         selected_streams: info.default_selected_streams(),
         mode: ExportMode::Merge,
     };
@@ -259,6 +263,8 @@ async fn test_shifted_start_time_cut_alignment() {
         input,
         output: output.clone(),
         segments: eff,
+        smart_cut_plans: None,
+        smart_cut_hints: SmartCutCodecHints::default(),
         selected_streams: info.default_selected_streams(),
         mode: ExportMode::Merge,
     };
@@ -280,6 +286,120 @@ async fn test_shifted_start_time_cut_alignment() {
         out_info.keyframes.len() >= 3,
         "expected >= 3 video keyframes in ~3s 1s-GOP cut, got {}",
         out_info.keyframes.len()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_smart_cut_mid_gop_frame_accurate_and_decodable() {
+    let tools = ToolPaths::discover(None).expect("ffmpeg/ffprobe must be installed");
+    let dir = std::env::temp_dir().join("snipmux_smart_cut_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 6-second 30fps video with 2-second GOPs (keyframes at 0.0s, 2.0s, 4.0s).
+    let input = dir.join("gop2s.mp4");
+    let output = dir.join("smart_cut_out.mp4");
+
+    let status = Command::new(&tools.ffmpeg)
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=duration=6:size=320x180:rate=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=6:sample_rate=48000",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            "60",
+            "-keyint_min",
+            "60",
+            "-sc_threshold",
+            "0",
+            "-c:a",
+            "aac",
+            input.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let info = probe_media(&tools, &input).await.unwrap();
+    assert_eq!(
+        info.keyframes.len(),
+        3,
+        "expected 3 keyframes at 0s, 2s, 4s"
+    );
+
+    // Request a mid-GOP cut [0.700s .. 4.500s] -> 3.800s duration!
+    // (PreviousKeyframe would snap to 0.0s -> 4.5s; Smart Cut must re-encode ONLY [0.7..2.0s] and copy [2.0..4.5s]!)
+    let mut cuts = CutList::new(info.duration);
+    let seg_id = cuts.segments()[0].id;
+    cuts.set_in_point(seg_id, TimestampUs::from_micros(700_000))
+        .unwrap();
+    cuts.set_out_point(seg_id, TimestampUs::from_micros(4_500_000))
+        .unwrap();
+
+    let plans = cuts.smart_cut_plans(&info.keyframes);
+    assert_eq!(plans.len(), 1);
+    assert!(!plans[0].is_pure_stream_copy());
+    assert!(plans[0].leading_reencode.is_some());
+    assert!(plans[0].stream_copy_body.is_some());
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let req = ExportRequest {
+        input,
+        output: output.clone(),
+        segments: Vec::new(),
+        smart_cut_plans: Some(plans),
+        smart_cut_hints: SmartCutCodecHints::from_media_info(&info),
+        selected_streams: info.default_selected_streams(),
+        mode: ExportMode::Merge,
+    };
+
+    run_lossless_export(&tools, req, tx, cancel_rx)
+        .await
+        .unwrap();
+
+    let out_info = probe_with_ffprobe(&tools, &output).await.unwrap();
+    assert!(
+        (out_info.duration.as_secs_f64() - 3.8).abs() < 0.25,
+        "Smart Cut must yield frame-accurate ~3.80s (not 4.5s snapped), got {:.3}s",
+        out_info.duration.as_secs_f64()
+    );
+
+    // Verify full bitstream decodability with zero FFmpeg errors.
+    let decode_verify = Command::new(&tools.ffmpeg)
+        .args([
+            "-v",
+            "error",
+            "-i",
+            output.to_str().unwrap(),
+            "-f",
+            "null",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        decode_verify.status.success(),
+        "Smart Cut output failed decode check: {}",
+        String::from_utf8_lossy(&decode_verify.stderr)
+    );
+    assert!(
+        decode_verify.stderr.is_empty(),
+        "Smart Cut output produced decode warnings/errors: {}",
+        String::from_utf8_lossy(&decode_verify.stderr)
     );
 
     let _ = std::fs::remove_dir_all(&dir);
