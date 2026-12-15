@@ -1,8 +1,8 @@
 use crate::theme;
 use iced::widget::{button, column, container, progress_bar, row, text};
 use iced::{Alignment, Element, Font, Length};
-use media_core::{CutMode, EffectiveSegment, TimestampUs};
-use media_engine::{ExportMode, ExportProgress};
+use media_core::{CutMode, EffectiveSegment, SubtitleFormat, TimestampUs};
+use media_engine::{ExportMode, ExportProgress, SubtitleExportMode};
 use std::path::PathBuf;
 
 pub const CONTAINERS: &[&str] = &["mp4", "mkv", "mov", "webm"];
@@ -11,6 +11,7 @@ pub const CONTAINERS: &[&str] = &["mp4", "mkv", "mov", "webm"];
 pub enum ExportModalAction {
     SetMode(ExportMode),
     SetContainer(String),
+    SetSubtitleExport(SubtitleExportMode),
     StartExport,
     CancelExport,
     Close,
@@ -33,6 +34,8 @@ pub fn view<'a, Message: Clone + 'a>(
     stream_count: usize,
     mode: ExportMode,
     container_ext: &str,
+    has_subtitles: bool,
+    subtitle_mode: SubtitleExportMode,
     phase: &'a ExportPhase,
     on_action: impl Fn(ExportModalAction) -> Message + Copy + 'a,
 ) -> Element<'a, Message> {
@@ -129,6 +132,42 @@ pub fn view<'a, Message: Clone + 'a>(
     }
 
     body = body.push(mode_row).push(container_row);
+
+    if has_subtitles {
+        let sub_options: &[(&str, SubtitleExportMode)] = &[
+            ("Off", SubtitleExportMode::None),
+            (".srt", SubtitleExportMode::Sidecar(SubtitleFormat::Srt)),
+            (".vtt", SubtitleExportMode::Sidecar(SubtitleFormat::Vtt)),
+            ("Soft-Mux", SubtitleExportMode::SoftMux),
+            ("Burn-In", SubtitleExportMode::BurnIn),
+        ];
+        let mut sub_row = row![text("Subtitles:").size(12).color(theme::TEXT_MUTED)]
+            .spacing(6)
+            .align_y(Alignment::Center);
+        for &(label, opt) in sub_options {
+            sub_row = sub_row.push(
+                button(text(label).size(11.5).font(Font::MONOSPACE))
+                    .padding([5, 9])
+                    .style(theme::active_pill_button(subtitle_mode == opt))
+                    .on_press_maybe(
+                        (!is_running).then(|| on_action(ExportModalAction::SetSubtitleExport(opt))),
+                    ),
+            );
+        }
+        body = body.push(sub_row);
+        if subtitle_mode == SubtitleExportMode::BurnIn {
+            body = body.push(
+                container(
+                    text("Burn-In hardcodes remapped ASS captions into video pixels (re-encodes video, stream-copies audio).")
+                        .size(11.0)
+                        .color(theme::ACCENT_BLUE),
+                )
+                .padding(8)
+                .width(Length::Fill)
+                .style(theme::pill_badge(theme::ACCENT_BLUE)),
+            );
+        }
+    }
 
     match phase {
         ExportPhase::Ready => {}

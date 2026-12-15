@@ -68,6 +68,19 @@ pub fn hud_pill(_theme: &Theme) -> container::Style {
     }
 }
 
+pub fn caption_pill(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgba(0.03, 0.04, 0.06, 0.86))),
+        text_color: Some(Color::WHITE),
+        border: Border {
+            color: Color::from_rgba(0.176, 0.831, 0.749, 0.35),
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
 pub fn toolbar_bar(_theme: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Color(BG_PANEL)),

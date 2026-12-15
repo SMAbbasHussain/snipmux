@@ -2,11 +2,16 @@ use crate::theme;
 use iced::mouse;
 use iced::widget::canvas::{self, Action, Canvas, Frame, Geometry, Path, Stroke, Text};
 use iced::{Color, Element, Event, Font, Length, Point, Rectangle, Renderer, Size, Theme};
-use media_core::{Chapter, CutList, KeyframeIndex, PeakPyramid, SnapMode, TimeRange, TimestampUs};
+use media_core::{
+    Chapter, CutList, KeyframeIndex, PeakPyramid, SnapMode, SubtitleIssue, SubtitleTrack,
+    TimeRange, TimestampUs,
+};
 use std::sync::Arc;
 
 const RULER_HEIGHT: f32 = 26.0;
+const SUBTITLE_LANE_HEIGHT: f32 = 38.0;
 const HANDLE_HIT_PX: f32 = 9.0;
+const CUE_HANDLE_HIT_PX: f32 = 7.0;
 
 #[derive(Debug, Clone)]
 pub enum TimelineEvent {
@@ -14,6 +19,9 @@ pub enum TimelineEvent {
     MoveSegmentStart { id: u64, time: TimestampUs },
     MoveSegmentEnd { id: u64, time: TimestampUs },
     SelectSegment(u64),
+    SelectCue { id: u64, jump_to: TimestampUs },
+    MoveCueStart { id: u64, time: TimestampUs },
+    MoveCueEnd { id: u64, time: TimestampUs },
     Zoom { factor: f64, anchor: TimestampUs },
     Pan { delta_us: i64 },
 }
@@ -29,6 +37,8 @@ enum DragKind {
     Playhead,
     SegmentIn(u64),
     SegmentOut(u64),
+    CueStart(u64),
+    CueEnd(u64),
     Pan,
 }
 
@@ -42,6 +52,8 @@ pub struct TimelineCanvas<'a> {
     pub chapters: &'a [Chapter],
     pub snap_mode: SnapMode,
     pub waveform: Option<&'a Arc<PeakPyramid>>,
+    pub subtitles: Option<&'a SubtitleTrack>,
+    pub subtitle_issues: &'a [SubtitleIssue],
 }
 
 impl<'a> TimelineCanvas<'a> {
@@ -74,8 +86,64 @@ impl<'a> TimelineCanvas<'a> {
         TimestampUs(us).clamp(TimestampUs::ZERO, self.duration)
     }
 
-    fn hit_test_handle(&self, pos: Point, width: f32) -> Option<DragKind> {
-        if pos.y < RULER_HEIGHT {
+    fn has_subtitle_lane(&self) -> bool {
+        self.subtitles.is_some()
+    }
+
+    fn subtitle_lane_top(&self, height: f32) -> f32 {
+        if self.has_subtitle_lane() {
+            (height - SUBTITLE_LANE_HEIGHT).max(RULER_HEIGHT + 24.0)
+        } else {
+            height
+        }
+    }
+
+    fn hit_test_cue_handle(&self, pos: Point, width: f32, height: f32) -> Option<DragKind> {
+        let track = self.subtitles?;
+        let sub_top = self.subtitle_lane_top(height);
+        if pos.y < sub_top {
+            return None;
+        }
+        let active_id = track.active_cue_id();
+        let ordered = track
+            .cues()
+            .iter()
+            .filter(|c| Some(c.id) == active_id)
+            .chain(track.cues().iter().filter(|c| Some(c.id) != active_id));
+        for cue in ordered {
+            if cue.end < self.view_start || cue.start > self.view_end {
+                continue;
+            }
+            let x0 = self.time_to_x(cue.start, width);
+            let x1 = self.time_to_x(cue.end, width);
+            if (pos.x - x0).abs() <= CUE_HANDLE_HIT_PX {
+                return Some(DragKind::CueStart(cue.id));
+            }
+            if (pos.x - x1).abs() <= CUE_HANDLE_HIT_PX {
+                return Some(DragKind::CueEnd(cue.id));
+            }
+        }
+        None
+    }
+
+    fn hit_test_cue_body(&self, pos: Point, width: f32, height: f32) -> Option<(u64, TimestampUs)> {
+        let track = self.subtitles?;
+        let sub_top = self.subtitle_lane_top(height);
+        if pos.y < sub_top {
+            return None;
+        }
+        for cue in track.cues() {
+            let x0 = self.time_to_x(cue.start, width);
+            let x1 = self.time_to_x(cue.end, width);
+            if pos.x >= x0 && pos.x <= x1 {
+                return Some((cue.id, cue.start));
+            }
+        }
+        None
+    }
+
+    fn hit_test_handle(&self, pos: Point, width: f32, height: f32) -> Option<DragKind> {
+        if pos.y < RULER_HEIGHT || pos.y >= self.subtitle_lane_top(height) {
             return None;
         }
         // Prefer active segment handles first.
@@ -127,7 +195,41 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
         match mouse_event {
             mouse::Event::ButtonPressed(mouse::Button::Left) => {
                 let pos = cursor.position_in(bounds)?;
-                if let Some(handle_drag) = self.data.hit_test_handle(pos, bounds.width) {
+                if let Some(cue_drag) =
+                    self.data
+                        .hit_test_cue_handle(pos, bounds.width, bounds.height)
+                {
+                    state.drag = Some(cue_drag);
+                    let id = match cue_drag {
+                        DragKind::CueStart(id) | DragKind::CueEnd(id) => id,
+                        _ => unreachable!(),
+                    };
+                    let jump_to = self
+                        .data
+                        .subtitles
+                        .and_then(|t| t.cues().iter().find(|c| c.id == id))
+                        .map(|c| c.start)
+                        .unwrap_or(self.data.playhead);
+                    return Some(
+                        Action::publish((self.on_event)(TimelineEvent::SelectCue { id, jump_to }))
+                            .and_capture(),
+                    );
+                }
+                if let Some((cue_id, cue_start)) =
+                    self.data
+                        .hit_test_cue_body(pos, bounds.width, bounds.height)
+                {
+                    return Some(
+                        Action::publish((self.on_event)(TimelineEvent::SelectCue {
+                            id: cue_id,
+                            jump_to: cue_start,
+                        }))
+                        .and_capture(),
+                    );
+                }
+                if let Some(handle_drag) =
+                    self.data.hit_test_handle(pos, bounds.width, bounds.height)
+                {
                     state.drag = Some(handle_drag);
                     let id = match handle_drag {
                         DragKind::SegmentIn(id) | DragKind::SegmentOut(id) => id,
@@ -181,6 +283,26 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
                         let t = self.data.x_to_time(local_x, bounds.width);
                         Some(
                             Action::publish((self.on_event)(TimelineEvent::MoveSegmentEnd {
+                                id,
+                                time: t,
+                            }))
+                            .and_capture(),
+                        )
+                    }
+                    DragKind::CueStart(id) => {
+                        let t = self.data.x_to_time(local_x, bounds.width);
+                        Some(
+                            Action::publish((self.on_event)(TimelineEvent::MoveCueStart {
+                                id,
+                                time: t,
+                            }))
+                            .and_capture(),
+                        )
+                    }
+                    DragKind::CueEnd(id) => {
+                        let t = self.data.x_to_time(local_x, bounds.width);
+                        Some(
+                            Action::publish((self.on_event)(TimelineEvent::MoveCueEnd {
                                 id,
                                 time: t,
                             }))
@@ -241,7 +363,8 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
         let w = bounds.width;
         let h = bounds.height;
         let track_top = RULER_HEIGHT;
-        let track_h = (h - track_top).max(1.0);
+        let sub_top = self.data.subtitle_lane_top(h);
+        let track_h = (sub_top - track_top).max(1.0);
 
         // Background
         frame.fill_rectangle(Point::ORIGIN, bounds.size(), theme::BG_CANVAS);
@@ -379,9 +502,12 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
             }
         }
 
-        // 4. Keyframe Amber Tick Markers & Chapter Markers
+        // 4. Keyframe Amber Tick Markers, Chapter Markers & Subtitle Cue Lane
         draw_keyframes(&mut frame, &self.data, w, track_top);
-        draw_chapters(&mut frame, &self.data, w, track_top, h);
+        draw_chapters(&mut frame, &self.data, w, track_top, sub_top);
+        if let Some(sub_track) = self.data.subtitles {
+            draw_subtitle_lane(&mut frame, &self.data, sub_track, w, sub_top, h);
+        }
 
         // 5. Hover Cursor Hairline & Timecode
         if let Some(pos) = cursor.position_in(bounds) {
@@ -445,15 +571,24 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
     ) -> mouse::Interaction {
         if let Some(drag) = state.drag {
             return match drag {
-                DragKind::SegmentIn(_) | DragKind::SegmentOut(_) => {
-                    mouse::Interaction::ResizingHorizontally
-                }
+                DragKind::SegmentIn(_)
+                | DragKind::SegmentOut(_)
+                | DragKind::CueStart(_)
+                | DragKind::CueEnd(_) => mouse::Interaction::ResizingHorizontally,
                 DragKind::Pan => mouse::Interaction::Grabbing,
                 DragKind::Playhead => mouse::Interaction::Grabbing,
             };
         }
         if let Some(pos) = cursor.position_in(bounds) {
-            if self.data.hit_test_handle(pos, bounds.width).is_some() {
+            if self
+                .data
+                .hit_test_cue_handle(pos, bounds.width, bounds.height)
+                .is_some()
+                || self
+                    .data
+                    .hit_test_handle(pos, bounds.width, bounds.height)
+                    .is_some()
+            {
                 return mouse::Interaction::ResizingHorizontally;
             }
             return mouse::Interaction::Pointer;
@@ -563,6 +698,122 @@ fn draw_chapters(frame: &mut Frame, data: &TimelineCanvas<'_>, w: f32, track_top
             });
         }
     }
+}
+
+fn draw_subtitle_lane(
+    frame: &mut Frame,
+    data: &TimelineCanvas<'_>,
+    track: &SubtitleTrack,
+    w: f32,
+    sub_top: f32,
+    h: f32,
+) {
+    let lane_h = (h - sub_top).max(1.0);
+    frame.fill_rectangle(
+        Point::new(0.0, sub_top),
+        Size::new(w, lane_h),
+        Color::from_rgb(0.042, 0.052, 0.068),
+    );
+    frame.stroke(
+        &Path::line(Point::new(0.0, sub_top), Point::new(w, sub_top)),
+        Stroke::default()
+            .with_color(theme::BORDER_SUBTLE)
+            .with_width(1.0),
+    );
+
+    let active_id = track.active_cue_id();
+    let pad_y = 5.0;
+    let pill_h = (lane_h - pad_y * 2.0).max(10.0);
+
+    for cue in track.cues() {
+        if cue.end < data.view_start || cue.start > data.view_end {
+            continue;
+        }
+        let x0 = data.time_to_x(cue.start, w).clamp(0.0, w);
+        let x1 = data.time_to_x(cue.end, w).clamp(0.0, w);
+        let pill_w = (x1 - x0).max(2.0);
+        let is_active = Some(cue.id) == active_id;
+        let has_issue = data.subtitle_issues.iter().any(|i| i.cue_id == cue.id);
+
+        let fill = if is_active {
+            Color::from_rgba(0.220, 0.741, 0.973, 0.30)
+        } else if has_issue {
+            Color::from_rgba(0.961, 0.620, 0.043, 0.22)
+        } else {
+            Color::from_rgba(0.220, 0.741, 0.973, 0.14)
+        };
+        let border = if has_issue {
+            theme::ACCENT_AMBER
+        } else if is_active {
+            theme::ACCENT_CYAN
+        } else {
+            Color::from_rgba(0.220, 0.741, 0.973, 0.65)
+        };
+
+        frame.fill_rectangle(
+            Point::new(x0, sub_top + pad_y),
+            Size::new(pill_w, pill_h),
+            fill,
+        );
+        // Left & right draggable edge bars
+        let handle_w: f32 = if is_active { 3.5 } else { 2.0 };
+        frame.fill_rectangle(
+            Point::new(x0, sub_top + pad_y),
+            Size::new(handle_w.min(pill_w), pill_h),
+            border,
+        );
+        if pill_w > handle_w * 2.0 {
+            frame.fill_rectangle(
+                Point::new(x1 - handle_w, sub_top + pad_y),
+                Size::new(handle_w, pill_h),
+                border,
+            );
+        }
+        frame.stroke(
+            &Path::rectangle(Point::new(x0, sub_top + pad_y), Size::new(pill_w, pill_h)),
+            Stroke::default().with_color(border).with_width(1.0),
+        );
+
+        if pill_w > 34.0 {
+            let max_chars = ((pill_w - 12.0) / 6.2).floor().max(1.0) as usize;
+            let flat = cue.text.replace('\n', " ");
+            let label: String = if flat.chars().count() > max_chars {
+                flat.chars()
+                    .take(max_chars.saturating_sub(1))
+                    .collect::<String>()
+                    + "…"
+            } else {
+                flat
+            };
+            frame.fill_text(Text {
+                content: label,
+                position: Point::new(x0 + 6.0, sub_top + pad_y + 6.0),
+                color: if is_active {
+                    Color::WHITE
+                } else {
+                    theme::TEXT_PRIMARY
+                },
+                size: 10.5.into(),
+                font: Font::DEFAULT,
+                ..Text::default()
+            });
+        }
+    }
+
+    // Subtle "SUB" tag on the far left of the lane
+    frame.fill_rectangle(
+        Point::new(3.0, sub_top + 2.0),
+        Size::new(26.0, 12.0),
+        Color::from_rgba(0.06, 0.08, 0.11, 0.85),
+    );
+    frame.fill_text(Text {
+        content: "SUB".to_string(),
+        position: Point::new(6.0, sub_top + 3.0),
+        color: theme::ACCENT_BLUE,
+        size: 8.5.into(),
+        font: Font::MONOSPACE,
+        ..Text::default()
+    });
 }
 
 fn format_ruler_label(t: TimestampUs, show_ms: bool) -> String {

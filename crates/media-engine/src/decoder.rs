@@ -179,13 +179,13 @@ async fn decoder_actor_loop(
     let uv_len = ((width / 2) as usize) * ((height / 2) as usize);
     let frame_bytes = y_len + uv_len * 2;
 
-    loop {
+    'actor: loop {
         let cmd = *cmd_rx.borrow_and_update();
         match cmd {
-            DecoderCommand::Shutdown => break,
+            DecoderCommand::Shutdown => break 'actor,
             DecoderCommand::Idle => {
                 if cmd_rx.changed().await.is_err() {
-                    break;
+                    break 'actor;
                 }
             }
             DecoderCommand::Scrub { pts, .. } => {
@@ -221,15 +221,15 @@ async fn decoder_actor_loop(
                     .stderr(Stdio::null());
 
                 let Ok(mut child) = command.spawn() else {
-                    if cmd_rx.changed().await.is_err() {
-                        break;
+                    if !cmd_rx.has_changed().unwrap_or(false) && cmd_rx.changed().await.is_err() {
+                        break 'actor;
                     }
-                    continue;
+                    continue 'actor;
                 };
                 let Some(mut stdout) = child.stdout.take() else {
                     let _ = child.kill().await;
                     let _ = child.wait().await;
-                    continue;
+                    continue 'actor;
                 };
 
                 let mut buf = vec![0u8; frame_bytes];
@@ -239,17 +239,19 @@ async fn decoder_actor_loop(
                         let _ = child.kill().await;
                         let _ = child.wait().await;
                         if changed.is_err() {
-                            break;
+                            break 'actor;
                         }
-                        None
+                        // `cmd_rx.changed()` already marked the newer command as seen;
+                        // jump straight to the next iteration to execute it immediately!
+                        continue 'actor;
                     }
                     res = stdout.read_exact(&mut buf) => {
                         let _ = child.wait().await;
-                        Some(res)
+                        res
                     }
                 };
 
-                if let Some(Ok(_)) = read_result {
+                if read_result.is_ok() {
                     // Only publish if no newer command arrived while finishing wait().
                     if !cmd_rx.has_changed().unwrap_or(true) {
                         let frame = build_yuv_frame(
@@ -269,7 +271,7 @@ async fn decoder_actor_loop(
 
                 // Wait for next command if none is already pending.
                 if !cmd_rx.has_changed().unwrap_or(false) && cmd_rx.changed().await.is_err() {
-                    break;
+                    break 'actor;
                 }
             }
             DecoderCommand::Play { from, .. } => {
@@ -303,15 +305,15 @@ async fn decoder_actor_loop(
                     .stderr(Stdio::null());
 
                 let Ok(mut child) = command.spawn() else {
-                    if cmd_rx.changed().await.is_err() {
-                        break;
+                    if !cmd_rx.has_changed().unwrap_or(false) && cmd_rx.changed().await.is_err() {
+                        break 'actor;
                     }
-                    continue;
+                    continue 'actor;
                 };
                 let Some(mut stdout) = child.stdout.take() else {
                     let _ = child.kill().await;
                     let _ = child.wait().await;
-                    continue;
+                    continue 'actor;
                 };
 
                 let mut buf = vec![0u8; frame_bytes];
@@ -326,15 +328,15 @@ async fn decoder_actor_loop(
                             if changed.is_err() {
                                 return;
                             }
-                            None
+                            continue 'actor;
                         }
-                        res = stdout.read_exact(&mut buf) => Some(res)
+                        res = stdout.read_exact(&mut buf) => res
                     };
 
-                    let Some(Ok(_)) = read_result else {
+                    if read_result.is_err() {
                         let _ = child.wait().await;
                         break;
-                    };
+                    }
 
                     let frame_pts = TimestampUs(
                         start_pts
@@ -356,7 +358,7 @@ async fn decoder_actor_loop(
                                 if changed.is_err() {
                                     return;
                                 }
-                                break;
+                                continue 'actor;
                             }
                             _ = tokio::time::sleep(wait_dur) => {}
                         }
@@ -381,7 +383,7 @@ async fn decoder_actor_loop(
 
                 // Wait for next command after EOF unless another command interrupted playback.
                 if !cmd_rx.has_changed().unwrap_or(false) && cmd_rx.changed().await.is_err() {
-                    break;
+                    break 'actor;
                 }
             }
         }
