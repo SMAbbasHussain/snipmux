@@ -16,6 +16,7 @@ pub enum ColorSpace {
     #[default]
     Bt709,
     Bt601,
+    Bt2020,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +41,8 @@ pub struct TrackInfo {
     pub channels: Option<u16>,
     pub bit_rate: Option<u64>,
     pub color_space: Option<ColorSpace>,
+    #[serde(default)]
+    pub pix_fmt: Option<String>,
     pub default_selected: bool,
 }
 
@@ -91,8 +94,8 @@ impl KeyframeIndex {
     pub fn nearest(&self, t: TimestampUs) -> Option<TimestampUs> {
         match (self.nearest_before(t), self.nearest_after(t)) {
             (Some(before), Some(after)) => {
-                let d_before = t.0.saturating_sub(before.0);
-                let d_after = after.0.saturating_sub(t.0);
+                let d_before = t.0.abs_diff(before.0);
+                let d_after = after.0.abs_diff(t.0);
                 if d_before <= d_after {
                     Some(before)
                 } else {

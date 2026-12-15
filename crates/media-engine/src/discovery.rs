@@ -11,8 +11,8 @@ pub struct ToolPaths {
 impl ToolPaths {
     /// Discovers `ffmpeg` and `ffprobe` in priority order:
     /// 1. Explicit `override_dir`
-    /// 2. Bundled next to the running SnipMux executable
-    /// 3. `SNIPMUX_FFMPEG` / `SNIPMUX_FFPROBE` environment variables
+    /// 2. `SNIPMUX_FFMPEG` / `SNIPMUX_FFPROBE` environment variables
+    /// 3. Bundled next to the running SnipMux executable
     /// 4. System `PATH`
     /// 5. Common OS installation directories (Windows AppData/WinGet, Linux `/usr/bin`)
     pub fn discover(override_dir: Option<&Path>) -> Result<Self, MediaEngineError> {
@@ -45,13 +45,35 @@ fn exe_name(base: &str) -> String {
     }
 }
 
+pub(crate) fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.is_file()
+            && std::fs::metadata(path)
+                .map(|m| (m.permissions().mode() & 0o111) != 0)
+                .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
 fn find_binary(base: &str, env_key: &str, override_dir: Option<&Path>) -> Option<PathBuf> {
     let file_name = exe_name(base);
 
     if let Some(dir) = override_dir {
         let candidate = dir.join(&file_name);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Some(candidate);
+        }
+    }
+
+    if let Ok(val) = std::env::var(env_key) {
+        let p = PathBuf::from(val);
+        if is_executable_file(&p) {
+            return Some(p);
         }
     }
 
@@ -59,22 +81,15 @@ fn find_binary(base: &str, env_key: &str, override_dir: Option<&Path>) -> Option
         && let Some(dir) = exe.parent()
     {
         let candidate = dir.join(&file_name);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Some(candidate);
-        }
-    }
-
-    if let Ok(val) = std::env::var(env_key) {
-        let p = PathBuf::from(val);
-        if p.is_file() {
-            return Some(p);
         }
     }
 
     if let Some(path_os) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_os) {
             let candidate = dir.join(&file_name);
-            if candidate.is_file() {
+            if is_executable_file(&candidate) {
                 return Some(candidate);
             }
         }
@@ -82,7 +97,7 @@ fn find_binary(base: &str, env_key: &str, override_dir: Option<&Path>) -> Option
 
     for dir in platform_fallback_dirs() {
         let candidate = dir.join(&file_name);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Some(candidate);
         }
     }

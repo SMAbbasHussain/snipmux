@@ -1,9 +1,10 @@
 use crate::MediaEngineError;
 use crate::discovery::{ToolPaths, configure_command};
-use crate::subtitles::{SubtitleExportMode, apply_subtitle_to_clip};
+use crate::subtitles::{SubtitleExportMode, apply_subtitle_to_clip_with_video_flag, replace_file};
 use media_core::{
-    EffectiveSegment, MediaInfo, SmartCutPlan, SubtitleTrack, TimeRange, TimestampUs,
+    EffectiveSegment, MediaInfo, SmartCutPlan, SubtitleTrack, TimeRange, TimestampUs, TrackKind,
 };
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,6 +13,38 @@ use tokio::sync::{mpsc, watch};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn path(&self) -> &Path {
+        self.0.as_deref().expect("temp file path present")
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExportMode {
     #[default]
@@ -19,28 +52,79 @@ pub enum ExportMode {
     Separate,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct AudioStreamHint {
+    pub codec: String,
+    pub sample_rate: Option<u32>,
+    pub channels: Option<u16>,
+}
+
 /// Source stream encoding parameters used ONLY for the tiny leading partial-GOP
 /// re-encode in Smart Cut mode so it stitches seamlessly with the stream-copied body.
 #[derive(Debug, Clone, Default)]
 pub struct SmartCutCodecHints {
     pub video_codec: Option<String>,
+    pub pix_fmt: Option<String>,
     pub fps: Option<f64>,
+    pub fps_num: Option<u32>,
+    pub fps_den: Option<u32>,
     pub audio_codec: Option<String>,
     pub sample_rate: Option<u32>,
     pub channels: Option<u16>,
+    /// Per-stream kind lookup (used to detect audio-only selections & subtitle remuxing).
+    pub stream_kinds: HashMap<usize, TrackKind>,
+    /// Per-audio-stream codec/rate/channel parameters for multi-audio Smart Cut accuracy.
+    pub audio_streams: HashMap<usize, AudioStreamHint>,
 }
 
 impl SmartCutCodecHints {
     pub fn from_media_info(info: &MediaInfo) -> Self {
         let v = info.primary_video_track();
         let a = info.primary_audio_track();
+        let stream_kinds: HashMap<usize, TrackKind> =
+            info.tracks.iter().map(|t| (t.index, t.kind)).collect();
+        let audio_streams: HashMap<usize, AudioStreamHint> = info
+            .tracks
+            .iter()
+            .filter(|t| t.kind == TrackKind::Audio)
+            .map(|t| {
+                (
+                    t.index,
+                    AudioStreamHint {
+                        codec: t.codec_name.clone(),
+                        sample_rate: t.sample_rate,
+                        channels: t.channels,
+                    },
+                )
+            })
+            .collect();
         Self {
             video_codec: v.map(|t| t.codec_name.clone()),
+            pix_fmt: v.and_then(|t| t.pix_fmt.clone()),
             fps: v.map(|_| info.fps()),
+            fps_num: v.and_then(|t| t.fps_num),
+            fps_den: v.and_then(|t| t.fps_den),
             audio_codec: a.map(|t| t.codec_name.clone()),
             sample_rate: a.and_then(|t| t.sample_rate),
             channels: a.and_then(|t| t.channels),
+            stream_kinds,
+            audio_streams,
         }
+    }
+
+    pub fn has_selected_video(&self, selected_streams: &[usize]) -> bool {
+        if self.stream_kinds.is_empty() {
+            return self.video_codec.is_some();
+        }
+        selected_streams
+            .iter()
+            .any(|idx| self.stream_kinds.get(idx) == Some(&TrackKind::Video))
+    }
+
+    pub fn has_selected_subtitle(&self, selected_streams: &[usize]) -> bool {
+        selected_streams
+            .iter()
+            .any(|idx| self.stream_kinds.get(idx) == Some(&TrackKind::Subtitle))
     }
 }
 
@@ -71,17 +155,44 @@ pub struct ExportProgress {
 }
 
 /// Formats an FFmpeg concat demuxer manifest safely for Windows, Linux, spaces, quotes, and Unicode.
-/// Backslashes are normalized to `/` and single quotes are escaped as `'\''`.
+/// Strips Windows `\\?\` verbatim prefixes, normalizes backslashes to `/`, and escapes single quotes as `'\''`.
 pub fn format_concat_manifest(paths: &[PathBuf]) -> String {
     let mut out = String::new();
     for path in paths {
-        let normalized = path.to_string_lossy().replace('\\', "/");
+        let raw = path.to_string_lossy();
+        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        let normalized = stripped.replace('\\', "/");
         let escaped = normalized.replace('\'', r"'\''");
         out.push_str("file '");
         out.push_str(&escaped);
         out.push_str("'\n");
     }
     out
+}
+
+fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    if let (Some(fa), Some(fb)) = (a.file_name(), b.file_name())
+        && fa == fb
+    {
+        let pa = a
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let pb = b
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if let (Ok(cpa), Ok(cpb)) = (std::fs::canonicalize(pa), std::fs::canonicalize(pb)) {
+            return cpa == cpb;
+        }
+    }
+    false
 }
 
 /// Executes lossless (`-c copy`) or frame-accurate Smart Cut export in single, separate, or merged mode.
@@ -97,32 +208,61 @@ pub async fn run_lossless_export(
         ));
     }
 
+    if paths_refer_to_same_file(&req.input, &req.output) {
+        return Err(MediaEngineError::InvalidExport(
+            "output file cannot overwrite the source input file in place; choose a different output filename".into(),
+        ));
+    }
+
     if let Some(parent) = req.output.parent()
         && !parent.as_os_str().is_empty()
     {
         tokio::fs::create_dir_all(parent).await?;
     }
 
+    let has_sub_step = req.subtitles.as_ref().is_some_and(|t| !t.is_empty())
+        && req.subtitle_export != SubtitleExportMode::None;
+    let video_progress_scale = if has_sub_step { 0.88f32 } else { 1.0f32 };
+
     let produced_clips = if let Some(plans) = req.smart_cut_plans.clone() {
-        run_smart_cut_export(tools, &req, &plans, progress_tx.clone(), &mut cancel_rx).await?
+        run_smart_cut_export(
+            tools,
+            &req,
+            &plans,
+            video_progress_scale,
+            progress_tx.clone(),
+            &mut cancel_rx,
+        )
+        .await?
     } else {
-        run_stream_copy_export(tools, &req, progress_tx.clone(), &mut cancel_rx).await?
+        run_stream_copy_export(
+            tools,
+            &req,
+            video_progress_scale,
+            progress_tx.clone(),
+            &mut cancel_rx,
+        )
+        .await?
     };
 
     // Remap and apply subtitles (Sidecar, SoftMux, or BurnIn) to each produced output clip.
-    if let Some(ref sub_track) = req.subtitles
-        && req.subtitle_export != SubtitleExportMode::None
-        && !sub_track.is_empty()
-    {
+    if has_sub_step && let Some(ref sub_track) = req.subtitles {
         let cut_ranges = extract_export_ranges(&req);
         let is_merge = produced_clips.len() == 1;
         let remapped = sub_track.remap_for_ranges(&cut_ranges, is_merge);
         let mut all_outputs = produced_clips.clone();
+        let has_video = req
+            .smart_cut_hints
+            .has_selected_video(&req.selected_streams)
+            || req.smart_cut_hints.stream_kinds.is_empty();
 
         for (i, clip_path) in produced_clips.iter().enumerate() {
             if let Some(remapped_track) = remapped.get(i) {
+                let frac = video_progress_scale
+                    + (1.0 - video_progress_scale)
+                        * (i as f32 / produced_clips.len().max(1) as f32);
                 let _ = progress_tx.send(ExportProgress {
-                    fraction: 0.96,
+                    fraction: frac.clamp(0.0, 0.99),
                     current_segment: i + 1,
                     total_segments: produced_clips.len(),
                     status: match req.subtitle_export {
@@ -134,11 +274,12 @@ pub async fn run_lossless_export(
                         SubtitleExportMode::None => String::new(),
                     },
                 });
-                if let Some(sidecar) = apply_subtitle_to_clip(
+                if let Some(sidecar) = apply_subtitle_to_clip_with_video_flag(
                     tools,
                     clip_path,
                     remapped_track,
                     req.subtitle_export,
+                    has_video,
                     &mut cancel_rx,
                 )
                 .await?
@@ -156,6 +297,23 @@ pub async fn run_lossless_export(
         return Ok(all_outputs);
     }
 
+    let total_out = produced_clips.len().max(1);
+    let _ = progress_tx.send(ExportProgress {
+        fraction: 1.0,
+        current_segment: total_out,
+        total_segments: total_out,
+        status: if req.smart_cut_plans.is_some() {
+            if total_out == 1 {
+                "Smart Cut export complete".into()
+            } else {
+                format!("Exported {total_out} Smart Cut clips")
+            }
+        } else if total_out == 1 {
+            "Export complete".into()
+        } else {
+            format!("Exported {total_out} lossless clips")
+        },
+    });
     Ok(produced_clips)
 }
 
@@ -178,9 +336,20 @@ fn extract_export_ranges(req: &ExportRequest) -> Vec<TimeRange> {
     }
 }
 
+fn sibling_temp_output(final_output: &Path) -> PathBuf {
+    let uid = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let parent = final_output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let ext = output_ext(final_output);
+    parent.join(format!(".snipmux_out_{}_{uid}.{ext}", std::process::id()))
+}
+
 async fn run_stream_copy_export(
     tools: &ToolPaths,
     req: &ExportRequest,
+    progress_scale: f32,
     progress_tx: mpsc::UnboundedSender<ExportProgress>,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<Vec<PathBuf>, MediaEngineError> {
@@ -192,27 +361,27 @@ async fn run_stream_copy_export(
 
     let total_segments = req.segments.len();
 
-    // Fast path: 1 segment -> direct lossless `-c copy` straight to final path.
+    // Fast path: 1 segment -> write to sibling temp file and swap atomically so cancellations
+    // never leave a corrupted partial output file.
     if total_segments == 1 {
         let seg = &req.segments[0];
+        let mut tmp_guard = TempFileGuard::new(sibling_temp_output(&req.output));
         run_single_segment_cut(
             tools,
             &req.input,
-            &req.output,
+            tmp_guard.path(),
             seg.effective_start,
             seg.effective_duration(),
             &req.selected_streams,
-            (0, 1, 0.0, 1.0),
+            &req.smart_cut_hints,
+            true,
+            (0, 1, 0.0, progress_scale),
             &progress_tx,
             cancel_rx,
         )
         .await?;
-        let _ = progress_tx.send(ExportProgress {
-            fraction: 1.0,
-            current_segment: 1,
-            total_segments: 1,
-            status: "Export complete".into(),
-        });
+        replace_file(tmp_guard.path(), &req.output).await?;
+        tmp_guard.disarm();
         return Ok(vec![req.output.clone()]);
     }
 
@@ -221,87 +390,85 @@ async fn run_stream_copy_export(
             let mut outputs = Vec::with_capacity(total_segments);
             for (idx, seg) in req.segments.iter().enumerate() {
                 let seg_path = build_segment_output_path(&req.output, idx + 1, &seg.label);
-                let base_frac = idx as f32 / total_segments as f32;
-                let span_frac = 1.0 / total_segments as f32;
+                if paths_refer_to_same_file(&req.input, &seg_path) {
+                    return Err(MediaEngineError::InvalidExport(
+                        "segment output path would overwrite source input file".into(),
+                    ));
+                }
+                let base_frac = (idx as f32 / total_segments as f32) * progress_scale;
+                let span_frac = progress_scale / total_segments as f32;
+                let mut tmp_guard = TempFileGuard::new(sibling_temp_output(&seg_path));
                 run_single_segment_cut(
                     tools,
                     &req.input,
-                    &seg_path,
+                    tmp_guard.path(),
                     seg.effective_start,
                     seg.effective_duration(),
                     &req.selected_streams,
+                    &req.smart_cut_hints,
+                    true,
                     (idx, total_segments, base_frac, span_frac),
                     &progress_tx,
                     cancel_rx,
                 )
                 .await?;
+                replace_file(tmp_guard.path(), &seg_path).await?;
+                tmp_guard.disarm();
                 outputs.push(seg_path);
             }
-            let _ = progress_tx.send(ExportProgress {
-                fraction: 1.0,
-                current_segment: total_segments,
-                total_segments,
-                status: format!("Exported {total_segments} lossless clips"),
-            });
             Ok(outputs)
         }
         ExportMode::Merge => {
             let temp_dir = create_temp_work_dir(&req.output, "merge").await?;
+            let _temp_guard = TempDirGuard(temp_dir.clone());
             let ext = output_ext(&req.output);
 
-            let result = async {
-                let mut part_paths = Vec::with_capacity(total_segments);
-                let cut_weight = 0.80f32;
-                for (idx, seg) in req.segments.iter().enumerate() {
-                    let part_path = temp_dir.join(format!("part_{:04}.{ext}", idx + 1));
-                    let base_frac = (idx as f32 / total_segments as f32) * cut_weight;
-                    let span_frac = cut_weight / total_segments as f32;
-                    run_single_segment_cut(
-                        tools,
-                        &req.input,
-                        &part_path,
-                        seg.effective_start,
-                        seg.effective_duration(),
-                        &req.selected_streams,
-                        (idx, total_segments, base_frac, span_frac),
-                        &progress_tx,
-                        cancel_rx,
-                    )
-                    .await?;
-                    part_paths.push(part_path);
-                }
-
-                let total_dur_us: i64 = req
-                    .segments
-                    .iter()
-                    .map(|s| s.effective_duration().0.max(1))
-                    .sum();
-
-                concat_parts(
+            let mut part_paths = Vec::with_capacity(total_segments);
+            let cut_weight = 0.80f32 * progress_scale;
+            for (idx, seg) in req.segments.iter().enumerate() {
+                let part_path = temp_dir.join(format!("part_{:04}.{ext}", idx + 1));
+                let base_frac = (idx as f32 / total_segments as f32) * cut_weight;
+                let span_frac = cut_weight / total_segments as f32;
+                run_single_segment_cut(
                     tools,
-                    &temp_dir,
-                    &part_paths,
-                    &req.output,
-                    TimestampUs(total_dur_us),
-                    cut_weight,
-                    1.0 - cut_weight,
+                    &req.input,
+                    &part_path,
+                    seg.effective_start,
+                    seg.effective_duration(),
+                    &req.selected_streams,
+                    &req.smart_cut_hints,
+                    false,
+                    (idx, total_segments, base_frac, span_frac),
                     &progress_tx,
                     cancel_rx,
                 )
                 .await?;
-
-                let _ = progress_tx.send(ExportProgress {
-                    fraction: 1.0,
-                    current_segment: total_segments,
-                    total_segments,
-                    status: "Merged export complete".into(),
-                });
-                Ok(vec![req.output.clone()])
+                part_paths.push(part_path);
             }
-            .await;
 
-            let _ = tokio::fs::remove_dir_all(&temp_dir).await;
-            result
+            let total_dur_us: i64 = req
+                .segments
+                .iter()
+                .map(|s| s.effective_duration().0.max(1))
+                .sum();
+
+            let mut tmp_guard = TempFileGuard::new(sibling_temp_output(&req.output));
+            concat_parts(
+                tools,
+                &temp_dir,
+                &part_paths,
+                tmp_guard.path(),
+                true,
+                TimestampUs(total_dur_us),
+                cut_weight,
+                progress_scale - cut_weight,
+                &progress_tx,
+                cancel_rx,
+            )
+            .await?;
+            replace_file(tmp_guard.path(), &req.output).await?;
+            tmp_guard.disarm();
+            Ok(vec![req.output.clone()])
         }
     }
 }
@@ -310,6 +477,7 @@ async fn run_smart_cut_export(
     tools: &ToolPaths,
     req: &ExportRequest,
     plans: &[SmartCutPlan],
+    progress_scale: f32,
     progress_tx: mpsc::UnboundedSender<ExportProgress>,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<Vec<PathBuf>, MediaEngineError> {
@@ -320,153 +488,196 @@ async fn run_smart_cut_export(
     }
 
     let temp_dir = create_temp_work_dir(&req.output, "smartcut").await?;
+    let _temp_guard = TempDirGuard(temp_dir.clone());
     let ext = output_ext(&req.output);
     let total = plans.len();
+    let has_video = req
+        .smart_cut_hints
+        .has_selected_video(&req.selected_streams)
+        || req.smart_cut_hints.stream_kinds.is_empty();
 
-    let result = async {
-        let mut produced_segments = Vec::with_capacity(total);
-        let seg_weight = if total > 1 && req.mode == ExportMode::Merge {
-            0.85f32
+    let mut produced_segments = Vec::with_capacity(total);
+    let seg_weight = if total > 1 && req.mode == ExportMode::Merge {
+        0.85f32 * progress_scale
+    } else {
+        progress_scale
+    };
+
+    for (idx, plan) in plans.iter().enumerate() {
+        let base = (idx as f32 / total as f32) * seg_weight;
+        let span = seg_weight / total as f32;
+
+        let is_final_dest = total == 1 || req.mode == ExportMode::Separate;
+        let seg_dest = if total == 1 {
+            req.output.clone()
+        } else if req.mode == ExportMode::Separate {
+            let p = build_segment_output_path(&req.output, idx + 1, &plan.label);
+            if paths_refer_to_same_file(&req.input, &p) {
+                return Err(MediaEngineError::InvalidExport(
+                    "segment output path would overwrite source input file".into(),
+                ));
+            }
+            p
         } else {
-            1.0f32
+            temp_dir.join(format!("smart_seg_{:04}.{ext}", idx + 1))
         };
 
-        for (idx, plan) in plans.iter().enumerate() {
-            let base = (idx as f32 / total as f32) * seg_weight;
-            let span = seg_weight / total as f32;
-
-            let seg_dest = if total == 1 {
-                req.output.clone()
-            } else if req.mode == ExportMode::Separate {
-                build_segment_output_path(&req.output, idx + 1, &plan.label)
-            } else {
-                temp_dir.join(format!("smart_seg_{:04}.{ext}", idx + 1))
+        // If no video stream is selected (audio-only export), Smart Cut partial-GOP video re-encode
+        // is unnecessary — stream-copy the full exact range directly!
+        let (effective_lead, effective_body) = if !has_video {
+            let combined = match (plan.leading_reencode, plan.stream_copy_body) {
+                (Some(a), Some(b)) => TimeRange::new(a.start, b.end),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
             };
-
-            match (plan.leading_reencode, plan.stream_copy_body) {
-                (None, Some(body)) => {
-                    // Already keyframe aligned -> 100% pure lossless `-c copy`!
-                    run_single_segment_cut(
-                        tools,
-                        &req.input,
-                        &seg_dest,
-                        body.start,
-                        body.duration(),
-                        &req.selected_streams,
-                        (idx, total, base, span),
-                        &progress_tx,
-                        cancel_rx,
-                    )
-                    .await?;
-                }
-                (Some(lead), None) => {
-                    // Entire short clip lies inside a single GOP -> frame-accurate partial re-encode.
-                    run_partial_gop_reencode(
-                        tools,
-                        &req.input,
-                        &seg_dest,
-                        lead,
-                        &req.selected_streams,
-                        &req.smart_cut_hints,
-                        (idx, total, base, span),
-                        &progress_tx,
-                        cancel_rx,
-                    )
-                    .await?;
-                }
-                (Some(lead), Some(body)) => {
-                    // Smart Cut: re-encode ONLY the leading partial GOP, stream-copy the rest, concat!
-                    let lead_path = temp_dir.join(format!("seg_{:04}_lead.{ext}", idx + 1));
-                    let body_path = temp_dir.join(format!("seg_{:04}_body.{ext}", idx + 1));
-
-                    run_partial_gop_reencode(
-                        tools,
-                        &req.input,
-                        &lead_path,
-                        lead,
-                        &req.selected_streams,
-                        &req.smart_cut_hints,
-                        (idx, total, base, span * 0.45),
-                        &progress_tx,
-                        cancel_rx,
-                    )
-                    .await?;
-
-                    run_single_segment_cut(
-                        tools,
-                        &req.input,
-                        &body_path,
-                        body.start,
-                        body.duration(),
-                        &req.selected_streams,
-                        (idx, total, base + span * 0.45, span * 0.40),
-                        &progress_tx,
-                        cancel_rx,
-                    )
-                    .await?;
-
-                    concat_parts(
-                        tools,
-                        &temp_dir,
-                        &[lead_path, body_path],
-                        &seg_dest,
-                        plan.total_duration(),
-                        base + span * 0.85,
-                        span * 0.15,
-                        &progress_tx,
-                        cancel_rx,
-                    )
-                    .await?;
-                }
-                (None, None) => {
-                    return Err(MediaEngineError::InvalidExport(
-                        "empty Smart Cut segment".into(),
-                    ));
-                }
-            }
-
-            produced_segments.push(seg_dest);
-        }
-
-        if total > 1 && req.mode == ExportMode::Merge {
-            let total_dur_us: i64 = plans.iter().map(|p| p.total_duration().0.max(1)).sum();
-            concat_parts(
-                tools,
-                &temp_dir,
-                &produced_segments,
-                &req.output,
-                TimestampUs(total_dur_us),
-                seg_weight,
-                1.0 - seg_weight,
-                &progress_tx,
-                cancel_rx,
-            )
-            .await?;
-            let _ = progress_tx.send(ExportProgress {
-                fraction: 1.0,
-                current_segment: total,
-                total_segments: total,
-                status: "Smart Cut merged export complete".into(),
-            });
-            Ok(vec![req.output.clone()])
+            (None, combined)
         } else {
-            let _ = progress_tx.send(ExportProgress {
-                fraction: 1.0,
-                current_segment: total,
-                total_segments: total,
-                status: if total == 1 {
-                    "Smart Cut export complete".into()
-                } else {
-                    format!("Exported {total} Smart Cut clips")
-                },
-            });
-            Ok(produced_segments)
-        }
-    }
-    .await;
+            (plan.leading_reencode, plan.stream_copy_body)
+        };
 
-    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
-    result
+        let mut final_tmp =
+            is_final_dest.then(|| TempFileGuard::new(sibling_temp_output(&seg_dest)));
+        let write_target: &Path = final_tmp
+            .as_ref()
+            .map(TempFileGuard::path)
+            .unwrap_or(&seg_dest);
+
+        match (effective_lead, effective_body) {
+            (None, Some(body)) => {
+                // Already keyframe aligned (or audio-only) -> 100% pure lossless `-c copy`!
+                run_single_segment_cut(
+                    tools,
+                    &req.input,
+                    write_target,
+                    body.start,
+                    body.duration(),
+                    &req.selected_streams,
+                    &req.smart_cut_hints,
+                    is_final_dest,
+                    (idx, total, base, span),
+                    &progress_tx,
+                    cancel_rx,
+                )
+                .await?;
+            }
+            (Some(lead), None) => {
+                // Entire short clip lies inside a single GOP -> frame-accurate partial re-encode.
+                run_partial_gop_reencode(
+                    tools,
+                    &req.input,
+                    write_target,
+                    lead,
+                    &req.selected_streams,
+                    &req.smart_cut_hints,
+                    is_final_dest,
+                    (idx, total, base, span),
+                    &progress_tx,
+                    cancel_rx,
+                )
+                .await?;
+            }
+            (Some(lead), Some(body)) => {
+                // Smart Cut: re-encode ONLY the leading partial GOP, stream-copy the rest, concat!
+                let lead_path = temp_dir.join(format!("seg_{:04}_lead.{ext}", idx + 1));
+                let body_path = temp_dir.join(format!("seg_{:04}_body.{ext}", idx + 1));
+
+                run_partial_gop_reencode(
+                    tools,
+                    &req.input,
+                    &lead_path,
+                    lead,
+                    &req.selected_streams,
+                    &req.smart_cut_hints,
+                    false,
+                    (idx, total, base, span * 0.45),
+                    &progress_tx,
+                    cancel_rx,
+                )
+                .await?;
+
+                // Add a tiny +500us epsilon when seeking to `next_kf` so integer-truncated fractional
+                // frame timestamps (23.976/29.97 fps) never land 1us before the IDR and jump back a GOP.
+                let body_seek = if body.duration().0 > 2_000 {
+                    TimestampUs(body.start.0.saturating_add(500))
+                } else {
+                    body.start
+                };
+                let body_dur = TimestampUs(body.end.0.saturating_sub(body_seek.0).max(1));
+
+                run_single_segment_cut(
+                    tools,
+                    &req.input,
+                    &body_path,
+                    body_seek,
+                    body_dur,
+                    &req.selected_streams,
+                    &req.smart_cut_hints,
+                    false,
+                    (idx, total, base + span * 0.45, span * 0.40),
+                    &progress_tx,
+                    cancel_rx,
+                )
+                .await?;
+
+                concat_parts(
+                    tools,
+                    &temp_dir,
+                    &[lead_path, body_path],
+                    write_target,
+                    is_final_dest,
+                    plan.total_duration(),
+                    base + span * 0.85,
+                    span * 0.15,
+                    &progress_tx,
+                    cancel_rx,
+                )
+                .await?;
+            }
+            (None, None) => {
+                return Err(MediaEngineError::InvalidExport(
+                    "empty Smart Cut segment".into(),
+                ));
+            }
+        }
+
+        if let Some(ref mut tmp) = final_tmp {
+            replace_file(tmp.path(), &seg_dest).await?;
+            tmp.disarm();
+        }
+        produced_segments.push(seg_dest);
+    }
+
+    if total > 1 && req.mode == ExportMode::Merge {
+        let total_dur_us: i64 = plans.iter().map(|p| p.total_duration().0.max(1)).sum();
+        let mut tmp_guard = TempFileGuard::new(sibling_temp_output(&req.output));
+        concat_parts(
+            tools,
+            &temp_dir,
+            &produced_segments,
+            tmp_guard.path(),
+            true,
+            TimestampUs(total_dur_us),
+            seg_weight,
+            progress_scale - seg_weight,
+            &progress_tx,
+            cancel_rx,
+        )
+        .await?;
+        replace_file(tmp_guard.path(), &req.output).await?;
+        tmp_guard.disarm();
+        Ok(vec![req.output.clone()])
+    } else {
+        Ok(produced_segments)
+    }
+}
+
+fn subtitle_codec_for_container(output: &Path) -> &'static str {
+    match output_ext(output).to_ascii_lowercase().as_str() {
+        "mp4" | "mov" | "m4v" => "mov_text",
+        "webm" => "webvtt",
+        _ => "copy",
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -477,6 +688,7 @@ async fn run_partial_gop_reencode(
     range: TimeRange,
     selected_streams: &[usize],
     hints: &SmartCutCodecHints,
+    is_final_output: bool,
     progress_window: (usize, usize, f32, f32),
     progress_tx: &mpsc::UnboundedSender<ExportProgress>,
     cancel_rx: &mut watch::Receiver<bool>,
@@ -498,7 +710,7 @@ async fn run_partial_gop_reencode(
     let fast_seek = TimestampUs(range.start.0.saturating_sub(preseek_margin.0).max(0));
     let fine_seek = TimestampUs(range.start.0.saturating_sub(fast_seek.0));
 
-    let v_encoder = map_video_encoder(hints.video_codec.as_deref());
+    let v_encoder = map_video_encoder(hints.video_codec.as_deref())?;
     let a_encoder = map_audio_encoder(hints.audio_codec.as_deref());
 
     let mut cmd = configure_command(&tools.ffmpeg);
@@ -516,35 +728,91 @@ async fn run_partial_gop_reencode(
         cmd.args(["-map", &format!("0:{stream_idx}")]);
     }
 
-    cmd.args(["-c:v", v_encoder, "-pix_fmt", "yuv420p"]);
-    if v_encoder == "libx264" || v_encoder == "libx265" {
-        cmd.args(["-crf", "16", "-preset", "fast"]);
+    let pix_fmt = hints.pix_fmt.as_deref().unwrap_or("yuv420p");
+    cmd.args(["-c:v", v_encoder, "-pix_fmt", pix_fmt]);
+    match v_encoder {
+        "libx264" | "libx265" => {
+            cmd.args(["-crf", "16", "-preset", "fast"]);
+        }
+        "libvpx-vp9" => {
+            cmd.args([
+                "-crf",
+                "24",
+                "-b:v",
+                "0",
+                "-deadline",
+                "good",
+                "-cpu-used",
+                "4",
+            ]);
+        }
+        "libaom-av1" => {
+            cmd.args(["-crf", "24", "-b:v", "0", "-cpu-used", "6"]);
+        }
+        _ => {}
     }
-    if let Some(fps) = hints.fps
+
+    if let (Some(num), Some(den)) = (hints.fps_num, hints.fps_den)
+        && num > 0
+        && den > 0
+    {
+        cmd.args(["-r", &format!("{num}/{den}")]);
+    } else if let Some(fps) = hints.fps
         && fps.is_finite()
         && fps > 0.0
     {
-        cmd.args(["-r", &format!("{fps:.3}")]);
+        cmd.args(["-r", &format!("{fps:.6}")]);
     }
 
-    cmd.args(["-c:a", a_encoder]);
-    if matches!(a_encoder, "aac" | "libopus" | "libmp3lame") {
-        cmd.args(["-b:a", "192k"]);
+    // Configure per-stream audio encoding so multi-audio clips preserve each track's codec/rate/channels.
+    let mapped_audio: Vec<usize> = selected_streams
+        .iter()
+        .copied()
+        .filter(|idx| hints.audio_streams.contains_key(idx))
+        .collect();
+
+    if mapped_audio.is_empty() {
+        cmd.args(["-c:a", a_encoder]);
+        if matches!(a_encoder, "aac" | "libopus" | "libmp3lame") {
+            cmd.args(["-b:a", "192k"]);
+        }
+        if let Some(sr) = hints.sample_rate {
+            cmd.args(["-ar", &sr.to_string()]);
+        }
+        if let Some(ch) = hints.channels {
+            cmd.args(["-ac", &ch.to_string()]);
+        }
+    } else {
+        for (out_a_idx, &stream_idx) in mapped_audio.iter().enumerate() {
+            let ah = &hints.audio_streams[&stream_idx];
+            let enc = map_audio_encoder(Some(&ah.codec));
+            cmd.args([&format!("-c:a:{out_a_idx}"), enc]);
+            if matches!(enc, "aac" | "libopus" | "libmp3lame" | "ac3" | "eac3") {
+                cmd.args([&format!("-b:a:{out_a_idx}"), "192k"]);
+            }
+            if let Some(sr) = ah.sample_rate {
+                cmd.args([&format!("-ar:a:{out_a_idx}"), &sr.to_string()]);
+            }
+            if let Some(ch) = ah.channels {
+                cmd.args([&format!("-ac:a:{out_a_idx}"), &ch.to_string()]);
+            }
+        }
     }
-    if let Some(sr) = hints.sample_rate {
-        cmd.args(["-ar", &sr.to_string()]);
-    }
-    if let Some(ch) = hints.channels {
-        cmd.args(["-ac", &ch.to_string()]);
-    }
+
+    let sub_codec = subtitle_codec_for_container(output);
     cmd.args([
         "-c:s",
+        sub_codec,
+        "-c:d",
         "copy",
         "-avoid_negative_ts",
         "make_zero",
         "-progress",
         "pipe:1",
     ]);
+    if is_final_output && is_mp4_family(output) {
+        cmd.args(["-movflags", "+faststart"]);
+    }
     cmd.arg(output);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
@@ -566,13 +834,19 @@ async fn run_partial_gop_reencode(
     .await
 }
 
-fn map_video_encoder(codec: Option<&str>) -> &'static str {
+fn map_video_encoder(codec: Option<&str>) -> Result<&'static str, MediaEngineError> {
     match codec.unwrap_or("h264") {
-        "hevc" | "h265" => "libx265",
-        "vp9" => "libvpx-vp9",
-        "vp8" => "libvpx",
-        "mpeg4" => "mpeg4",
-        _ => "libx264",
+        "h264" | "avc1" => Ok("libx264"),
+        "hevc" | "h265" => Ok("libx265"),
+        "vp9" => Ok("libvpx-vp9"),
+        "vp8" => Ok("libvpx"),
+        "av1" => Ok("libaom-av1"),
+        "mpeg4" => Ok("mpeg4"),
+        "mpeg2video" => Ok("mpeg2video"),
+        "prores" => Ok("prores_ks"),
+        other => Err(MediaEngineError::InvalidExport(format!(
+            "Smart Cut partial GOP re-encode does not yet support video codec `{other}`; switch to Keyframe Snap (-c copy) mode"
+        ))),
     }
 }
 
@@ -582,6 +856,12 @@ fn map_audio_encoder(codec: Option<&str>) -> &'static str {
         "mp3" => "libmp3lame",
         "flac" => "flac",
         "vorbis" => "libvorbis",
+        "ac3" => "ac3",
+        "eac3" => "eac3",
+        "alac" => "alac",
+        "pcm_s16le" => "pcm_s16le",
+        "pcm_s24le" => "pcm_s24le",
+        "pcm_f32le" => "pcm_f32le",
         _ => "aac",
     }
 }
@@ -594,6 +874,8 @@ async fn run_single_segment_cut(
     start: TimestampUs,
     dur: TimestampUs,
     selected_streams: &[usize],
+    hints: &SmartCutCodecHints,
+    is_final_output: bool,
     progress_window: (usize, usize, f32, f32),
     progress_tx: &mpsc::UnboundedSender<ExportProgress>,
     cancel_rx: &mut watch::Receiver<bool>,
@@ -618,15 +900,15 @@ async fn run_single_segment_cut(
     for &stream_idx in selected_streams {
         cmd.args(["-map", &format!("0:{stream_idx}")]);
     }
-    cmd.args([
-        "-c",
-        "copy",
-        "-avoid_negative_ts",
-        "make_zero",
-        "-progress",
-        "pipe:1",
-    ]);
-    if is_mp4_family(output) {
+    cmd.args(["-c", "copy"]);
+    if hints.has_selected_subtitle(selected_streams) {
+        let sub_codec = subtitle_codec_for_container(output);
+        if sub_codec != "copy" {
+            cmd.args(["-c:s", sub_codec]);
+        }
+    }
+    cmd.args(["-avoid_negative_ts", "make_zero", "-progress", "pipe:1"]);
+    if is_final_output && is_mp4_family(output) {
         cmd.args(["-movflags", "+faststart"]);
     }
     cmd.arg(output);
@@ -653,6 +935,7 @@ async fn concat_parts(
     temp_dir: &Path,
     part_paths: &[PathBuf],
     output: &Path,
+    is_final_output: bool,
     total_dur: TimestampUs,
     base_frac: f32,
     span_frac: f32,
@@ -665,7 +948,17 @@ async fn concat_parts(
 
     let uid = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let manifest_path = temp_dir.join(format!("concat_list_{uid}.txt"));
-    let manifest = format_concat_manifest(part_paths);
+    // FFmpeg concat resolves relative entries relative to the manifest directory!
+    // Strip `temp_dir` prefix so both relative and absolute `req.output` paths work seamlessly.
+    let manifest_entries: Vec<PathBuf> = part_paths
+        .iter()
+        .map(|p| {
+            p.strip_prefix(temp_dir)
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|_| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+        })
+        .collect();
+    let manifest = format_concat_manifest(&manifest_entries);
     tokio::fs::write(&manifest_path, manifest.as_bytes()).await?;
 
     let mut cmd = configure_command(&tools.ffmpeg);
@@ -684,7 +977,7 @@ async fn concat_parts(
     .arg(&manifest_path)
     .args(["-map", "0", "-c", "copy", "-progress", "pipe:1"]);
 
-    if is_mp4_family(output) {
+    if is_final_output && is_mp4_family(output) {
         cmd.args(["-movflags", "+faststart"]);
     }
     cmd.arg(output);
@@ -733,14 +1026,20 @@ where
 
     let mut lines = BufReader::new(stdout).lines();
     let expected_us = expected_dur.0.max(1) as f32;
+    let mut cancel_open = true;
 
     loop {
         tokio::select! {
-            changed = cancel_rx.changed() => {
-                if changed.is_ok() && *cancel_rx.borrow() {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    return Err(MediaEngineError::Cancelled);
+            biased;
+            changed = cancel_rx.changed(), if cancel_open => {
+                match changed {
+                    Ok(()) if *cancel_rx.borrow() => {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        return Err(MediaEngineError::Cancelled);
+                    }
+                    Ok(()) => {}
+                    Err(_) => cancel_open = false,
                 }
             }
             line_res = lines.next_line() => {
@@ -800,21 +1099,33 @@ fn build_segment_output_path(template: &Path, number: usize, label: &str) -> Pat
     let ext = template
         .extension()
         .and_then(|e| e.to_str())
-        .unwrap_or("mp4");
-    let clean_label: String = label
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
+        .unwrap_or("mkv");
+    let mut clean_label = String::new();
+    let mut prev_underscore = false;
+    for ch in label.trim().chars() {
+        let mapped = if ch.is_alphanumeric() || ch == '-' || ch == '_' {
+            ch
+        } else {
+            '_'
+        };
+        if mapped == '_' {
+            if !prev_underscore && !clean_label.is_empty() {
+                clean_label.push('_');
             }
-        })
-        .collect();
-    let suffix = if clean_label.is_empty() || clean_label == format!("Segment_{number}") {
+            prev_underscore = true;
+        } else {
+            clean_label.push(mapped);
+            prev_underscore = false;
+        }
+        if clean_label.chars().count() >= 64 {
+            break;
+        }
+    }
+    let trimmed_label = clean_label.trim_matches('_');
+    let suffix = if trimmed_label.is_empty() {
         format!("seg{number:02}")
     } else {
-        format!("seg{number:02}_{clean_label}")
+        format!("seg{number:02}_{trimmed_label}")
     };
     parent.join(format!("{stem}_{suffix}.{ext}"))
 }

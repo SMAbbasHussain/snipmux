@@ -186,13 +186,68 @@ impl CutList {
         self.redo_stack.clear();
     }
 
+    /// Saves a single explicit undo checkpoint (used before starting a continuous timeline handle drag).
+    pub fn push_undo_checkpoint(&mut self) {
+        self.push_undo();
+    }
+
     fn restore(&mut self, snap: CutListSnapshot) {
         self.segments = snap.segments;
         self.active_segment_id = snap.active_segment_id;
         self.next_id = snap.next_id;
     }
 
+    /// Ensures deserialized or externally loaded `CutList` invariants hold against `media_duration`.
+    pub fn sanitize_for_duration(&mut self, media_duration: TimestampUs) {
+        let clamped_dur = TimestampUs(media_duration.0.max(1));
+        self.duration = clamped_dur;
+        self.segments.retain_mut(|seg| {
+            seg.start = seg.start.clamp(TimestampUs::ZERO, clamped_dur);
+            seg.end = seg.end.clamp(TimestampUs::ZERO, clamped_dur);
+            seg.end > seg.start
+        });
+        if self.segments.is_empty() {
+            self.segments.push(Segment {
+                id: 1,
+                start: TimestampUs::ZERO,
+                end: clamped_dur,
+                label: "Segment 1".to_string(),
+                enabled: true,
+            });
+            self.active_segment_id = Some(1);
+            self.next_id = 2;
+        } else {
+            self.segments.sort_by_key(|s| (s.start, s.end, s.id));
+            let max_id = self.segments.iter().map(|s| s.id).max().unwrap_or(0);
+            self.next_id = self.next_id.max(max_id.saturating_add(1));
+            if self
+                .active_segment_id
+                .is_none_or(|aid| !self.segments.iter().any(|s| s.id == aid))
+            {
+                self.active_segment_id = self.segments.first().map(|s| s.id);
+            }
+        }
+    }
+
     pub fn set_in_point(&mut self, segment_id: u64, t: TimestampUs) -> Result<(), TimelineError> {
+        self.set_in_point_inner(segment_id, t, true)
+    }
+
+    /// Updates segment In point without recording an undo snapshot (for smooth continuous dragging after `push_undo_checkpoint`).
+    pub fn set_in_point_no_undo(
+        &mut self,
+        segment_id: u64,
+        t: TimestampUs,
+    ) -> Result<(), TimelineError> {
+        self.set_in_point_inner(segment_id, t, false)
+    }
+
+    fn set_in_point_inner(
+        &mut self,
+        segment_id: u64,
+        t: TimestampUs,
+        record_undo: bool,
+    ) -> Result<(), TimelineError> {
         let clamped = t.clamp(TimestampUs::ZERO, self.duration);
         let idx = self
             .segments
@@ -209,12 +264,32 @@ impl CutList {
         if self.segments[idx].start == clamped {
             return Ok(());
         }
-        self.push_undo();
+        if record_undo {
+            self.push_undo();
+        }
         self.segments[idx].start = clamped;
         Ok(())
     }
 
     pub fn set_out_point(&mut self, segment_id: u64, t: TimestampUs) -> Result<(), TimelineError> {
+        self.set_out_point_inner(segment_id, t, true)
+    }
+
+    /// Updates segment Out point without recording an undo snapshot (for smooth continuous dragging after `push_undo_checkpoint`).
+    pub fn set_out_point_no_undo(
+        &mut self,
+        segment_id: u64,
+        t: TimestampUs,
+    ) -> Result<(), TimelineError> {
+        self.set_out_point_inner(segment_id, t, false)
+    }
+
+    fn set_out_point_inner(
+        &mut self,
+        segment_id: u64,
+        t: TimestampUs,
+        record_undo: bool,
+    ) -> Result<(), TimelineError> {
         let clamped = t.clamp(TimestampUs::ZERO, self.duration);
         let idx = self
             .segments
@@ -231,7 +306,9 @@ impl CutList {
         if self.segments[idx].end == clamped {
             return Ok(());
         }
-        self.push_undo();
+        if record_undo {
+            self.push_undo();
+        }
         self.segments[idx].end = clamped;
         Ok(())
     }
@@ -321,8 +398,12 @@ impl CutList {
             .iter()
             .position(|s| s.id == segment_id)
             .ok_or(TimelineError::SegmentNotFound(segment_id))?;
+        let new_label = label.into();
+        if self.segments[idx].label == new_label {
+            return Ok(());
+        }
         self.push_undo();
-        self.segments[idx].label = label.into();
+        self.segments[idx].label = new_label;
         Ok(())
     }
 
@@ -347,6 +428,14 @@ impl CutList {
     }
 
     pub fn reset(&mut self) {
+        if self.segments.len() == 1
+            && self.segments[0].start == TimestampUs::ZERO
+            && self.segments[0].end == self.duration
+            && self.segments[0].enabled
+            && self.segments[0].label == "Segment 1"
+        {
+            return;
+        }
         self.push_undo();
         self.segments = vec![Segment {
             id: 1,
@@ -373,7 +462,7 @@ impl CutList {
         &mut self,
         ranges: &[(TimeRange, String)],
     ) -> Result<(), TimelineError> {
-        let valid: Vec<(TimeRange, String)> = ranges
+        let mut valid: Vec<(TimeRange, String)> = ranges
             .iter()
             .filter_map(|(r, label)| {
                 let s = r.start.clamp(TimestampUs::ZERO, self.duration);
@@ -387,6 +476,7 @@ impl CutList {
                 end: TimestampUs::ZERO,
             });
         }
+        valid.sort_by_key(|(r, _)| (r.start, r.end));
 
         self.push_undo();
         let mut new_segs = Vec::with_capacity(valid.len());
@@ -412,11 +502,26 @@ impl CutList {
     }
 
     /// Replaces segments with media chapters as a single undoable action.
+    /// Infers end timestamps for point/unbounded chapters (`end <= start`) from the next chapter or total duration.
     pub fn load_from_chapters(&mut self, chapters: &[Chapter]) -> Result<(), TimelineError> {
-        let pairs: Vec<(TimeRange, String)> = chapters
-            .iter()
-            .filter_map(|c| TimeRange::new(c.start, c.end).map(|r| (r, c.title.clone())))
-            .collect();
+        let mut sorted = chapters.to_vec();
+        sorted.sort_by_key(|c| c.start);
+        let mut pairs: Vec<(TimeRange, String)> = Vec::with_capacity(sorted.len());
+        for i in 0..sorted.len() {
+            let start = sorted[i].start.clamp(TimestampUs::ZERO, self.duration);
+            let fallback_end = sorted
+                .get(i + 1)
+                .map(|next| next.start.clamp(start, self.duration))
+                .unwrap_or(self.duration);
+            let raw_end = if sorted[i].end > sorted[i].start {
+                sorted[i].end.clamp(start, self.duration)
+            } else {
+                fallback_end
+            };
+            if let Some(r) = TimeRange::new(start, raw_end) {
+                pairs.push((r, sorted[i].title.clone()));
+            }
+        }
         self.replace_with_ranges(&pairs)
     }
 
@@ -505,14 +610,28 @@ impl CutList {
 }
 
 pub fn plan_smart_cut_segment(seg: &Segment, keyframes: &KeyframeIndex) -> SmartCutPlan {
-    // Already aligned to a keyframe (or no keyframe index available) -> 100% pure stream copy.
-    if keyframes.is_empty() || keyframes.is_keyframe(seg.start, KEYFRAME_MATCH_TOLERANCE_US) {
-        let aligned_start = keyframes
-            .nearest(seg.start)
-            .filter(|&kf| {
-                kf.0.abs_diff(seg.start.0) <= KEYFRAME_MATCH_TOLERANCE_US as u64 && kf < seg.end
-            })
-            .unwrap_or(seg.start);
+    // No keyframe index available (e.g. audio-only file) -> pure stream copy.
+    if keyframes.is_empty() {
+        return SmartCutPlan {
+            source_id: seg.id,
+            label: seg.label.clone(),
+            leading_reencode: None,
+            stream_copy_body: TimeRange::new(seg.start, seg.end),
+        };
+    }
+
+    // Check whether an actual keyframe strictly before `seg.end` falls within tolerance of `seg.start`.
+    let tol = KEYFRAME_MATCH_TOLERANCE_US as u64;
+    let aligned_kf = [
+        keyframes.nearest_before(seg.start),
+        keyframes.nearest_after(seg.start),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|&kf| kf < seg.end && kf.0.abs_diff(seg.start.0) <= tol)
+    .min_by_key(|&kf| kf.0.abs_diff(seg.start.0));
+
+    if let Some(aligned_start) = aligned_kf {
         return SmartCutPlan {
             source_id: seg.id,
             label: seg.label.clone(),
@@ -557,6 +676,22 @@ pub struct ProjectFile {
     pub subtitles: Option<SubtitleTrack>,
 }
 
+#[derive(Deserialize)]
+struct RawProjectFile {
+    version: u32,
+    media_path: PathBuf,
+    #[serde(default)]
+    snap_mode: SnapMode,
+    #[serde(default)]
+    cut_mode: Option<CutMode>,
+    #[serde(default)]
+    export_container: Option<String>,
+    selected_streams: Vec<usize>,
+    cut_list: CutList,
+    #[serde(default)]
+    subtitles: Option<SubtitleTrack>,
+}
+
 impl ProjectFile {
     pub const CURRENT_VERSION: u32 = 2;
 
@@ -565,7 +700,26 @@ impl ProjectFile {
     }
 
     pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
-        serde_json::from_str(json)
+        let raw: RawProjectFile = serde_json::from_str(json)?;
+        // Preserve v1 `snap_mode` when `cut_mode` was absent in older project files.
+        let cut_mode = raw.cut_mode.unwrap_or(CutMode::KeyframeSnap(raw.snap_mode));
+        let mut cut_list = raw.cut_list;
+        let dur = cut_list.duration();
+        cut_list.sanitize_for_duration(dur);
+        let subtitles = raw.subtitles.map(|mut sub| {
+            sub.sanitize();
+            sub
+        });
+        Ok(Self {
+            version: raw.version,
+            media_path: raw.media_path,
+            snap_mode: raw.snap_mode,
+            cut_mode,
+            export_container: raw.export_container,
+            selected_streams: raw.selected_streams,
+            cut_list,
+            subtitles,
+        })
     }
 }
 
@@ -765,5 +919,48 @@ mod tests {
         assert!(cuts.segments().iter().all(|s| s.enabled));
         assert!(cuts.undo());
         assert_eq!(cuts.segments().len(), 1);
+    }
+
+    #[test]
+    fn test_smart_cut_rejects_mid_gop_stream_copy_near_end_keyframe() {
+        let keyframes = KeyframeIndex::from_unsorted(vec![
+            TimestampUs::ZERO,
+            TimestampUs::from_micros(2_000_000),
+        ]);
+        // Segment starts 3ms before keyframe 2.0s and ends at 1.999s (BEFORE keyframe 2.0s!).
+        // Must NOT produce a pure stream copy starting at non-keyframe 1.997s.
+        let seg = Segment {
+            id: 1,
+            start: TimestampUs::from_micros(1_997_000),
+            end: TimestampUs::from_micros(1_999_000),
+            label: "Tail".into(),
+            enabled: true,
+        };
+        let plan = plan_smart_cut_segment(&seg, &keyframes);
+        assert!(
+            plan.leading_reencode.is_some(),
+            "segment ending before next keyframe must re-encode instead of mid-GOP stream copy"
+        );
+        assert!(plan.stream_copy_body.is_none());
+    }
+
+    #[test]
+    fn test_project_v1_preserves_snap_mode_and_sanitizes_zero_duration() {
+        let v1_json = r#"{
+            "version": 1,
+            "media_path": "demo.mp4",
+            "snap_mode": "Exact",
+            "selected_streams": [0, 1],
+            "cut_list": {
+                "duration": 0,
+                "segments": [],
+                "active_segment_id": null,
+                "next_id": 0
+            }
+        }"#;
+        let proj = ProjectFile::from_json(v1_json).unwrap();
+        assert_eq!(proj.cut_mode, CutMode::KeyframeSnap(SnapMode::Exact));
+        assert!(proj.cut_list.duration().0 >= 1);
+        assert_eq!(proj.cut_list.segments().len(), 1);
     }
 }

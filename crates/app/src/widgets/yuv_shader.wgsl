@@ -2,9 +2,9 @@ struct Uniforms {
     // Aspect-fit rect in UV space: xy = offset, zw = size
     rect_min: vec2<f32>,
     rect_size: vec2<f32>,
-    color_matrix: u32, // 0 = BT.709, 1 = BT.601
+    color_matrix: u32, // 0 = BT.709, 1 = BT.601, 2 = BT.2020
     has_frame: u32,
-    _pad0: u32,
+    target_is_srgb: u32,
     _pad1: u32,
 }
 
@@ -17,6 +17,29 @@ struct Uniforms {
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
+}
+
+fn srgb_channel_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        return c / 12.92;
+    }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn srgb_to_linear(rgb: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        srgb_channel_to_linear(rgb.r),
+        srgb_channel_to_linear(rgb.g),
+        srgb_channel_to_linear(rgb.b),
+    );
+}
+
+fn encode_target(srgb: vec3<f32>) -> vec4<f32> {
+    let clamped = clamp(srgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    if uniforms.target_is_srgb != 0u {
+        return vec4<f32>(srgb_to_linear(clamped), 1.0);
+    }
+    return vec4<f32>(clamped, 1.0);
 }
 
 @vertex
@@ -40,21 +63,22 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let letterbox = vec4<f32>(0.028, 0.033, 0.043, 1.0);
+    let letterbox_srgb = vec3<f32>(0.051, 0.059, 0.075);
     if uniforms.has_frame == 0u {
-        return letterbox;
+        return encode_target(letterbox_srgb);
     }
 
     let local_uv = (in.uv - uniforms.rect_min) / max(uniforms.rect_size, vec2<f32>(0.0001, 0.0001));
     if local_uv.x < 0.0 || local_uv.x > 1.0 || local_uv.y < 0.0 || local_uv.y > 1.0 {
-        return letterbox;
+        return encode_target(letterbox_srgb);
     }
 
-    // Studio-swing (TV range) YUV420p -> linear-ish display sRGB
-    let y_raw = textureSample(y_tex, frame_sampler, local_uv).r;
-    let u_raw = textureSample(u_tex, frame_sampler, local_uv).r;
-    let v_raw = textureSample(v_tex, frame_sampler, local_uv).r;
+    // Explicit LOD 0.0 sampling satisfies WGSL uniform control flow rules inside non-uniform branch.
+    let y_raw = textureSampleLevel(y_tex, frame_sampler, local_uv, 0.0).r;
+    let u_raw = textureSampleLevel(u_tex, frame_sampler, local_uv, 0.0).r;
+    let v_raw = textureSampleLevel(v_tex, frame_sampler, local_uv, 0.0).r;
 
+    // Studio-swing (TV range) YUV420p -> display sRGB
     let y = (y_raw - 16.0 / 255.0) * (255.0 / 219.0);
     let u = (u_raw - 128.0 / 255.0) * (255.0 / 224.0);
     let v = (v_raw - 128.0 / 255.0) * (255.0 / 224.0);
@@ -67,6 +91,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             y - 0.344136 * u - 0.714136 * v,
             y + 1.772 * u,
         );
+    } else if uniforms.color_matrix == 2u {
+        // BT.2020
+        rgb = vec3<f32>(
+            y + 1.4746 * v,
+            y - 0.164553 * u - 0.571353 * v,
+            y + 1.8814 * u,
+        );
     } else {
         // BT.709
         rgb = vec3<f32>(
@@ -76,5 +107,5 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         );
     }
 
-    return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    return encode_target(rgb);
 }

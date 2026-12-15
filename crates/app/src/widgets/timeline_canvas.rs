@@ -16,10 +16,11 @@ const CUE_HANDLE_HIT_PX: f32 = 7.0;
 #[derive(Debug, Clone)]
 pub enum TimelineEvent {
     Scrub(TimestampUs),
+    BeginSegmentDrag(u64),
     MoveSegmentStart { id: u64, time: TimestampUs },
     MoveSegmentEnd { id: u64, time: TimestampUs },
-    SelectSegment(u64),
     SelectCue { id: u64, jump_to: TimestampUs },
+    BeginCueDrag { id: u64, jump_to: TimestampUs },
     MoveCueStart { id: u64, time: TimestampUs },
     MoveCueEnd { id: u64, time: TimestampUs },
     Zoom { factor: f64, anchor: TimestampUs },
@@ -83,11 +84,11 @@ impl<'a> TimelineCanvas<'a> {
         let span = (self.view_end.0 - self.view_start.0).max(1) as f64;
         let frac = (x / width.max(1.0)).clamp(0.0, 1.0) as f64;
         let us = self.view_start.0 + (frac * span).round() as i64;
-        TimestampUs(us).clamp(TimestampUs::ZERO, self.duration)
+        TimestampUs(us).clamp(TimestampUs::ZERO, self.duration.max(TimestampUs::ZERO))
     }
 
     fn has_subtitle_lane(&self) -> bool {
-        self.subtitles.is_some()
+        self.subtitles.is_some_and(|t| !t.is_empty())
     }
 
     fn subtitle_lane_top(&self, height: f32) -> f32 {
@@ -100,6 +101,9 @@ impl<'a> TimelineCanvas<'a> {
 
     fn hit_test_cue_handle(&self, pos: Point, width: f32, height: f32) -> Option<DragKind> {
         let track = self.subtitles?;
+        if track.is_empty() {
+            return None;
+        }
         let sub_top = self.subtitle_lane_top(height);
         if pos.y < sub_top {
             return None;
@@ -116,11 +120,22 @@ impl<'a> TimelineCanvas<'a> {
             }
             let x0 = self.time_to_x(cue.start, width);
             let x1 = self.time_to_x(cue.end, width);
-            if (pos.x - x0).abs() <= CUE_HANDLE_HIT_PX {
-                return Some(DragKind::CueStart(cue.id));
-            }
-            if (pos.x - x1).abs() <= CUE_HANDLE_HIT_PX {
-                return Some(DragKind::CueEnd(cue.id));
+            let d0 = if (0.0..=width).contains(&x0) {
+                (pos.x - x0).abs()
+            } else {
+                f32::INFINITY
+            };
+            let d1 = if (0.0..=width).contains(&x1) {
+                (pos.x - x1).abs()
+            } else {
+                f32::INFINITY
+            };
+            if d0 <= CUE_HANDLE_HIT_PX || d1 <= CUE_HANDLE_HIT_PX {
+                return Some(if d0 <= d1 {
+                    DragKind::CueStart(cue.id)
+                } else {
+                    DragKind::CueEnd(cue.id)
+                });
             }
         }
         None
@@ -128,6 +143,9 @@ impl<'a> TimelineCanvas<'a> {
 
     fn hit_test_cue_body(&self, pos: Point, width: f32, height: f32) -> Option<(u64, TimestampUs)> {
         let track = self.subtitles?;
+        if track.is_empty() {
+            return None;
+        }
         let sub_top = self.subtitle_lane_top(height);
         if pos.y < sub_top {
             return None;
@@ -146,27 +164,38 @@ impl<'a> TimelineCanvas<'a> {
         if pos.y < RULER_HEIGHT || pos.y >= self.subtitle_lane_top(height) {
             return None;
         }
-        // Prefer active segment handles first.
+        // Prefer active enabled segment handles first; ignore hidden handles on disabled segments.
         let active_id = self.cut_list.active_segment_id();
         let ordered = self
             .cut_list
             .segments()
             .iter()
-            .filter(|s| Some(s.id) == active_id)
+            .filter(|s| s.enabled && Some(s.id) == active_id)
             .chain(
                 self.cut_list
                     .segments()
                     .iter()
-                    .filter(|s| Some(s.id) != active_id),
+                    .filter(|s| s.enabled && Some(s.id) != active_id),
             );
         for seg in ordered {
             let x_in = self.time_to_x(seg.start, width);
             let x_out = self.time_to_x(seg.end, width);
-            if (pos.x - x_in).abs() <= HANDLE_HIT_PX {
-                return Some(DragKind::SegmentIn(seg.id));
-            }
-            if (pos.x - x_out).abs() <= HANDLE_HIT_PX {
-                return Some(DragKind::SegmentOut(seg.id));
+            let d_in = if (0.0..=width).contains(&x_in) {
+                (pos.x - x_in).abs()
+            } else {
+                f32::INFINITY
+            };
+            let d_out = if (0.0..=width).contains(&x_out) {
+                (pos.x - x_out).abs()
+            } else {
+                f32::INFINITY
+            };
+            if d_in <= HANDLE_HIT_PX || d_out <= HANDLE_HIT_PX {
+                return Some(if d_in <= d_out {
+                    DragKind::SegmentIn(seg.id)
+                } else {
+                    DragKind::SegmentOut(seg.id)
+                });
             }
         }
         None
@@ -188,6 +217,11 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<Action<Message>> {
+        if let Event::Window(iced::window::Event::Unfocused) = event {
+            state.drag = None;
+            state.last_pan_x = None;
+            return None;
+        }
         let Event::Mouse(mouse_event) = event else {
             return None;
         };
@@ -200,19 +234,23 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
                         .hit_test_cue_handle(pos, bounds.width, bounds.height)
                 {
                     state.drag = Some(cue_drag);
-                    let id = match cue_drag {
-                        DragKind::CueStart(id) | DragKind::CueEnd(id) => id,
+                    let (id, is_end) = match cue_drag {
+                        DragKind::CueStart(id) => (id, false),
+                        DragKind::CueEnd(id) => (id, true),
                         _ => unreachable!(),
                     };
                     let jump_to = self
                         .data
                         .subtitles
                         .and_then(|t| t.cues().iter().find(|c| c.id == id))
-                        .map(|c| c.start)
+                        .map(|c| if is_end { c.end } else { c.start })
                         .unwrap_or(self.data.playhead);
                     return Some(
-                        Action::publish((self.on_event)(TimelineEvent::SelectCue { id, jump_to }))
-                            .and_capture(),
+                        Action::publish((self.on_event)(TimelineEvent::BeginCueDrag {
+                            id,
+                            jump_to,
+                        }))
+                        .and_capture(),
                     );
                 }
                 if let Some((cue_id, cue_start)) =
@@ -236,7 +274,7 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
                         _ => unreachable!(),
                     };
                     return Some(
-                        Action::publish((self.on_event)(TimelineEvent::SelectSegment(id)))
+                        Action::publish((self.on_event)(TimelineEvent::BeginSegmentDrag(id)))
                             .and_capture(),
                     );
                 }
@@ -310,9 +348,10 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
                         )
                     }
                     DragKind::Pan => {
-                        let prev = state.last_pan_x.unwrap_or(local_x);
-                        let dx = local_x - prev;
-                        state.last_pan_x = Some(local_x);
+                        let raw_x = pos.x - bounds.x;
+                        let prev = state.last_pan_x.unwrap_or(raw_x);
+                        let dx = raw_x - prev;
+                        state.last_pan_x = Some(raw_x);
                         let span = (self.data.view_end.0 - self.data.view_start.0).max(1) as f64;
                         let delta_us =
                             (-(dx as f64) / bounds.width.max(1.0) as f64 * span).round() as i64;
@@ -493,7 +532,7 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
                 {
                     let snap_x = self.data.time_to_x(eff.effective_start, w).clamp(0.0, w);
                     frame.stroke(
-                        &Path::line(Point::new(snap_x, track_top), Point::new(snap_x, h)),
+                        &Path::line(Point::new(snap_x, track_top), Point::new(snap_x, sub_top)),
                         Stroke::default()
                             .with_color(Color::from_rgba(0.961, 0.620, 0.043, 0.75))
                             .with_width(1.5),
@@ -505,11 +544,13 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
         // 4. Keyframe Amber Tick Markers, Chapter Markers & Subtitle Cue Lane
         draw_keyframes(&mut frame, &self.data, w, track_top);
         draw_chapters(&mut frame, &self.data, w, track_top, sub_top);
-        if let Some(sub_track) = self.data.subtitles {
+        if let Some(sub_track) = self.data.subtitles
+            && !sub_track.is_empty()
+        {
             draw_subtitle_lane(&mut frame, &self.data, sub_track, w, sub_top, h);
         }
 
-        // 5. Hover Cursor Hairline & Timecode
+        // 5. Hover Cursor Hairline & Timecode (anchored above the subtitle lane so cues stay unobstructed)
         if let Some(pos) = cursor.position_in(bounds) {
             let hover_t = self.data.x_to_time(pos.x, w);
             frame.stroke(
@@ -519,19 +560,21 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
                     .with_width(1.0),
             );
             let label = hover_t.format_hms_ms();
-            let text_x = if pos.x + 88.0 > w {
-                (pos.x - 86.0).max(4.0)
+            let tooltip_w = 94.0;
+            let tooltip_y = (sub_top - 20.0).max(track_top + 2.0);
+            let text_x = if pos.x + tooltip_w + 6.0 > w {
+                (pos.x - tooltip_w - 4.0).max(4.0)
             } else {
                 pos.x + 6.0
             };
             frame.fill_rectangle(
-                Point::new(text_x - 3.0, h - 20.0),
-                Size::new(82.0, 16.0),
+                Point::new(text_x - 3.0, tooltip_y),
+                Size::new(tooltip_w, 16.0),
                 Color::from_rgba(0.07, 0.09, 0.12, 0.88),
             );
             frame.fill_text(Text {
                 content: label,
-                position: Point::new(text_x, h - 18.0),
+                position: Point::new(text_x, tooltip_y + 2.0),
                 color: theme::TEXT_PRIMARY,
                 size: 10.5.into(),
                 font: Font::MONOSPACE,
@@ -823,10 +866,13 @@ fn format_ruler_label(t: TimestampUs, show_ms: bool) -> String {
     let secs = total_secs % 60;
     let mins = (total_secs / 60) % 60;
     let hours = total_secs / 3600;
-    if hours > 0 {
+    let tenths = ms / 100;
+    if hours > 0 && show_ms {
+        format!("{hours:02}:{mins:02}:{secs:02}.{tenths}")
+    } else if hours > 0 {
         format!("{hours:02}:{mins:02}:{secs:02}")
     } else if show_ms {
-        format!("{mins:02}:{secs:02}.{tenths}", tenths = ms / 100)
+        format!("{mins:02}:{secs:02}.{tenths}")
     } else {
         format!("{mins:02}:{secs:02}")
     }

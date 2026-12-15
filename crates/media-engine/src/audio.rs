@@ -4,23 +4,25 @@ use media_core::TimestampUs;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::sync::watch;
 
 /// Thread-safe monotonic playback clock shared by audio playback, video pacing, and the UI playhead.
+/// Uses a single mutex-protected state so `seek`, `play_from`, `pause`, and `current_pts` never
+/// observe torn multi-field transitions.
 #[derive(Debug, Clone)]
 pub struct MasterClock {
-    inner: Arc<ClockInner>,
+    state: Arc<Mutex<ClockState>>,
 }
 
-#[derive(Debug)]
-struct ClockInner {
-    base_pts_us: AtomicI64,
-    playing: AtomicBool,
-    started_at: Mutex<Option<Instant>>,
+#[derive(Debug, Clone, Copy)]
+struct ClockState {
+    base_pts_us: i64,
+    playing: bool,
+    started_at: Option<Instant>,
 }
 
 impl Default for MasterClock {
@@ -32,58 +34,63 @@ impl Default for MasterClock {
 impl MasterClock {
     pub fn new() -> Self {
         Self {
-            inner: Arc::new(ClockInner {
-                base_pts_us: AtomicI64::new(0),
-                playing: AtomicBool::new(false),
-                started_at: Mutex::new(None),
-            }),
+            state: Arc::new(Mutex::new(ClockState {
+                base_pts_us: 0,
+                playing: false,
+                started_at: None,
+            })),
         }
     }
 
     pub fn seek(&self, pts: TimestampUs) {
-        self.inner.base_pts_us.store(pts.0.max(0), Ordering::SeqCst);
-        if self.inner.playing.load(Ordering::SeqCst)
-            && let Ok(mut guard) = self.inner.started_at.lock()
-        {
-            *guard = Some(Instant::now());
+        if let Ok(mut guard) = self.state.lock() {
+            guard.base_pts_us = pts.0.max(0);
+            if guard.playing {
+                guard.started_at = Some(Instant::now());
+            }
         }
     }
 
     pub fn play_from(&self, pts: TimestampUs) {
-        self.inner.base_pts_us.store(pts.0.max(0), Ordering::SeqCst);
-        if let Ok(mut guard) = self.inner.started_at.lock() {
-            *guard = Some(Instant::now());
+        if let Ok(mut guard) = self.state.lock() {
+            guard.base_pts_us = pts.0.max(0);
+            guard.started_at = Some(Instant::now());
+            guard.playing = true;
         }
-        self.inner.playing.store(true, Ordering::SeqCst);
     }
 
     pub fn pause(&self) -> TimestampUs {
-        let now_pts = self.current_pts();
-        self.inner.playing.store(false, Ordering::SeqCst);
-        self.inner.base_pts_us.store(now_pts.0, Ordering::SeqCst);
-        if let Ok(mut guard) = self.inner.started_at.lock() {
-            *guard = None;
+        if let Ok(mut guard) = self.state.lock() {
+            let now_pts = Self::compute_pts(&guard);
+            guard.playing = false;
+            guard.base_pts_us = now_pts.0;
+            guard.started_at = None;
+            now_pts
+        } else {
+            TimestampUs::ZERO
         }
-        now_pts
     }
 
     pub fn is_playing(&self) -> bool {
-        self.inner.playing.load(Ordering::SeqCst)
+        self.state.lock().map(|g| g.playing).unwrap_or(false)
     }
 
     pub fn current_pts(&self) -> TimestampUs {
-        let base = self.inner.base_pts_us.load(Ordering::SeqCst);
-        if !self.inner.playing.load(Ordering::SeqCst) {
-            return TimestampUs(base);
-        }
-        let elapsed_us = self
-            .inner
-            .started_at
+        self.state
             .lock()
-            .ok()
-            .and_then(|g| g.map(|t| t.elapsed().as_micros() as i64))
+            .map(|g| Self::compute_pts(&g))
+            .unwrap_or(TimestampUs::ZERO)
+    }
+
+    fn compute_pts(st: &ClockState) -> TimestampUs {
+        if !st.playing {
+            return TimestampUs(st.base_pts_us);
+        }
+        let elapsed_us = st
+            .started_at
+            .map(|t| t.elapsed().as_micros().min(i64::MAX as u128) as i64)
             .unwrap_or(0);
-        TimestampUs(base.saturating_add(elapsed_us))
+        TimestampUs(st.base_pts_us.saturating_add(elapsed_us))
     }
 }
 
@@ -92,10 +99,11 @@ impl MasterClock {
 pub struct AudioPlayer {
     clock: MasterClock,
     buffer: Arc<Mutex<VecDeque<f32>>>,
+    playback_gen: Arc<AtomicU64>,
     volume_bits: Arc<AtomicU32>,
     sample_rate: u32,
-    channels: u16,
-    _stream: Option<cpal::Stream>,
+    feed_channels: u16,
+    stream: Option<cpal::Stream>,
     cancel_tx: Option<watch::Sender<bool>>,
 }
 
@@ -104,15 +112,17 @@ impl AudioPlayer {
         let buffer: Arc<Mutex<VecDeque<f32>>> =
             Arc::new(Mutex::new(VecDeque::with_capacity(65_536)));
         let volume_bits = Arc::new(AtomicU32::new(1.0f32.to_bits()));
-        let (stream, sample_rate, channels) = init_cpal_output(buffer.clone(), volume_bits.clone());
+        let (stream, sample_rate, feed_channels) =
+            init_cpal_output(buffer.clone(), volume_bits.clone());
 
         Self {
             clock,
             buffer,
+            playback_gen: Arc::new(AtomicU64::new(1)),
             volume_bits,
             sample_rate,
-            channels,
-            _stream: stream,
+            feed_channels,
+            stream,
             cancel_tx: None,
         }
     }
@@ -134,13 +144,16 @@ impl AudioPlayer {
         from: TimestampUs,
     ) {
         self.stop_feeder();
+        let my_gen = self.playback_gen.fetch_add(1, Ordering::SeqCst) + 1;
         self.clear_buffer();
         self.clock.play_from(from);
 
         let Some(stream_idx) = audio_stream_idx else {
             return;
         };
-        if self._stream.is_none() {
+        if let Some(ref s) = self.stream {
+            let _ = s.play();
+        } else {
             return;
         }
 
@@ -148,8 +161,9 @@ impl AudioPlayer {
         self.cancel_tx = Some(cancel_tx);
 
         let buffer = self.buffer.clone();
+        let playback_gen = self.playback_gen.clone();
         let sample_rate = self.sample_rate;
-        let channels = self.channels;
+        let channels = self.feed_channels;
         // Cap ring buffer to ~0.75 seconds of audio to prevent unbounded RAM usage.
         let max_samples = (sample_rate as usize) * (channels as usize) * 3 / 4;
 
@@ -186,25 +200,30 @@ impl AudioPlayer {
                 return;
             };
             let Some(mut stdout) = child.stdout.take() else {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
                 return;
             };
 
             let mut raw = vec![0u8; 16_384];
+            let mut combined = Vec::<u8>::with_capacity(16_388);
             let mut leftover = Vec::<u8>::with_capacity(4);
+            let mut samples = Vec::<f32>::with_capacity(4_096);
 
-            loop {
+            'feed: loop {
                 tokio::select! {
+                    biased;
                     changed = cancel_rx.changed() => {
-                        if changed.is_ok() && *cancel_rx.borrow() {
+                        if changed.is_err() || *cancel_rx.borrow() {
                             let _ = child.kill().await;
-                            break;
+                            break 'feed;
                         }
                     }
                     read_res = stdout.read(&mut raw) => {
                         match read_res {
-                            Ok(0) | Err(_) => break,
+                            Ok(0) | Err(_) => break 'feed,
                             Ok(n) => {
-                                let mut combined = Vec::with_capacity(leftover.len() + n);
+                                combined.clear();
                                 combined.extend_from_slice(&leftover);
                                 combined.extend_from_slice(&raw[..n]);
                                 leftover.clear();
@@ -214,26 +233,39 @@ impl AudioPlayer {
                                     leftover.extend_from_slice(&combined[usable..]);
                                 }
 
-                                let samples: Vec<f32> = combined[..usable]
-                                    .chunks_exact(4)
-                                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                                    .collect();
+                                samples.clear();
+                                for c in combined[..usable].chunks_exact(4) {
+                                    samples.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                                }
 
-                                // Backpressure if audio buffer is full.
+                                // Backpressure if audio buffer is full; wake immediately on cancel.
                                 loop {
-                                    if *cancel_rx.borrow() {
+                                    if *cancel_rx.borrow()
+                                        || playback_gen.load(Ordering::SeqCst) != my_gen
+                                    {
                                         let _ = child.kill().await;
-                                        return;
+                                        break 'feed;
                                     }
                                     let current_len = buffer.lock().map(|b| b.len()).unwrap_or(0);
                                     if current_len + samples.len() <= max_samples {
                                         break;
                                     }
-                                    tokio::time::sleep(std::time::Duration::from_millis(12)).await;
+                                    tokio::select! {
+                                        biased;
+                                        changed = cancel_rx.changed() => {
+                                            if changed.is_err() || *cancel_rx.borrow() {
+                                                let _ = child.kill().await;
+                                                break 'feed;
+                                            }
+                                        }
+                                        _ = tokio::time::sleep(Duration::from_millis(12)) => {}
+                                    }
                                 }
 
-                                if let Ok(mut guard) = buffer.lock() {
-                                    guard.extend(samples);
+                                if let Ok(mut guard) = buffer.lock()
+                                    && playback_gen.load(Ordering::SeqCst) == my_gen
+                                {
+                                    guard.extend(samples.iter().copied());
                                 }
                             }
                         }
@@ -245,8 +277,12 @@ impl AudioPlayer {
     }
 
     pub fn pause(&mut self) -> TimestampUs {
+        self.playback_gen.fetch_add(1, Ordering::SeqCst);
         self.stop_feeder();
         self.clear_buffer();
+        if let Some(ref s) = self.stream {
+            let _ = s.pause();
+        }
         self.clock.pause()
     }
 
@@ -265,8 +301,139 @@ impl AudioPlayer {
 
 impl Drop for AudioPlayer {
     fn drop(&mut self) {
+        self.playback_gen.fetch_add(1, Ordering::SeqCst);
         self.stop_feeder();
         self.clear_buffer();
+        if let Some(ref s) = self.stream {
+            let _ = s.pause();
+        }
+    }
+}
+
+fn pop_frame_sample(guard: &mut VecDeque<f32>, feed_channels: usize, ch: usize) -> f32 {
+    if ch < feed_channels {
+        guard.pop_front().unwrap_or(0.0)
+    } else {
+        0.0
+    }
+}
+
+fn build_stream_for_config(
+    device: &cpal::Device,
+    sample_format: cpal::SampleFormat,
+    config: &cpal::StreamConfig,
+    feed_channels: usize,
+    buffer: Arc<Mutex<VecDeque<f32>>>,
+    volume_bits: Arc<AtomicU32>,
+) -> Option<cpal::Stream> {
+    let out_channels = (config.channels as usize).max(1);
+    let err_fn = |err| tracing::warn!("cpal output stream error: {err}");
+
+    match sample_format {
+        cpal::SampleFormat::F32 => device
+            .build_output_stream(
+                config,
+                move |data: &mut [f32], _| {
+                    let vol = f32::from_bits(volume_bits.load(Ordering::Relaxed));
+                    if let Ok(mut guard) = buffer.try_lock() {
+                        for frame in data.chunks_mut(out_channels) {
+                            for (ch, out) in frame.iter_mut().enumerate() {
+                                let s = pop_frame_sample(&mut guard, feed_channels, ch);
+                                *out = (s * vol).clamp(-1.0, 1.0);
+                            }
+                        }
+                    } else {
+                        data.fill(0.0);
+                    }
+                },
+                err_fn,
+                None,
+            )
+            .ok(),
+        cpal::SampleFormat::I16 => device
+            .build_output_stream(
+                config,
+                move |data: &mut [i16], _| {
+                    let vol = f32::from_bits(volume_bits.load(Ordering::Relaxed));
+                    if let Ok(mut guard) = buffer.try_lock() {
+                        for frame in data.chunks_mut(out_channels) {
+                            for (ch, out) in frame.iter_mut().enumerate() {
+                                let s = (pop_frame_sample(&mut guard, feed_channels, ch) * vol)
+                                    .clamp(-1.0, 1.0);
+                                *out = (s * i16::MAX as f32) as i16;
+                            }
+                        }
+                    } else {
+                        data.fill(0);
+                    }
+                },
+                err_fn,
+                None,
+            )
+            .ok(),
+        cpal::SampleFormat::I32 => device
+            .build_output_stream(
+                config,
+                move |data: &mut [i32], _| {
+                    let vol = f32::from_bits(volume_bits.load(Ordering::Relaxed));
+                    if let Ok(mut guard) = buffer.try_lock() {
+                        for frame in data.chunks_mut(out_channels) {
+                            for (ch, out) in frame.iter_mut().enumerate() {
+                                let s = (pop_frame_sample(&mut guard, feed_channels, ch) * vol)
+                                    .clamp(-1.0, 1.0);
+                                *out = (s as f64 * i32::MAX as f64) as i32;
+                            }
+                        }
+                    } else {
+                        data.fill(0);
+                    }
+                },
+                err_fn,
+                None,
+            )
+            .ok(),
+        cpal::SampleFormat::U16 => device
+            .build_output_stream(
+                config,
+                move |data: &mut [u16], _| {
+                    let vol = f32::from_bits(volume_bits.load(Ordering::Relaxed));
+                    if let Ok(mut guard) = buffer.try_lock() {
+                        for frame in data.chunks_mut(out_channels) {
+                            for (ch, out) in frame.iter_mut().enumerate() {
+                                let s = (pop_frame_sample(&mut guard, feed_channels, ch) * vol)
+                                    .clamp(-1.0, 1.0);
+                                *out = ((s * 0.5 + 0.5) * u16::MAX as f32) as u16;
+                            }
+                        }
+                    } else {
+                        data.fill(u16::MAX / 2);
+                    }
+                },
+                err_fn,
+                None,
+            )
+            .ok(),
+        cpal::SampleFormat::F64 => device
+            .build_output_stream(
+                config,
+                move |data: &mut [f64], _| {
+                    let vol = f32::from_bits(volume_bits.load(Ordering::Relaxed)) as f64;
+                    if let Ok(mut guard) = buffer.try_lock() {
+                        for frame in data.chunks_mut(out_channels) {
+                            for (ch, out) in frame.iter_mut().enumerate() {
+                                let s = pop_frame_sample(&mut guard, feed_channels, ch) as f64;
+                                *out = (s * vol).clamp(-1.0, 1.0);
+                            }
+                        }
+                    } else {
+                        data.fill(0.0);
+                    }
+                },
+                err_fn,
+                None,
+            )
+            .ok(),
+        _ => None,
     }
 }
 
@@ -283,74 +450,37 @@ fn init_cpal_output(
     };
 
     let sample_rate = default_cfg.sample_rate().0;
-    let channels = default_cfg.channels().clamp(1, 2);
-    let config = cpal::StreamConfig {
-        channels,
+    let feed_channels = default_cfg.channels().clamp(1, 2);
+    let stereo_cfg = cpal::StreamConfig {
+        channels: feed_channels,
         sample_rate: cpal::SampleRate(sample_rate),
         buffer_size: cpal::BufferSize::Default,
     };
 
-    let err_fn = |err| tracing::warn!("cpal output stream error: {err}");
+    // Prefer stereo config; fall back to native device channel layout (e.g. 5.1/7.1 WASAPI headsets).
+    let stream = build_stream_for_config(
+        &device,
+        default_cfg.sample_format(),
+        &stereo_cfg,
+        feed_channels as usize,
+        buffer.clone(),
+        volume_bits.clone(),
+    )
+    .or_else(|| {
+        let native_cfg = default_cfg.config();
+        build_stream_for_config(
+            &device,
+            default_cfg.sample_format(),
+            &native_cfg,
+            feed_channels as usize,
+            buffer,
+            volume_bits,
+        )
+    });
 
-    let stream = match default_cfg.sample_format() {
-        cpal::SampleFormat::F32 => device
-            .build_output_stream(
-                &config,
-                move |data: &mut [f32], _| {
-                    let vol = f32::from_bits(volume_bits.load(Ordering::Relaxed));
-                    if let Ok(mut guard) = buffer.try_lock() {
-                        for out in data.iter_mut() {
-                            *out = guard.pop_front().unwrap_or(0.0) * vol;
-                        }
-                    } else {
-                        data.fill(0.0);
-                    }
-                },
-                err_fn,
-                None,
-            )
-            .ok(),
-        cpal::SampleFormat::I16 => device
-            .build_output_stream(
-                &config,
-                move |data: &mut [i16], _| {
-                    let vol = f32::from_bits(volume_bits.load(Ordering::Relaxed));
-                    if let Ok(mut guard) = buffer.try_lock() {
-                        for out in data.iter_mut() {
-                            let s = (guard.pop_front().unwrap_or(0.0) * vol).clamp(-1.0, 1.0);
-                            *out = (s * i16::MAX as f32) as i16;
-                        }
-                    } else {
-                        data.fill(0);
-                    }
-                },
-                err_fn,
-                None,
-            )
-            .ok(),
-        cpal::SampleFormat::U16 => device
-            .build_output_stream(
-                &config,
-                move |data: &mut [u16], _| {
-                    let vol = f32::from_bits(volume_bits.load(Ordering::Relaxed));
-                    if let Ok(mut guard) = buffer.try_lock() {
-                        for out in data.iter_mut() {
-                            let s = (guard.pop_front().unwrap_or(0.0) * vol).clamp(-1.0, 1.0);
-                            *out = ((s * 0.5 + 0.5) * u16::MAX as f32) as u16;
-                        }
-                    } else {
-                        data.fill(u16::MAX / 2);
-                    }
-                },
-                err_fn,
-                None,
-            )
-            .ok(),
-        _ => None,
-    };
-
+    // Keep stream paused until playback starts to avoid burning idle audio callbacks.
     if let Some(ref s) = stream {
-        let _ = s.play();
+        let _ = s.pause();
     }
-    (stream, sample_rate, channels)
+    (stream, sample_rate, feed_channels)
 }

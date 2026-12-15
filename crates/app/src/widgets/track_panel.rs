@@ -19,6 +19,20 @@ pub fn view<'a, Message: Clone + 'a>(
     .spacing(8)
     .align_y(Alignment::Center);
 
+    let mut body = column![header].spacing(8);
+    if selected.is_empty() {
+        body = body.push(
+            container(
+                text("No streams selected — enable at least one stream to export.")
+                    .size(11)
+                    .color(theme::ACCENT_AMBER),
+            )
+            .padding([5, 8])
+            .width(Length::Fill)
+            .style(theme::pill_badge(theme::ACCENT_AMBER)),
+        );
+    }
+
     let mut list = column![].spacing(6);
     for t in tracks {
         let is_selected = selected.contains(&t.index);
@@ -53,6 +67,25 @@ pub fn view<'a, Message: Clone + 'a>(
             .padding([2, 5])
             .style(theme::pill_badge(badge_color));
 
+        let mut info_col = column![
+            text(format!("#{}  {}", t.index, details.join(" · ")))
+                .size(11.5)
+                .font(Font::MONOSPACE)
+                .color(if is_selected {
+                    theme::TEXT_PRIMARY
+                } else {
+                    theme::TEXT_MUTED
+                }),
+        ]
+        .spacing(2)
+        .width(Length::Fill);
+
+        if let Some(ref track_title) = t.title
+            && !track_title.trim().is_empty()
+        {
+            info_col = info_col.push(text(track_title).size(10.5).color(theme::TEXT_MUTED));
+        }
+
         let idx = t.index;
         let row_widget = container(
             row![
@@ -60,17 +93,7 @@ pub fn view<'a, Message: Clone + 'a>(
                     .on_toggle(move |_| on_toggle(idx))
                     .size(15),
                 badge,
-                column![
-                    text(format!("#{}  {}", t.index, details.join(" · ")))
-                        .size(11.5)
-                        .font(Font::MONOSPACE)
-                        .color(if is_selected {
-                            theme::TEXT_PRIMARY
-                        } else {
-                            theme::TEXT_MUTED
-                        }),
-                ]
-                .width(Length::Fill),
+                info_col,
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -82,7 +105,9 @@ pub fn view<'a, Message: Clone + 'a>(
         list = list.push(row_widget);
     }
 
-    container(column![header, scrollable(list).height(Length::Fill),].spacing(8))
+    body = body.push(scrollable(list).height(Length::Fill));
+
+    container(body)
         .padding(10)
         .width(Length::Fill)
         .height(Length::Fill)

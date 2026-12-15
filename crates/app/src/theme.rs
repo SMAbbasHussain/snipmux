@@ -177,11 +177,26 @@ pub fn secondary_button(_theme: &Theme, status: button::Status) -> button::Style
 pub fn active_pill_button(is_active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |theme, status| {
         if is_active {
+            let (bg, border, txt) = match status {
+                button::Status::Disabled => (
+                    Color::from_rgba(0.176, 0.831, 0.749, 0.08),
+                    Color::from_rgba(0.176, 0.831, 0.749, 0.35),
+                    TEXT_MUTED,
+                ),
+                button::Status::Hovered => (
+                    Color::from_rgba(0.176, 0.831, 0.749, 0.24),
+                    ACCENT_CYAN,
+                    ACCENT_CYAN,
+                ),
+                button::Status::Pressed | button::Status::Active => {
+                    (ACCENT_CYAN_DIM, ACCENT_CYAN, ACCENT_CYAN)
+                }
+            };
             button::Style {
-                background: Some(Background::Color(ACCENT_CYAN_DIM)),
-                text_color: ACCENT_CYAN,
+                background: Some(Background::Color(bg)),
+                text_color: txt,
                 border: Border {
-                    color: ACCENT_CYAN,
+                    color: border,
                     width: 1.0,
                     radius: 6.0.into(),
                 },

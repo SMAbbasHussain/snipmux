@@ -14,7 +14,7 @@ struct YuvUniforms {
     rect_size: [f32; 2],
     color_matrix: u32,
     has_frame: u32,
-    _pad0: u32,
+    target_is_srgb: u32,
     _pad1: u32,
 }
 
@@ -100,6 +100,7 @@ pub struct YuvPipeline {
     tex_width: u32,
     tex_height: u32,
     last_uploaded_generation: u64,
+    target_is_srgb: u32,
 }
 
 impl Pipeline for YuvPipeline {
@@ -176,12 +177,13 @@ impl Pipeline for YuvPipeline {
             ..Default::default()
         });
 
+        let target_is_srgb = u32::from(format.is_srgb());
         let initial_uniforms = YuvUniforms {
             rect_min: [0.0, 0.0],
             rect_size: [1.0, 1.0],
             color_matrix: 0,
             has_frame: 0,
-            _pad0: 0,
+            target_is_srgb,
             _pad1: 0,
         };
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -215,6 +217,7 @@ impl Pipeline for YuvPipeline {
             tex_width: 2,
             tex_height: 2,
             last_uploaded_generation: 0,
+            target_is_srgb,
         }
     }
 }
@@ -231,17 +234,22 @@ impl Primitive for YuvPrimitive {
         _viewport: &Viewport,
     ) {
         let Some(ref frame) = self.frame else {
+            pipeline.last_uploaded_generation = 0;
             let uniforms = YuvUniforms {
                 rect_min: [0.0, 0.0],
                 rect_size: [1.0, 1.0],
                 color_matrix: 0,
                 has_frame: 0,
-                _pad0: 0,
+                target_is_srgb: pipeline.target_is_srgb,
                 _pad1: 0,
             };
             queue.write_buffer(&pipeline.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
             return;
         };
+
+        if frame.width < 2 || frame.height < 2 {
+            return;
+        }
 
         if frame.width != pipeline.tex_width || frame.height != pipeline.tex_height {
             let (y_tex, u_tex, v_tex) = create_yuv_textures(device, frame.width, frame.height);
@@ -295,9 +303,10 @@ impl Primitive for YuvPrimitive {
             color_matrix: match frame.color_space {
                 ColorSpace::Bt709 => 0,
                 ColorSpace::Bt601 => 1,
+                ColorSpace::Bt2020 => 2,
             },
             has_frame: 1,
-            _pad0: 0,
+            target_is_srgb: pipeline.target_is_srgb,
             _pad1: 0,
         };
         queue.write_buffer(&pipeline.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));

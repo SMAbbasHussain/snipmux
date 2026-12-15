@@ -11,7 +11,7 @@ use iced::{Alignment, Color, Element, Event, Font, Length, Padding, Subscription
 use media_core::{
     CutList, CutMode, MediaInfo, PeakPyramid, ProbeSource, ProjectFile, SilenceConfig, SnapMode,
     SubtitleFormat, SubtitleIssue, SubtitleLintConfig, SubtitleTrack, TimestampUs, TrackKind,
-    detect_silences_from_pyramid, non_silent_ranges,
+    detect_silences_from_pyramid, non_silent_ranges, strip_markup_tags,
 };
 use media_engine::{
     AudioPlayer, ExportMode, ExportProgress, ExportRequest, MasterClock, SmartCutCodecHints,
@@ -37,14 +37,23 @@ pub enum SidebarTab {
 }
 
 #[derive(Debug, Clone)]
+pub struct ExportSnapshot {
+    pub session_id: u64,
+    pub cut_mode: CutMode,
+    pub export_mode: ExportMode,
+    pub export_container: String,
+    pub subtitle_export: SubtitleExportMode,
+}
+
+#[derive(Debug, Clone)]
 pub enum Message {
     OpenFileDialog,
     OpenPath(PathBuf),
     SaveProjectDialog,
-    SaveProjectTo(Option<PathBuf>),
+    SaveProjectTo(u64, Option<PathBuf>),
     LoadProjectDialog,
     LoadProjectFrom(Option<PathBuf>),
-    MediaProbed(Result<MediaInfo, String>),
+    MediaProbed(u64, Result<MediaInfo, String>),
     Tick,
     TogglePlayPause,
     Seek(TimestampUs),
@@ -62,15 +71,15 @@ pub enum Message {
     Timeline(TimelineEvent),
     Segment(SegmentAction),
     Subtitle(SubtitleAction),
-    SubtitleFilePicked(Option<PathBuf>),
-    SubtitleExportPicked(Option<PathBuf>, SubtitleFormat),
-    EmbeddedSubtitleExtracted(Result<SubtitleTrack, String>),
+    SubtitleFilePicked(u64, Option<PathBuf>),
+    SubtitleExportPicked(u64, Option<PathBuf>, SubtitleFormat),
+    EmbeddedSubtitleExtracted(u64, Result<SubtitleTrack, String>),
     WhisperModelPicked(Option<PathBuf>),
-    TranscribeFinished(Result<SubtitleTrack, String>),
+    TranscribeFinished(u64, Result<SubtitleTrack, String>),
     OpenExportModal,
     ExportModal(ExportModalAction),
-    ExportDestinationPicked(Option<PathBuf>),
-    ExportFinished(Result<Vec<PathBuf>, String>),
+    ExportDestinationPicked(ExportSnapshot, Option<PathBuf>),
+    ExportFinished(u64, Result<Vec<PathBuf>, String>),
     GlobalEvent(Event),
 }
 
@@ -86,7 +95,7 @@ struct LoadedSession {
     playing: bool,
     clock: MasterClock,
     audio: AudioPlayer,
-    decoder: VideoDecoderHandle,
+    decoder: Option<VideoDecoderHandle>,
     latest_frame: Option<Arc<Yuv420Frame>>,
     waveform_rx: Option<watch::Receiver<Arc<PeakPyramid>>>,
     waveform_cancel: Option<watch::Sender<bool>>,
@@ -100,6 +109,27 @@ impl LoadedSession {
             .as_ref()
             .map(|t| t.lint(SubtitleLintConfig::default()))
             .unwrap_or_default();
+    }
+
+    fn has_selected_video(&self) -> bool {
+        self.info
+            .tracks
+            .iter()
+            .any(|t| t.kind == TrackKind::Video && self.selected_streams.contains(&t.index))
+    }
+
+    fn text_subtitle_stream(&self) -> Option<usize> {
+        self.info
+            .tracks
+            .iter()
+            .find(|t| {
+                t.kind == TrackKind::Subtitle
+                    && !matches!(
+                        t.codec_name.to_ascii_lowercase().as_str(),
+                        "hdmv_pgs_subtitle" | "dvd_subtitle" | "dvb_subtitle" | "xsub"
+                    )
+            })
+            .map(|t| t.index)
     }
 }
 
@@ -115,8 +145,14 @@ impl Drop for LoadedSession {
 pub struct AppState {
     tools: Option<ToolPaths>,
     tool_error: Option<String>,
+    open_seq: u64,
+    session_id: u64,
+    export_job_id: u64,
+    transcribe_job_id: u64,
+    extract_sub_job_id: u64,
+    export_dialog_open: bool,
     loading_path: Option<PathBuf>,
-    pending_project: Option<ProjectFile>,
+    pending_project: Option<(u64, ProjectFile)>,
     status_message: Option<String>,
     cut_mode: CutMode,
     silence_cfg: SilenceConfig,
@@ -131,6 +167,7 @@ pub struct AppState {
     export_phase: ExportPhase,
     export_progress_rx: Option<mpsc::UnboundedReceiver<ExportProgress>>,
     export_cancel_tx: Option<watch::Sender<bool>>,
+    whisper_expanded: bool,
     whisper_preset: WhisperModelPreset,
     whisper_language: String,
     whisper_use_gpu: bool,
@@ -152,12 +189,10 @@ impl Drop for AppState {
 }
 
 fn find_local_model_for_preset(preset: WhisperModelPreset) -> Option<PathBuf> {
-    let local = discover_local_models();
-    local
-        .iter()
+    discover_local_models()
+        .into_iter()
         .find(|(p, _)| *p == Some(preset))
-        .or_else(|| local.first())
-        .map(|(_, path)| path.clone())
+        .map(|(_, path)| path)
 }
 
 impl AppState {
@@ -168,9 +203,15 @@ impl AppState {
         };
 
         let default_preset = WhisperModelPreset::default();
-        let state = Self {
+        let mut state = Self {
             tools,
             tool_error,
+            open_seq: 0,
+            session_id: 0,
+            export_job_id: 0,
+            transcribe_job_id: 0,
+            extract_sub_job_id: 0,
+            export_dialog_open: false,
             loading_path: None,
             pending_project: None,
             status_message: None,
@@ -187,6 +228,7 @@ impl AppState {
             export_phase: ExportPhase::Ready,
             export_progress_rx: None,
             export_cancel_tx: None,
+            whisper_expanded: true,
             whisper_preset: default_preset,
             whisper_language: "en".to_string(),
             whisper_use_gpu: true,
@@ -203,6 +245,13 @@ impl AppState {
                     .is_some_and(|e| e.eq_ignore_ascii_case("json")) =>
             {
                 Task::done(Message::LoadProjectFrom(Some(p)))
+            }
+            Some(p) if SubtitleFormat::from_path(&p).is_some() => {
+                state.status_message = Some(
+                    "Open a video first, then drop or import a subtitle file (.srt/.vtt/.ass)."
+                        .into(),
+                );
+                Task::none()
             }
             Some(p) => Task::done(Message::OpenPath(p)),
             None => Task::none(),
@@ -227,7 +276,10 @@ impl AppState {
     pub fn subscription(&self) -> Subscription<Message> {
         let events = iced::event::listen().map(Message::GlobalEvent);
         if self.session.is_some()
-            || matches!(self.export_phase, ExportPhase::Running(_))
+            || matches!(
+                self.export_phase,
+                ExportPhase::Running(_) | ExportPhase::Cancelling
+            )
             || matches!(self.transcribe_phase, TranscribePhase::Running(_))
         {
             let tick = iced::time::every(Duration::from_millis(16)).map(|_| Message::Tick);
@@ -271,6 +323,7 @@ impl AppState {
                 let Some(ref sess) = self.session else {
                     return Task::none();
                 };
+                let sid = self.session_id;
                 let stem = sess
                     .info
                     .path
@@ -290,13 +343,16 @@ impl AppState {
                         }
                         dlg.save_file().await.map(|h| h.path().to_path_buf())
                     },
-                    Message::SaveProjectTo,
+                    move |opt| Message::SaveProjectTo(sid, opt),
                 )
             }
 
-            Message::SaveProjectTo(None) => Task::none(),
+            Message::SaveProjectTo(_, None) => Task::none(),
 
-            Message::SaveProjectTo(Some(dest)) => {
+            Message::SaveProjectTo(sid, Some(dest)) => {
+                if sid != self.session_id {
+                    return Task::none();
+                }
                 if let Some(ref sess) = self.session {
                     let project = ProjectFile {
                         version: ProjectFile::CURRENT_VERSION,
@@ -344,8 +400,7 @@ impl AppState {
                 Ok(raw) => match ProjectFile::from_json(&raw) {
                     Ok(proj) => {
                         let media_path = proj.media_path.clone();
-                        self.pending_project = Some(proj);
-                        self.update(Message::OpenPath(media_path))
+                        self.open_path_internal(media_path, Some(proj))
                     }
                     Err(e) => {
                         self.status_message = Some(format!("Invalid project JSON: {e}"));
@@ -358,33 +413,14 @@ impl AppState {
                 }
             },
 
-            Message::OpenPath(path) => {
-                let Some(tools) = self.tools.clone() else {
-                    self.status_message = Some(
-                        self.tool_error
-                            .clone()
-                            .unwrap_or_else(|| "FFmpeg/ffprobe not found".into()),
-                    );
-                    return Task::none();
-                };
-                self.loading_path = Some(path.clone());
-                self.status_message = Some(format!("Indexing {}...", path.display()));
-                self.export_open = false;
-                self.renaming_segment = None;
-                self.editing_cue = None;
-                if let Some(tx) = self.transcribe_cancel_tx.take() {
-                    let _ = tx.send(true);
-                }
-                self.transcribe_progress_rx = None;
-                self.transcribe_phase = TranscribePhase::Idle;
-                Task::perform(
-                    async move { probe_media(&tools, &path).await.map_err(|e| e.to_string()) },
-                    Message::MediaProbed,
-                )
-            }
+            Message::OpenPath(path) => self.open_path_internal(path, None),
 
-            Message::MediaProbed(Ok(info)) => {
+            Message::MediaProbed(seq, Ok(info)) => {
+                if seq != self.open_seq {
+                    return Task::none();
+                }
                 self.loading_path = None;
+                self.session_id = self.session_id.saturating_add(1);
                 let source_label = match info.probe_source {
                     ProbeSource::PureRustMp4 => "Pure-Rust MP4",
                     ProbeSource::PureRustMkv => "Pure-Rust MKV",
@@ -421,16 +457,20 @@ impl AppState {
                 } else {
                     "mkv".into()
                 };
+                self.subtitle_export = SubtitleExportMode::None;
 
                 let mut selected_streams: BTreeSet<usize> =
                     info.default_selected_streams().into_iter().collect();
-                let duration = info.duration;
+                let duration = info.duration.max(TimestampUs(1));
                 let mut cut_list = CutList::new(duration);
                 let mut restored_subtitles: Option<SubtitleTrack> = None;
 
-                // Restore pending `.snipmux.json` project state if this open came from LoadProject.
-                if let Some(proj) = self.pending_project.take() {
+                // Restore pending `.snipmux.json` project state paired with this exact open sequence.
+                if let Some((proj_seq, proj)) = self.pending_project.take()
+                    && proj_seq == seq
+                {
                     cut_list = proj.cut_list;
+                    cut_list.sanitize_for_duration(duration);
                     restored_subtitles = proj.subtitles;
                     self.cut_mode = proj.cut_mode;
                     if let Some(c) = proj.export_container
@@ -448,10 +488,9 @@ impl AppState {
                     if !restored.is_empty() {
                         selected_streams = restored;
                     }
-                    if restored_subtitles.as_ref().is_some_and(|t| !t.is_empty())
-                        && self.subtitle_export == SubtitleExportMode::None
-                    {
+                    if restored_subtitles.as_ref().is_some_and(|t| !t.is_empty()) {
                         self.subtitle_export = SubtitleExportMode::SoftMux;
+                        self.whisper_expanded = false;
                     }
                     self.status_message = Some(format!(
                         "Restored project ({} segments{}) · {:.2} ms ({source_label})",
@@ -462,6 +501,8 @@ impl AppState {
                             .unwrap_or_default(),
                         info.probe_elapsed_us as f64 / 1000.0,
                     ));
+                } else {
+                    self.whisper_expanded = true;
                 }
 
                 let subtitle_issues = restored_subtitles
@@ -469,12 +510,21 @@ impl AppState {
                     .map(|t| t.lint(SubtitleLintConfig::default()))
                     .unwrap_or_default();
 
+                // Explicitly drop previous session (audio stream + decoder + waveform worker) BEFORE
+                // opening the new `cpal::Stream` so exclusive audio backends never collide!
+                self.session = None;
+
                 let clock = MasterClock::new();
                 let audio = AudioPlayer::new(clock.clone());
 
                 let tools = self.tools.clone().expect("tools checked before probe");
-                let decoder = VideoDecoderHandle::spawn(tools.clone(), &info, clock.clone());
-                decoder.request_scrub_frame(TimestampUs::ZERO);
+                let decoder = if info.primary_video_track().is_some() {
+                    let dec = VideoDecoderHandle::spawn(tools.clone(), &info, clock.clone());
+                    dec.request_scrub_frame(TimestampUs::ZERO);
+                    Some(dec)
+                } else {
+                    None
+                };
 
                 let (waveform_rx, waveform_cancel) = match info.primary_audio_track() {
                     Some(aud) => {
@@ -512,7 +562,10 @@ impl AppState {
                 Task::none()
             }
 
-            Message::MediaProbed(Err(err)) => {
+            Message::MediaProbed(seq, Err(err)) => {
+                if seq != self.open_seq {
+                    return Task::none();
+                }
                 self.loading_path = None;
                 self.pending_project = None;
                 self.status_message = Some(format!("Failed to open media: {err}"));
@@ -521,7 +574,9 @@ impl AppState {
 
             Message::Tick => {
                 if let Some(ref mut sess) = self.session {
-                    if let Some(frame) = sess.decoder.latest_frame() {
+                    if let Some(ref dec) = sess.decoder
+                        && let Some(frame) = dec.latest_frame()
+                    {
                         let is_newer = sess
                             .latest_frame
                             .as_ref()
@@ -530,14 +585,28 @@ impl AppState {
                             sess.latest_frame = Some(frame);
                         }
                     }
-                    if let Some(ref rx) = sess.waveform_rx {
-                        sess.latest_waveform = Some(rx.borrow().clone());
+                    if let Some(ref mut rx) = sess.waveform_rx {
+                        if rx.has_changed().unwrap_or(false) {
+                            let latest = rx.borrow_and_update().clone();
+                            let done = latest.is_finished();
+                            sess.latest_waveform = Some(latest);
+                            if done {
+                                sess.waveform_rx = None;
+                            }
+                        } else if sess.latest_waveform.is_none() {
+                            let initial = rx.borrow().clone();
+                            if initial.is_finished() || initial.level_len(0) > 0 {
+                                sess.latest_waveform = Some(initial);
+                            }
+                        }
                     }
                     if sess.playing {
                         let now_pts = sess.clock.current_pts();
                         if now_pts >= sess.info.duration {
                             sess.audio.pause();
-                            sess.decoder.pause();
+                            if let Some(ref dec) = sess.decoder {
+                                dec.pause();
+                            }
                             sess.playing = false;
                             sess.playhead = sess.info.duration;
                         } else {
@@ -569,7 +638,9 @@ impl AppState {
                 if let Some(ref mut sess) = self.session {
                     if sess.playing {
                         sess.playhead = sess.audio.pause();
-                        sess.decoder.pause();
+                        if let Some(ref dec) = sess.decoder {
+                            dec.pause();
+                        }
                         sess.playing = false;
                     } else {
                         let start = if sess.playhead >= sess.info.duration {
@@ -580,7 +651,9 @@ impl AppState {
                         let aud_idx = sess.info.primary_audio_track().map(|a| a.index);
                         sess.audio
                             .play_from(tools, sess.info.path.clone(), aud_idx, start);
-                        sess.decoder.start_playback(start);
+                        if let Some(ref dec) = sess.decoder {
+                            dec.start_playback(start);
+                        }
                         sess.playing = true;
                     }
                 }
@@ -596,7 +669,7 @@ impl AppState {
                 if let Some(ref sess) = self.session {
                     let frame_us = (1_000_000.0 / sess.info.fps().max(1.0)).round() as i64;
                     let target = TimestampUs(sess.playhead.0.saturating_add(delta * frame_us))
-                        .clamp(TimestampUs::ZERO, sess.info.duration);
+                        .clamp(TimestampUs::ZERO, sess.info.duration.max(TimestampUs::ZERO));
                     self.seek_to(target);
                 }
                 Task::none()
@@ -660,6 +733,7 @@ impl AppState {
                         self.editing_cue = None;
                     } else {
                         sess.cut_list.undo();
+                        self.renaming_segment = None;
                     }
                 }
                 Task::none()
@@ -675,6 +749,7 @@ impl AppState {
                         self.editing_cue = None;
                     } else {
                         sess.cut_list.redo();
+                        self.renaming_segment = None;
                     }
                 }
                 Task::none()
@@ -715,23 +790,57 @@ impl AppState {
             Message::Timeline(ev) => {
                 match ev {
                     TimelineEvent::Scrub(t) => self.seek_to(t),
-                    TimelineEvent::SelectSegment(id) => {
+                    TimelineEvent::BeginSegmentDrag(id) => {
                         if let Some(ref mut sess) = self.session {
                             let _ = sess.cut_list.set_active_segment(id);
+                            sess.cut_list.push_undo_checkpoint();
                         }
                     }
                     TimelineEvent::MoveSegmentStart { id, time } => {
+                        let mut target = None;
                         if let Some(ref mut sess) = self.session
-                            && sess.cut_list.set_in_point(id, time).is_ok()
+                            && let Some(cur_end) = sess
+                                .cut_list
+                                .segments()
+                                .iter()
+                                .find(|s| s.id == id)
+                                .map(|s| s.end)
                         {
-                            self.seek_to(time);
+                            let min_gap = 50_000i64.min(cur_end.0.saturating_sub(1).max(0));
+                            let max_start = cur_end.0.saturating_sub(min_gap).max(0);
+                            let clamped = TimestampUs(time.0.clamp(0, max_start));
+                            if clamped < cur_end
+                                && sess.cut_list.set_in_point_no_undo(id, clamped).is_ok()
+                            {
+                                target = Some(clamped);
+                            }
+                        }
+                        if let Some(t) = target {
+                            self.seek_to(t);
                         }
                     }
                     TimelineEvent::MoveSegmentEnd { id, time } => {
-                        if let Some(ref mut sess) = self.session
-                            && sess.cut_list.set_out_point(id, time).is_ok()
-                        {
-                            self.seek_to(time);
+                        let mut target = None;
+                        if let Some(ref mut sess) = self.session {
+                            let dur = sess.info.duration.0.max(1);
+                            if let Some(cur_start) = sess
+                                .cut_list
+                                .segments()
+                                .iter()
+                                .find(|s| s.id == id)
+                                .map(|s| s.start)
+                            {
+                                let min_end = cur_start.0.saturating_add(50_000).min(dur);
+                                let clamped = TimestampUs(time.0.clamp(min_end.min(dur), dur));
+                                if clamped > cur_start
+                                    && sess.cut_list.set_out_point_no_undo(id, clamped).is_ok()
+                                {
+                                    target = Some(clamped);
+                                }
+                            }
+                        }
+                        if let Some(t) = target {
+                            self.seek_to(t);
                         }
                     }
                     TimelineEvent::SelectCue { id, jump_to } => {
@@ -739,47 +848,66 @@ impl AppState {
                             && let Some(ref mut sub) = sess.subtitles
                         {
                             sub.set_active_cue(Some(id));
+                            self.renaming_segment = None;
+                            self.editing_cue = None;
+                            self.sidebar_tab = SidebarTab::Subtitles;
+                        }
+                        self.seek_to(jump_to);
+                    }
+                    TimelineEvent::BeginCueDrag { id, jump_to } => {
+                        if let Some(ref mut sess) = self.session
+                            && let Some(ref mut sub) = sess.subtitles
+                        {
+                            sub.set_active_cue(Some(id));
+                            sub.push_undo_checkpoint();
+                            self.renaming_segment = None;
                             self.editing_cue = None;
                             self.sidebar_tab = SidebarTab::Subtitles;
                         }
                         self.seek_to(jump_to);
                     }
                     TimelineEvent::MoveCueStart { id, time } => {
-                        let mut moved = false;
+                        let mut moved_to = None;
                         if let Some(ref mut sess) = self.session
                             && let Some(ref mut sub) = sess.subtitles
                             && let Some(cur_end) =
                                 sub.cues().iter().find(|c| c.id == id).map(|c| c.end)
                         {
-                            let clamped = TimestampUs(time.0.min(cur_end.0.saturating_sub(50_000)));
-                            if clamped < cur_end && sub.set_cue_timing(id, clamped, cur_end).is_ok()
+                            let min_gap = 50_000i64.min(cur_end.0.saturating_sub(1).max(0));
+                            let max_start = cur_end.0.saturating_sub(min_gap).max(0);
+                            let clamped = TimestampUs(time.0.clamp(0, max_start));
+                            if clamped < cur_end
+                                && sub.set_cue_timing_no_undo(id, clamped, cur_end).is_ok()
                             {
                                 sess.refresh_subtitle_issues();
-                                moved = true;
+                                moved_to = Some(clamped);
                             }
                         }
-                        if moved {
-                            self.seek_to(time);
+                        if let Some(t) = moved_to {
+                            self.seek_to(t);
                         }
                     }
                     TimelineEvent::MoveCueEnd { id, time } => {
-                        let mut moved = false;
-                        if let Some(ref mut sess) = self.session
-                            && let Some(ref mut sub) = sess.subtitles
-                            && let Some(cur_start) =
-                                sub.cues().iter().find(|c| c.id == id).map(|c| c.start)
-                        {
-                            let clamped =
-                                TimestampUs(time.0.max(cur_start.0.saturating_add(50_000)));
-                            if clamped > cur_start
-                                && sub.set_cue_timing(id, cur_start, clamped).is_ok()
+                        let mut moved_to = None;
+                        if let Some(ref mut sess) = self.session {
+                            let dur = sess.info.duration.0.max(1);
+                            if let Some(ref mut sub) = sess.subtitles
+                                && let Some(cur_start) =
+                                    sub.cues().iter().find(|c| c.id == id).map(|c| c.start)
                             {
-                                sess.refresh_subtitle_issues();
-                                moved = true;
+                                let min_end = cur_start.0.saturating_add(50_000);
+                                let upper = dur.max(min_end);
+                                let clamped = TimestampUs(time.0.clamp(min_end, upper));
+                                if clamped > cur_start
+                                    && sub.set_cue_timing_no_undo(id, cur_start, clamped).is_ok()
+                                {
+                                    sess.refresh_subtitle_issues();
+                                    moved_to = Some(clamped);
+                                }
                             }
                         }
-                        if moved {
-                            self.seek_to(time);
+                        if let Some(t) = moved_to {
+                            self.seek_to(t);
                         }
                     }
                     TimelineEvent::Zoom { factor, anchor } => self.zoom_around(factor, anchor),
@@ -842,6 +970,7 @@ impl AppState {
                                     .collect();
                                 match sess.cut_list.replace_with_ranges(&labeled) {
                                     Ok(()) => {
+                                        self.renaming_segment = None;
                                         self.status_message = Some(format!(
                                             "Auto-cut removed {} silence gap(s) -> {} clip(s)",
                                             silences.len(),
@@ -866,10 +995,19 @@ impl AppState {
                         }
                     }
                     SegmentAction::Delete(id) => {
-                        if let Some(ref mut sess) = self.session
-                            && let Err(e) = sess.cut_list.delete_segment(id)
-                        {
-                            self.status_message = Some(e.to_string());
+                        if let Some(ref mut sess) = self.session {
+                            match sess.cut_list.delete_segment(id) {
+                                Ok(()) => {
+                                    if self
+                                        .renaming_segment
+                                        .as_ref()
+                                        .is_some_and(|(rid, _)| *rid == id)
+                                    {
+                                        self.renaming_segment = None;
+                                    }
+                                }
+                                Err(e) => self.status_message = Some(e.to_string()),
+                            }
                         }
                     }
                     SegmentAction::JumpTo(t) => {
@@ -913,6 +1051,7 @@ impl AppState {
                             let count = sess.info.chapters.len();
                             match sess.cut_list.load_from_chapters(&sess.info.chapters) {
                                 Ok(()) => {
+                                    self.renaming_segment = None;
                                     self.status_message =
                                         Some(format!("Loaded {count} chapter(s) as segments"));
                                 }
@@ -923,6 +1062,7 @@ impl AppState {
                     SegmentAction::ResetAll => {
                         if let Some(ref mut sess) = self.session {
                             sess.cut_list.reset();
+                            self.renaming_segment = None;
                         }
                     }
                 }
@@ -931,17 +1071,20 @@ impl AppState {
 
             Message::Subtitle(action) => self.handle_subtitle_action(action),
 
-            Message::SubtitleFilePicked(None) => Task::none(),
+            Message::SubtitleFilePicked(_, None) => Task::none(),
 
-            Message::SubtitleFilePicked(Some(path)) => {
-                self.load_subtitle_file(path);
+            Message::SubtitleFilePicked(sid, Some(path)) => {
+                if sid == self.session_id {
+                    self.load_subtitle_file(path);
+                }
                 Task::none()
             }
 
-            Message::SubtitleExportPicked(None, _) => Task::none(),
+            Message::SubtitleExportPicked(_, None, _) => Task::none(),
 
-            Message::SubtitleExportPicked(Some(dest), fmt) => {
-                if let Some(ref sess) = self.session
+            Message::SubtitleExportPicked(sid, Some(dest), fmt) => {
+                if sid == self.session_id
+                    && let Some(ref sess) = self.session
                     && let Some(ref sub) = sess.subtitles
                 {
                     let body = sub.serialize(fmt);
@@ -958,7 +1101,10 @@ impl AppState {
                 Task::none()
             }
 
-            Message::EmbeddedSubtitleExtracted(res) => {
+            Message::EmbeddedSubtitleExtracted(job_id, res) => {
+                if job_id != self.extract_sub_job_id {
+                    return Task::none();
+                }
                 match res {
                     Ok(track) => {
                         let count = track.len();
@@ -969,6 +1115,8 @@ impl AppState {
                                 self.subtitle_export = SubtitleExportMode::SoftMux;
                             }
                             self.sidebar_tab = SidebarTab::Subtitles;
+                            self.whisper_expanded = false;
+                            self.renaming_segment = None;
                             self.editing_cue = None;
                         }
                         self.status_message =
@@ -995,7 +1143,10 @@ impl AppState {
                 Task::none()
             }
 
-            Message::TranscribeFinished(res) => {
+            Message::TranscribeFinished(job_id, res) => {
+                if job_id != self.transcribe_job_id {
+                    return Task::none();
+                }
                 self.transcribe_cancel_tx = None;
                 self.transcribe_progress_rx = None;
                 match res {
@@ -1009,6 +1160,8 @@ impl AppState {
                                 self.subtitle_export = SubtitleExportMode::SoftMux;
                             }
                             self.sidebar_tab = SidebarTab::Subtitles;
+                            self.whisper_expanded = false;
+                            self.renaming_segment = None;
                             self.editing_cue = None;
                         }
                         self.status_message =
@@ -1024,15 +1177,26 @@ impl AppState {
 
             Message::OpenExportModal => {
                 if self.session.is_some() {
-                    if let Some(ref mut sess) = self.session
-                        && sess.playing
-                    {
-                        sess.playhead = sess.audio.pause();
-                        sess.decoder.pause();
-                        sess.playing = false;
+                    if let Some(ref mut sess) = self.session {
+                        if sess.playing {
+                            sess.playhead = sess.audio.pause();
+                            if let Some(ref dec) = sess.decoder {
+                                dec.pause();
+                            }
+                            sess.playing = false;
+                        }
+                        // Ensure audio-only selection doesn't enter modal with Burn-In selected.
+                        if !sess.has_selected_video()
+                            && self.subtitle_export == SubtitleExportMode::BurnIn
+                        {
+                            self.subtitle_export = SubtitleExportMode::Sidecar(SubtitleFormat::Srt);
+                        }
                     }
                     self.export_open = true;
-                    if !matches!(self.export_phase, ExportPhase::Running(_)) {
+                    if !matches!(
+                        self.export_phase,
+                        ExportPhase::Running(_) | ExportPhase::Cancelling
+                    ) {
                         self.export_phase = ExportPhase::Ready;
                     }
                 }
@@ -1053,7 +1217,10 @@ impl AppState {
                     Task::none()
                 }
                 ExportModalAction::Close => {
-                    if !matches!(self.export_phase, ExportPhase::Running(_)) {
+                    if !matches!(
+                        self.export_phase,
+                        ExportPhase::Running(_) | ExportPhase::Cancelling
+                    ) {
                         self.export_open = false;
                     }
                     Task::none()
@@ -1061,6 +1228,7 @@ impl AppState {
                 ExportModalAction::CancelExport => {
                     if let Some(tx) = self.export_cancel_tx.take() {
                         let _ = tx.send(true);
+                        self.export_phase = ExportPhase::Cancelling;
                     }
                     Task::none()
                 }
@@ -1069,8 +1237,24 @@ impl AppState {
                     Task::none()
                 }
                 ExportModalAction::StartExport => {
+                    if self.export_dialog_open
+                        || matches!(
+                            self.export_phase,
+                            ExportPhase::Running(_) | ExportPhase::Cancelling
+                        )
+                    {
+                        return Task::none();
+                    }
                     let Some(ref sess) = self.session else {
                         return Task::none();
+                    };
+                    self.export_dialog_open = true;
+                    let snapshot = ExportSnapshot {
+                        session_id: self.session_id,
+                        cut_mode: self.cut_mode,
+                        export_mode: self.export_mode,
+                        export_container: self.export_container.clone(),
+                        subtitle_export: self.subtitle_export,
                     };
                     let stem = sess
                         .info
@@ -1078,7 +1262,7 @@ impl AppState {
                         .file_stem()
                         .and_then(|s| s.to_str())
                         .unwrap_or("clip");
-                    let ext = self.export_container.clone();
+                    let ext = snapshot.export_container.clone();
                     let default_name = format!("{stem}_snipmux.{ext}");
                     let default_dir = sess.info.path.parent().map(PathBuf::from);
 
@@ -1093,18 +1277,33 @@ impl AppState {
                             }
                             dlg.save_file().await.map(|h| h.path().to_path_buf())
                         },
-                        Message::ExportDestinationPicked,
+                        move |opt| Message::ExportDestinationPicked(snapshot, opt),
                     )
                 }
             },
 
-            Message::ExportDestinationPicked(None) => Task::none(),
+            Message::ExportDestinationPicked(_, None) => {
+                self.export_dialog_open = false;
+                Task::none()
+            }
 
-            Message::ExportDestinationPicked(Some(dest)) => {
+            Message::ExportDestinationPicked(snapshot, Some(mut dest)) => {
+                self.export_dialog_open = false;
+                if snapshot.session_id != self.session_id
+                    || matches!(
+                        self.export_phase,
+                        ExportPhase::Running(_) | ExportPhase::Cancelling
+                    )
+                {
+                    return Task::none();
+                }
                 let (Some(tools), Some(sess)) = (self.tools.clone(), self.session.as_ref()) else {
                     return Task::none();
                 };
-                let (segments, smart_cut_plans, total_segs) = match self.cut_mode {
+                if dest.extension().is_none() {
+                    dest.set_extension(&snapshot.export_container);
+                }
+                let (segments, smart_cut_plans, total_segs) = match snapshot.cut_mode {
                     CutMode::KeyframeSnap(snap) => {
                         let segs = sess
                             .cut_list
@@ -1120,6 +1319,8 @@ impl AppState {
                 };
                 let selected_streams: Vec<usize> = sess.selected_streams.iter().copied().collect();
 
+                self.export_job_id = self.export_job_id.saturating_add(1);
+                let job_id = self.export_job_id;
                 let (prog_tx, prog_rx) = mpsc::unbounded_channel();
                 let (cancel_tx, cancel_rx) = watch::channel(false);
 
@@ -1129,7 +1330,7 @@ impl AppState {
                     fraction: 0.0,
                     current_segment: 1,
                     total_segments: total_segs.max(1),
-                    status: if self.cut_mode == CutMode::SmartCut {
+                    status: if snapshot.cut_mode == CutMode::SmartCut {
                         "Starting Smart Cut export...".into()
                     } else {
                         "Starting lossless stream copy...".into()
@@ -1144,10 +1345,10 @@ impl AppState {
                     smart_cut_plans,
                     smart_cut_hints: SmartCutCodecHints::from_media_info(&sess.info),
                     selected_streams,
-                    mode: self.export_mode,
+                    mode: snapshot.export_mode,
                     subtitles: has_subtitles.then(|| sess.subtitles.clone()).flatten(),
                     subtitle_export: if has_subtitles {
-                        self.subtitle_export
+                        snapshot.subtitle_export
                     } else {
                         SubtitleExportMode::None
                     },
@@ -1159,11 +1360,14 @@ impl AppState {
                             .await
                             .map_err(|e| e.to_string())
                     },
-                    Message::ExportFinished,
+                    move |res| Message::ExportFinished(job_id, res),
                 )
             }
 
-            Message::ExportFinished(res) => {
+            Message::ExportFinished(job_id, res) => {
+                if job_id != self.export_job_id {
+                    return Task::none();
+                }
                 self.export_cancel_tx = None;
                 self.export_progress_rx = None;
                 match res {
@@ -1179,6 +1383,14 @@ impl AppState {
 
             Message::GlobalEvent(ev) => match ev {
                 Event::Window(window::Event::FileDropped(path)) => {
+                    if self.export_open
+                        || matches!(
+                            self.export_phase,
+                            ExportPhase::Running(_) | ExportPhase::Cancelling
+                        )
+                    {
+                        return Task::none();
+                    }
                     if path
                         .extension()
                         .and_then(|e| e.to_str())
@@ -1205,6 +1417,60 @@ impl AppState {
         }
     }
 
+    fn open_path_internal(&mut self, path: PathBuf, project: Option<ProjectFile>) -> Task<Message> {
+        let Some(tools) = self.tools.clone() else {
+            self.status_message = Some(
+                self.tool_error
+                    .clone()
+                    .unwrap_or_else(|| "FFmpeg/ffprobe not found".into()),
+            );
+            return Task::none();
+        };
+
+        self.open_seq = self.open_seq.saturating_add(1);
+        let seq = self.open_seq;
+        self.pending_project = project.map(|p| (seq, p));
+        self.loading_path = Some(path.clone());
+        self.status_message = Some(format!("Indexing {}...", path.display()));
+        self.export_open = false;
+        self.export_dialog_open = false;
+        self.renaming_segment = None;
+        self.editing_cue = None;
+
+        // Pause currently playing audio immediately while probing the new media file.
+        if let Some(ref mut sess) = self.session
+            && sess.playing
+        {
+            sess.playhead = sess.audio.pause();
+            if let Some(ref dec) = sess.decoder {
+                dec.pause();
+            }
+            sess.playing = false;
+        }
+
+        // Cancel any in-flight export, transcription, or embedded subtitle extraction from the old file.
+        self.export_job_id = self.export_job_id.saturating_add(1);
+        if let Some(tx) = self.export_cancel_tx.take() {
+            let _ = tx.send(true);
+        }
+        self.export_progress_rx = None;
+        self.export_phase = ExportPhase::Ready;
+
+        self.transcribe_job_id = self.transcribe_job_id.saturating_add(1);
+        if let Some(tx) = self.transcribe_cancel_tx.take() {
+            let _ = tx.send(true);
+        }
+        self.transcribe_progress_rx = None;
+        self.transcribe_phase = TranscribePhase::Idle;
+
+        self.extract_sub_job_id = self.extract_sub_job_id.saturating_add(1);
+
+        Task::perform(
+            async move { probe_media(&tools, &path).await.map_err(|e| e.to_string()) },
+            move |res| Message::MediaProbed(seq, res),
+        )
+    }
+
     fn load_subtitle_file(&mut self, path: PathBuf) {
         let Some(ref mut sess) = self.session else {
             return;
@@ -1216,7 +1482,9 @@ impl AppState {
                     let fmt = track.format.extension().to_ascii_uppercase();
                     sess.subtitles = Some(track);
                     sess.refresh_subtitle_issues();
+                    self.renaming_segment = None;
                     self.editing_cue = None;
+                    self.whisper_expanded = false;
                     self.sidebar_tab = SidebarTab::Subtitles;
                     if self.subtitle_export == SubtitleExportMode::None {
                         self.subtitle_export = SubtitleExportMode::SoftMux;
@@ -1240,21 +1508,26 @@ impl AppState {
 
     fn handle_subtitle_action(&mut self, action: SubtitleAction) -> Task<Message> {
         match action {
-            SubtitleAction::ImportFileDialog => Task::perform(
-                async {
-                    rfd::AsyncFileDialog::new()
-                        .set_title("Import Subtitle File")
-                        .add_filter("Subtitle Files", &["srt", "vtt", "ass", "ssa"])
-                        .pick_file()
-                        .await
-                        .map(|h| h.path().to_path_buf())
-                },
-                Message::SubtitleFilePicked,
-            ),
+            SubtitleAction::ImportFileDialog => {
+                let sid = self.session_id;
+                Task::perform(
+                    async {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Import Subtitle File")
+                            .add_filter("Subtitle Files", &["srt", "vtt", "ass", "ssa"])
+                            .pick_file()
+                            .await
+                            .map(|h| h.path().to_path_buf())
+                    },
+                    move |opt| Message::SubtitleFilePicked(sid, opt),
+                )
+            }
             SubtitleAction::ExtractEmbedded(stream_idx) => {
                 let (Some(tools), Some(sess)) = (self.tools.clone(), self.session.as_ref()) else {
                     return Task::none();
                 };
+                self.extract_sub_job_id = self.extract_sub_job_id.saturating_add(1);
+                let job_id = self.extract_sub_job_id;
                 let input = sess.info.path.clone();
                 self.status_message = Some(format!("Extracting subtitle stream #{stream_idx}..."));
                 Task::perform(
@@ -1263,13 +1536,14 @@ impl AppState {
                             .await
                             .map_err(|e| e.to_string())
                     },
-                    Message::EmbeddedSubtitleExtracted,
+                    move |res| Message::EmbeddedSubtitleExtracted(job_id, res),
                 )
             }
             SubtitleAction::ExportSidecarDialog(fmt) => {
                 let Some(ref sess) = self.session else {
                     return Task::none();
                 };
+                let sid = self.session_id;
                 let stem = sess
                     .info
                     .path
@@ -1290,14 +1564,14 @@ impl AppState {
                         }
                         dlg.save_file().await.map(|h| h.path().to_path_buf())
                     },
-                    move |p| Message::SubtitleExportPicked(p, fmt),
+                    move |p| Message::SubtitleExportPicked(sid, p, fmt),
                 )
             }
             SubtitleAction::AddCueAtPlayhead => {
                 if let Some(ref mut sess) = self.session {
-                    let duration = sess.info.duration;
+                    let duration = sess.info.duration.max(TimestampUs::ZERO);
                     let default_len = TimestampUs::from_millis(2_500);
-                    let start = sess.playhead;
+                    let start = sess.playhead.clamp(TimestampUs::ZERO, duration);
                     let end = (start + default_len).clamp(TimestampUs::ZERO, duration);
                     let (s, e) = if end > start {
                         (start, end)
@@ -1309,11 +1583,18 @@ impl AppState {
                             duration,
                         )
                     };
+                    if e <= s {
+                        self.status_message =
+                            Some("Cannot add cue: media duration is zero.".into());
+                        return Task::none();
+                    }
                     let track = sess
                         .subtitles
                         .get_or_insert_with(|| SubtitleTrack::new(SubtitleFormat::Srt));
                     match track.add_cue(s, e, "New subtitle") {
                         Ok(_) => {
+                            self.editing_cue = None;
+                            self.whisper_expanded = false;
                             sess.refresh_subtitle_issues();
                             if self.subtitle_export == SubtitleExportMode::None {
                                 self.subtitle_export = SubtitleExportMode::SoftMux;
@@ -1325,11 +1606,14 @@ impl AppState {
                 Task::none()
             }
             SubtitleAction::ClearTrack => {
-                if let Some(ref mut sess) = self.session {
-                    sess.subtitles = None;
-                    sess.subtitle_issues.clear();
+                if let Some(ref mut sess) = self.session
+                    && let Some(ref mut sub) = sess.subtitles
+                {
+                    sub.clear();
+                    sess.refresh_subtitle_issues();
                     self.editing_cue = None;
-                    self.subtitle_export = SubtitleExportMode::None;
+                    self.whisper_expanded = true;
+                    self.status_message = Some("Cleared subtitles (Ctrl+Z to undo)".into());
                 }
                 Task::none()
             }
@@ -1380,31 +1664,31 @@ impl AppState {
                     && let Some(ref mut sub) = sess.subtitles
                     && let Some(cue) = sub.cues().iter().find(|c| c.id == id).cloned()
                 {
-                    let new_start = TimestampUs(
-                        cue.start
-                            .0
-                            .saturating_add(delta_us)
-                            .clamp(0, cue.end.0.saturating_sub(50_000)),
-                    );
-                    let _ = sub.set_cue_timing(id, new_start, cue.end);
-                    sess.refresh_subtitle_issues();
+                    let min_gap = 50_000i64.min(cue.end.0.saturating_sub(1).max(0));
+                    let max_start = cue.end.0.saturating_sub(min_gap).max(0);
+                    let new_start =
+                        TimestampUs(cue.start.0.saturating_add(delta_us).clamp(0, max_start));
+                    if new_start < cue.end {
+                        let _ = sub.set_cue_timing(id, new_start, cue.end);
+                        sess.refresh_subtitle_issues();
+                    }
                 }
                 Task::none()
             }
             SubtitleAction::NudgeCueEnd { id, delta_us } => {
                 if let Some(ref mut sess) = self.session {
-                    let duration = sess.info.duration;
+                    let duration = sess.info.duration.0.max(1);
                     if let Some(ref mut sub) = sess.subtitles
                         && let Some(cue) = sub.cues().iter().find(|c| c.id == id).cloned()
                     {
-                        let new_end = TimestampUs(
-                            cue.end
-                                .0
-                                .saturating_add(delta_us)
-                                .clamp(cue.start.0.saturating_add(50_000), duration.0),
-                        );
-                        let _ = sub.set_cue_timing(id, cue.start, new_end);
-                        sess.refresh_subtitle_issues();
+                        let min_end = cue.start.0.saturating_add(50_000);
+                        let upper = duration.max(cue.end.0).max(min_end);
+                        let new_end =
+                            TimestampUs(cue.end.0.saturating_add(delta_us).clamp(min_end, upper));
+                        if new_end > cue.start {
+                            let _ = sub.set_cue_timing(id, cue.start, new_end);
+                            sess.refresh_subtitle_issues();
+                        }
                     }
                 }
                 Task::none()
@@ -1514,37 +1798,58 @@ impl AppState {
                 let target = if let Some(ref mut sess) = self.session
                     && !sess.subtitle_issues.is_empty()
                 {
+                    // Collect unique issue cue IDs in chronological timeline order (not numeric ID order!).
+                    let mut issue_cue_ids: Vec<u64> = Vec::new();
+                    for issue in &sess.subtitle_issues {
+                        if issue_cue_ids.last() != Some(&issue.cue_id)
+                            && !issue_cue_ids.contains(&issue.cue_id)
+                        {
+                            issue_cue_ids.push(issue.cue_id);
+                        }
+                    }
                     let cur_id = sess.subtitles.as_ref().and_then(|s| s.active_cue_id());
-                    let next_issue = if let Some(cid) = cur_id {
-                        sess.subtitle_issues
-                            .iter()
-                            .find(|i| i.cue_id > cid)
-                            .or_else(|| sess.subtitle_issues.first())
-                    } else {
-                        sess.subtitle_issues.first()
-                    };
-                    if let Some(issue) = next_issue
-                        && let Some(ref mut sub) = sess.subtitles
+                    let next_cue_id = match cur_id
+                        .and_then(|cid| issue_cue_ids.iter().position(|&id| id == cid))
                     {
-                        let cue_id = issue.cue_id;
-                        sub.set_active_cue(Some(cue_id));
-                        sub.cues().iter().find(|c| c.id == cue_id).map(|c| c.start)
+                        Some(pos) => issue_cue_ids[(pos + 1) % issue_cue_ids.len()],
+                        None => issue_cue_ids[0],
+                    };
+                    let detail = sess
+                        .subtitle_issues
+                        .iter()
+                        .find(|i| i.cue_id == next_cue_id)
+                        .map(|i| subtitle_panel::format_issue_summary(&i.kind));
+
+                    if let Some(ref mut sub) = sess.subtitles {
+                        sub.set_active_cue(Some(next_cue_id));
+                        self.editing_cue = None;
+                        let start = sub
+                            .cues()
+                            .iter()
+                            .find(|c| c.id == next_cue_id)
+                            .map(|c| c.start);
+                        start.map(|t| (t, detail))
                     } else {
                         None
                     }
                 } else {
                     None
                 };
-                if let Some(t) = target {
+                if let Some((t, detail)) = target {
                     self.seek_to(t);
+                    if let Some(msg) = detail {
+                        self.status_message = Some(format!("Subtitle issue: {msg}"));
+                    }
                 }
+                Task::none()
+            }
+            SubtitleAction::ToggleWhisperPanel => {
+                self.whisper_expanded = !self.whisper_expanded;
                 Task::none()
             }
             SubtitleAction::SetWhisperPreset(preset) => {
                 self.whisper_preset = preset;
-                if let Some(found) = find_local_model_for_preset(preset) {
-                    self.whisper_model_path = Some(found);
-                }
+                self.whisper_model_path = find_local_model_for_preset(preset);
                 Task::none()
             }
             SubtitleAction::CycleWhisperLanguage => {
@@ -1584,6 +1889,8 @@ impl AppState {
                         TranscribePhase::Error("Media file has no audio stream.".into());
                     return Task::none();
                 };
+                self.transcribe_job_id = self.transcribe_job_id.saturating_add(1);
+                let job_id = self.transcribe_job_id;
                 if let Some(tx) = self.transcribe_cancel_tx.take() {
                     let _ = tx.send(true);
                 }
@@ -1610,10 +1917,11 @@ impl AppState {
                             .await
                             .map_err(|e| e.to_string())
                     },
-                    Message::TranscribeFinished,
+                    move |res| Message::TranscribeFinished(job_id, res),
                 )
             }
             SubtitleAction::CancelTranscribe => {
+                self.transcribe_job_id = self.transcribe_job_id.saturating_add(1);
                 if let Some(tx) = self.transcribe_cancel_tx.take() {
                     let _ = tx.send(true);
                 }
@@ -1630,6 +1938,9 @@ impl AppState {
     }
 
     fn handle_shortcut(&mut self, key: Key, modifiers: Modifiers) -> Task<Message> {
+        if modifiers.alt() {
+            return Task::none();
+        }
         if self.export_open {
             if key == Key::Named(Named::Escape) {
                 return self.update(Message::ExportModal(ExportModalAction::Close));
@@ -1695,14 +2006,17 @@ impl AppState {
 
     fn seek_to(&mut self, target: TimestampUs) {
         if let Some(ref mut sess) = self.session {
-            let clamped = target.clamp(TimestampUs::ZERO, sess.info.duration);
+            let clamped =
+                target.clamp(TimestampUs::ZERO, sess.info.duration.max(TimestampUs::ZERO));
             if sess.playing {
                 sess.audio.pause();
                 sess.playing = false;
             }
             sess.playhead = clamped;
             sess.clock.seek(clamped);
-            sess.decoder.request_scrub_frame(clamped);
+            if let Some(ref dec) = sess.decoder {
+                dec.request_scrub_frame(clamped);
+            }
         }
     }
 
@@ -1745,8 +2059,9 @@ impl AppState {
             None => self.view_welcome_screen(),
             Some(sess) => self.view_workspace(sess),
         };
+        let status_bar = self.view_status_bar();
 
-        let base = container(column![top_bar, main_content].height(Length::Fill))
+        let base = container(column![top_bar, main_content, status_bar].height(Length::Fill))
             .width(Length::Fill)
             .height(Length::Fill)
             .style(theme::canvas_backdrop);
@@ -1772,6 +2087,7 @@ impl AppState {
                 self.cut_mode,
                 smart_edges,
                 sess.selected_streams.len(),
+                sess.has_selected_video(),
                 self.export_mode,
                 &self.export_container,
                 has_subtitles,
@@ -1785,83 +2101,103 @@ impl AppState {
         }
     }
 
+    fn view_status_bar(&self) -> Element<'_, Message> {
+        let raw_status = self
+            .status_message
+            .as_deref()
+            .or(self.tool_error.as_deref())
+            .unwrap_or(
+                "Ready — drop any MP4, MKV, MOV, WebM, TS, .snipmux.json, or .srt/.vtt/.ass",
+            );
+        let single_line = raw_status.replace(['\r', '\n'], " ");
+        let display_status = if single_line.chars().count() > 140 {
+            let mut s: String = single_line.chars().take(138).collect();
+            s.push('…');
+            s
+        } else {
+            single_line
+        };
+
+        container(text(display_status).size(10.5).font(Font::MONOSPACE).color(
+            if self.tool_error.is_some() {
+                theme::ACCENT_CORAL
+            } else {
+                theme::TEXT_MUTED
+            },
+        ))
+        .padding([4, 12])
+        .width(Length::Fill)
+        .style(theme::toolbar_bar)
+        .into()
+    }
+
     fn view_top_bar(&self) -> Element<'_, Message> {
         let brand = row![
             text("SNIPMUX")
-                .size(14)
+                .size(13.5)
                 .font(Font::MONOSPACE)
                 .color(theme::ACCENT_CYAN),
-            container(text("PURE RUST").size(9.5).font(Font::MONOSPACE))
-                .padding([2, 6])
+            container(text("RUST").size(9).font(Font::MONOSPACE))
+                .padding([2, 5])
                 .style(theme::pill_badge(theme::ACCENT_BLUE)),
         ]
-        .spacing(6)
+        .spacing(5)
         .align_y(Alignment::Center);
 
         let open_btn = button(text("Open").size(11.5))
-            .padding([6, 10])
+            .padding([5, 9])
             .style(theme::secondary_button)
             .on_press(Message::OpenFileDialog);
 
-        let proj_save_btn = button(text("Save Proj").size(11.5))
-            .padding([6, 9])
+        let proj_save_btn = button(text("Save Proj").size(11))
+            .padding([5, 8])
             .style(theme::secondary_button)
             .on_press_maybe(self.session.is_some().then_some(Message::SaveProjectDialog));
 
-        let proj_load_btn = button(text("Load Proj").size(11.5))
-            .padding([6, 9])
+        let proj_load_btn = button(text("Load Proj").size(11))
+            .padding([5, 8])
             .style(theme::secondary_button)
             .on_press(Message::LoadProjectDialog);
 
         let cut_mode_label = match self.cut_mode {
-            CutMode::KeyframeSnap(SnapMode::PreviousKeyframe) => "Mode: Prev Keyframe",
-            CutMode::KeyframeSnap(SnapMode::NearestKeyframe) => "Mode: Nearest KF",
-            CutMode::KeyframeSnap(SnapMode::Exact) => "Mode: Exact (-c copy)",
-            CutMode::SmartCut => "Mode: Smart Cut",
+            CutMode::KeyframeSnap(SnapMode::PreviousKeyframe) => "Prev KF",
+            CutMode::KeyframeSnap(SnapMode::NearestKeyframe) => "Nearest KF",
+            CutMode::KeyframeSnap(SnapMode::Exact) => "Exact Copy",
+            CutMode::SmartCut => "Smart Cut",
         };
-        let cut_mode_btn = button(text(cut_mode_label).size(11.5))
-            .padding([6, 10])
+        let cut_mode_btn = button(text(format!("Mode: {cut_mode_label}")).size(11))
+            .padding([5, 9])
             .style(theme::active_pill_button(
                 self.cut_mode != CutMode::KeyframeSnap(SnapMode::Exact),
             ))
             .on_press(Message::CycleCutMode);
 
+        let is_sub_undo = self.sidebar_tab == SidebarTab::Subtitles
+            && self.session.as_ref().is_some_and(|s| s.subtitles.is_some());
         let (can_undo, can_redo) = match self.session.as_ref() {
-            Some(s) if self.sidebar_tab == SidebarTab::Subtitles && s.subtitles.is_some() => {
+            Some(s) if is_sub_undo => {
                 let sub = s.subtitles.as_ref().expect("checked is_some");
                 (sub.can_undo(), sub.can_redo())
             }
             Some(s) => (s.cut_list.can_undo(), s.cut_list.can_redo()),
             None => (false, false),
         };
+        let undo_label = if is_sub_undo { "Undo Sub" } else { "Undo" };
+        let redo_label = if is_sub_undo { "Redo Sub" } else { "Redo" };
 
-        let undo_btn = button(text("Undo").size(11.5))
-            .padding([6, 9])
+        let undo_btn = button(text(undo_label).size(11))
+            .padding([5, 8])
             .style(theme::secondary_button)
             .on_press_maybe(can_undo.then_some(Message::Undo));
-        let redo_btn = button(text("Redo").size(11.5))
-            .padding([6, 9])
+        let redo_btn = button(text(redo_label).size(11))
+            .padding([5, 8])
             .style(theme::secondary_button)
             .on_press_maybe(can_redo.then_some(Message::Redo));
 
-        let export_btn = button(text("Export (Ctrl+E)").size(12))
-            .padding([6, 14])
+        let export_btn = button(text("Export (Ctrl+E)").size(11.5))
+            .padding([5, 12])
             .style(theme::primary_button)
             .on_press_maybe(self.session.is_some().then_some(Message::OpenExportModal));
-
-        let status = text(
-            self.status_message
-                .as_deref()
-                .or(self.tool_error.as_deref())
-                .unwrap_or("Ready — drop any MP4, MKV, MOV, WebM, TS, or .snipmux.json"),
-        )
-        .size(11.0)
-        .font(Font::MONOSPACE)
-        .color(if self.tool_error.is_some() {
-            theme::ACCENT_CORAL
-        } else {
-            theme::TEXT_MUTED
-        });
 
         container(
             row![
@@ -1872,13 +2208,13 @@ impl AppState {
                 cut_mode_btn,
                 undo_btn,
                 redo_btn,
-                container(status).width(Length::Fill).padding([0, 8]),
+                container(text("")).width(Length::Fill),
                 export_btn,
             ]
             .spacing(6)
             .align_y(Alignment::Center),
         )
-        .padding([8, 12])
+        .padding([7, 12])
         .width(Length::Fill)
         .style(theme::toolbar_bar)
         .into()
@@ -1941,39 +2277,69 @@ impl AppState {
     }
 
     fn view_workspace<'a>(&'a self, sess: &'a LoadedSession) -> Element<'a, Message> {
-        let video = VideoViewport::view(sess.latest_frame.clone(), Message::TogglePlayPause);
-
-        let is_on_kf = sess.info.keyframes.is_keyframe(sess.playhead, 12_000);
-        let kf_badge = if is_on_kf {
-            container(text("KEYFRAME").size(10).font(Font::MONOSPACE))
-                .padding([2, 6])
-                .style(theme::pill_badge(theme::ACCENT_AMBER))
+        let has_video = sess.decoder.is_some();
+        let video: Element<'a, Message> = if has_video {
+            VideoViewport::view(sess.latest_frame.clone(), Message::TogglePlayPause)
         } else {
-            container(text("INTER-FRAME").size(10).font(Font::MONOSPACE))
-                .padding([2, 6])
-                .style(theme::pill_badge(theme::TEXT_MUTED))
+            let fname = sess
+                .info
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Audio Track");
+            container(
+                column![
+                    text("AUDIO-ONLY MEDIA")
+                        .size(11)
+                        .font(Font::MONOSPACE)
+                        .color(theme::ACCENT_BLUE),
+                    text(fname).size(18).color(theme::TEXT_PRIMARY),
+                    text("Use Space to play/pause and waveform timeline below to trim losslessly.")
+                        .size(12)
+                        .color(theme::TEXT_MUTED),
+                ]
+                .spacing(6)
+                .align_x(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .into()
         };
 
-        let hud_top = container(
-            container(
-                row![
-                    text(format!(
-                        "{} / {}",
-                        sess.playhead.format_hms_ms(),
-                        sess.info.duration.format_hms_ms()
-                    ))
-                    .size(12)
-                    .font(Font::MONOSPACE)
-                    .color(theme::TEXT_PRIMARY),
-                    kf_badge,
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            )
-            .padding([5, 9])
-            .style(theme::hud_pill),
-        )
-        .padding(10);
+        let mut hud_row = row![
+            text(format!(
+                "{} / {}",
+                sess.playhead.format_hms_ms(),
+                sess.info.duration.format_hms_ms()
+            ))
+            .size(12)
+            .font(Font::MONOSPACE)
+            .color(theme::TEXT_PRIMARY),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        if has_video {
+            let is_on_kf = sess.info.keyframes.is_keyframe(
+                sess.playhead,
+                media_core::timeline::KEYFRAME_MATCH_TOLERANCE_US,
+            );
+            let kf_badge = if is_on_kf {
+                container(text("KEYFRAME").size(10).font(Font::MONOSPACE))
+                    .padding([2, 6])
+                    .style(theme::pill_badge(theme::ACCENT_AMBER))
+            } else {
+                container(text("INTER-FRAME").size(10).font(Font::MONOSPACE))
+                    .padding([2, 6])
+                    .style(theme::pill_badge(theme::TEXT_MUTED))
+            };
+            hud_row = hud_row.push(kf_badge);
+        }
+
+        let hud_top =
+            container(container(hud_row).padding([5, 9]).style(theme::hud_pill)).padding(10);
 
         let active_captions: String = sess
             .subtitles
@@ -1981,7 +2347,8 @@ impl AppState {
             .map(|sub| {
                 sub.active_cues_at(sess.playhead)
                     .into_iter()
-                    .map(|c| c.text.as_str())
+                    .map(|c| strip_markup_tags(&c.text))
+                    .filter(|s| !s.trim().is_empty())
                     .collect::<Vec<_>>()
                     .join("\n")
             })
@@ -2018,69 +2385,93 @@ impl AppState {
             .height(Length::FillPortion(3))
             .style(theme::panel_card);
 
-        let transport = container(
-            row![
-                button(
-                    text(if sess.playing {
-                        "Pause (Space)"
-                    } else {
-                        "Play (Space)"
-                    })
-                    .size(12)
+        let mut transport_row = row![
+            button(
+                text(if sess.playing { "Pause" } else { "Play" })
+                    .size(11.5)
+                    .font(Font::MONOSPACE)
+            )
+            .padding([5, 11])
+            .style(theme::primary_button)
+            .on_press(Message::TogglePlayPause),
+        ]
+        .spacing(5)
+        .align_y(Alignment::Center);
+
+        if has_video {
+            transport_row = transport_row
+                .push(
+                    button(text("«KF").size(11).font(Font::MONOSPACE))
+                        .padding([5, 7])
+                        .style(theme::secondary_button)
+                        .on_press(Message::StepKeyframe(-1)),
                 )
-                .padding([6, 14])
-                .style(theme::primary_button)
-                .on_press(Message::TogglePlayPause),
-                button(text("« KF").size(11.5).font(Font::MONOSPACE))
-                    .padding([6, 9])
-                    .style(theme::secondary_button)
-                    .on_press(Message::StepKeyframe(-1)),
-                button(text("‹ 1f").size(11.5).font(Font::MONOSPACE))
-                    .padding([6, 9])
-                    .style(theme::secondary_button)
-                    .on_press(Message::StepFrames(-1)),
-                button(text("1f ›").size(11.5).font(Font::MONOSPACE))
-                    .padding([6, 9])
-                    .style(theme::secondary_button)
-                    .on_press(Message::StepFrames(1)),
-                button(text("KF »").size(11.5).font(Font::MONOSPACE))
-                    .padding([6, 9])
-                    .style(theme::secondary_button)
-                    .on_press(Message::StepKeyframe(1)),
-                button(text("Set In (I)").size(11.5))
-                    .padding([6, 10])
+                .push(
+                    button(text("‹1f").size(11).font(Font::MONOSPACE))
+                        .padding([5, 7])
+                        .style(theme::secondary_button)
+                        .on_press(Message::StepFrames(-1)),
+                )
+                .push(
+                    button(text("1f›").size(11).font(Font::MONOSPACE))
+                        .padding([5, 7])
+                        .style(theme::secondary_button)
+                        .on_press(Message::StepFrames(1)),
+                )
+                .push(
+                    button(text("KF»").size(11).font(Font::MONOSPACE))
+                        .padding([5, 7])
+                        .style(theme::secondary_button)
+                        .on_press(Message::StepKeyframe(1)),
+                );
+        }
+
+        transport_row = transport_row
+            .push(
+                button(text("In (I)").size(11))
+                    .padding([5, 8])
                     .style(theme::secondary_button)
                     .on_press(Message::SetInAtPlayhead),
-                button(text("Set Out (O)").size(11.5))
-                    .padding([6, 10])
+            )
+            .push(
+                button(text("Out (O)").size(11))
+                    .padding([5, 8])
                     .style(theme::secondary_button)
                     .on_press(Message::SetOutAtPlayhead),
-                button(text("Split (S)").size(11.5))
-                    .padding([6, 10])
+            )
+            .push(
+                button(text("Split (S)").size(11))
+                    .padding([5, 8])
                     .style(theme::secondary_button)
                     .on_press(Message::Segment(SegmentAction::SplitAtPlayhead)),
-                container(text("")).width(Length::Fill),
-                button(text("−").size(13))
-                    .padding([4, 10])
+            )
+            .push(container(text("")).width(Length::Fill))
+            .push(
+                button(text("−").size(12.5))
+                    .padding([3, 8])
                     .style(theme::secondary_button)
                     .on_press(Message::ZoomBy(1.33)),
-                button(text("Fit").size(11.5))
-                    .padding([6, 10])
+            )
+            .push(
+                button(text("Fit").size(11))
+                    .padding([5, 8])
                     .style(theme::secondary_button)
                     .on_press(Message::ZoomFit),
-                button(text("+").size(13))
-                    .padding([4, 10])
+            )
+            .push(
+                button(text("+").size(12.5))
+                    .padding([3, 8])
                     .style(theme::secondary_button)
                     .on_press(Message::ZoomBy(0.75)),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        )
-        .padding([7, 10])
-        .width(Length::Fill)
-        .style(theme::panel_card);
+            );
 
-        let timeline_height = if sess.subtitles.is_some() { 210 } else { 172 };
+        let transport = container(transport_row)
+            .padding([6, 8])
+            .width(Length::Fill)
+            .style(theme::panel_card);
+
+        let has_non_empty_subs = sess.subtitles.as_ref().is_some_and(|t| !t.is_empty());
+        let timeline_height = if has_non_empty_subs { 206 } else { 168 };
         let timeline = container(
             TimelineCanvas {
                 duration: sess.info.duration,
@@ -2112,20 +2503,15 @@ impl AppState {
             .map(|(id, s)| (*id, s.as_str()));
         let editing_cue_ref = self.editing_cue.as_ref().map(|(id, s)| (*id, s.as_str()));
         let sub_count = sess.subtitles.as_ref().map_or(0, SubtitleTrack::len);
-        let embedded_sub_stream = sess
-            .info
-            .tracks
-            .iter()
-            .find(|t| t.kind == TrackKind::Subtitle)
-            .map(|t| t.index);
+        let embedded_sub_stream = sess.text_subtitle_stream();
 
         let tab_bar = row![
             button(
                 text(format!("Cuts ({})", sess.cut_list.segments().len()))
-                    .size(11)
+                    .size(10.5)
                     .font(Font::MONOSPACE),
             )
-            .padding([6, 8])
+            .padding([5, 6])
             .width(Length::Fill)
             .style(theme::active_pill_button(
                 self.sidebar_tab == SidebarTab::Segments
@@ -2133,10 +2519,10 @@ impl AppState {
             .on_press(Message::SelectSidebarTab(SidebarTab::Segments)),
             button(
                 text(format!("Subs ({sub_count})"))
-                    .size(11)
+                    .size(10.5)
                     .font(Font::MONOSPACE),
             )
-            .padding([6, 8])
+            .padding([5, 6])
             .width(Length::Fill)
             .style(theme::active_pill_button(
                 self.sidebar_tab == SidebarTab::Subtitles
@@ -2144,10 +2530,10 @@ impl AppState {
             .on_press(Message::SelectSidebarTab(SidebarTab::Subtitles)),
             button(
                 text(format!("Streams ({})", sess.info.tracks.len()))
-                    .size(11)
+                    .size(10.5)
                     .font(Font::MONOSPACE),
             )
-            .padding([6, 8])
+            .padding([5, 6])
             .width(Length::Fill)
             .style(theme::active_pill_button(
                 self.sidebar_tab == SidebarTab::Streams
@@ -2173,6 +2559,7 @@ impl AppState {
                 embedded_sub_stream,
                 sess.info.primary_audio_track().is_some(),
                 editing_cue_ref,
+                self.whisper_expanded,
                 self.whisper_preset,
                 &self.whisper_language,
                 self.whisper_use_gpu,
@@ -2189,7 +2576,7 @@ impl AppState {
 
         let right_sidebar = column![tab_bar, container(tab_body).height(Length::Fill)]
             .spacing(8)
-            .width(332)
+            .width(308)
             .height(Length::Fill);
 
         container(
@@ -2246,6 +2633,7 @@ mod tests {
                     channels: None,
                     bit_rate: None,
                     color_space: None,
+                    pix_fmt: None,
                     default_selected: true,
                 },
                 TrackInfo {
@@ -2262,6 +2650,7 @@ mod tests {
                     channels: Some(2),
                     bit_rate: None,
                     color_space: None,
+                    pix_fmt: None,
                     default_selected: true,
                 },
             ],
@@ -2294,7 +2683,7 @@ mod tests {
         let (mut app, _) = AppState::boot(None);
         assert!(app.tools.is_some());
 
-        let _ = app.update(Message::MediaProbed(Ok(sample_media_info())));
+        let _ = app.update(Message::MediaProbed(0, Ok(sample_media_info())));
         assert!(app.session.is_some());
 
         // Cycle CutMode through Nearest -> Exact -> SmartCut.
@@ -2339,7 +2728,8 @@ mod tests {
 
         // Save project JSON and verify reload restores CutMode + renamed segments.
         let proj_file = std::env::temp_dir().join("snipmux_state_test.snipmux.json");
-        let _ = app.update(Message::SaveProjectTo(Some(proj_file.clone())));
+        let sid = app.session_id;
+        let _ = app.update(Message::SaveProjectTo(sid, Some(proj_file.clone())));
         assert!(proj_file.is_file());
         let parsed = ProjectFile::from_json(&std::fs::read_to_string(&proj_file).unwrap()).unwrap();
         assert_eq!(parsed.cut_mode, CutMode::SmartCut);
@@ -2350,7 +2740,7 @@ mod tests {
     #[tokio::test]
     async fn test_app_state_v03_subtitle_workbench_focus_guard_undo_and_project_roundtrip() {
         let (mut app, _) = AppState::boot(None);
-        let _ = app.update(Message::MediaProbed(Ok(sample_media_info())));
+        let _ = app.update(Message::MediaProbed(0, Ok(sample_media_info())));
 
         // Add a cue at playhead 1.0s and switch to Subtitles tab.
         let _ = app.update(Message::Seek(TimestampUs::from_millis(1_000)));
@@ -2476,9 +2866,155 @@ mod tests {
 
         // Project JSON save preserves subtitles!
         let proj_file = std::env::temp_dir().join("snipmux_v03_sub_test.snipmux.json");
-        let _ = app.update(Message::SaveProjectTo(Some(proj_file.clone())));
+        let sid = app.session_id;
+        let _ = app.update(Message::SaveProjectTo(sid, Some(proj_file.clone())));
         let parsed = ProjectFile::from_json(&std::fs::read_to_string(&proj_file).unwrap()).unwrap();
         assert_eq!(parsed.subtitles.as_ref().unwrap().len(), 2);
         let _ = std::fs::remove_file(&proj_file);
+    }
+
+    #[tokio::test]
+    async fn test_app_state_phase6_audit_regressions() {
+        let (mut app, _) = AppState::boot(None);
+        let _ = app.update(Message::MediaProbed(0, Ok(sample_media_info())));
+        let sid_1 = app.session_id;
+
+        // 1. Stale MediaProbed from an older sequence is ignored and cannot overwrite current session.
+        let mut stale_info = sample_media_info();
+        stale_info.path = PathBuf::from("stale_old.mp4");
+        app.open_seq = 5;
+        let _ = app.update(Message::MediaProbed(4, Ok(stale_info)));
+        assert_eq!(app.session_id, sid_1);
+        assert_eq!(
+            app.session.as_ref().unwrap().info.path,
+            PathBuf::from("demo.mp4")
+        );
+
+        // 2. NudgeCueStart & NudgeCueEnd on ultra-short (<50ms) and near-EOF cues must NOT panic!
+        let mut track = SubtitleTrack::new(SubtitleFormat::Srt);
+        let short_id = track
+            .add_cue(
+                TimestampUs::from_millis(0),
+                TimestampUs::from_millis(20),
+                "Tiny",
+            )
+            .unwrap();
+        let eof_id = track
+            .add_cue(
+                TimestampUs::from_millis(9_980),
+                TimestampUs::from_millis(10_000),
+                "EOF",
+            )
+            .unwrap();
+        app.session.as_mut().unwrap().subtitles = Some(track);
+        app.session.as_mut().unwrap().refresh_subtitle_issues();
+        let _ = app.update(Message::Subtitle(SubtitleAction::NudgeCueStart {
+            id: short_id,
+            delta_us: -100_000,
+        }));
+        let _ = app.update(Message::Subtitle(SubtitleAction::NudgeCueEnd {
+            id: eof_id,
+            delta_us: 100_000,
+        }));
+
+        // 3. JumpToNextIssue iterates in chronological timeline order even when IDs are out of order!
+        let mut unordered = SubtitleTrack::new(SubtitleFormat::Srt);
+        let later_id = unordered
+            .add_cue(
+                TimestampUs::from_millis(5_000),
+                TimestampUs::from_millis(5_100), // TooShort
+                "Later",
+            )
+            .unwrap();
+        let earlier_id = unordered
+            .add_cue(
+                TimestampUs::from_millis(1_000),
+                TimestampUs::from_millis(1_100), // TooShort, added second -> higher ID!
+                "Earlier",
+            )
+            .unwrap();
+        assert!(earlier_id > later_id);
+        unordered.set_active_cue(Some(earlier_id));
+        app.session.as_mut().unwrap().subtitles = Some(unordered);
+        app.session.as_mut().unwrap().refresh_subtitle_issues();
+        let _ = app.update(Message::Subtitle(SubtitleAction::JumpToNextIssue));
+        assert_eq!(
+            app.session
+                .as_ref()
+                .unwrap()
+                .subtitles
+                .as_ref()
+                .unwrap()
+                .active_cue_id(),
+            Some(later_id),
+            "JumpToNextIssue must advance to later timeline cue even if its numeric ID is smaller"
+        );
+
+        // 4. Continuous drag records exactly 1 undo checkpoint!
+        let seg_id = app.session.as_ref().unwrap().cut_list.segments()[0].id;
+        let _ = app.update(Message::Timeline(TimelineEvent::BeginSegmentDrag(seg_id)));
+        for ms in (500..=3000).step_by(100) {
+            let _ = app.update(Message::Timeline(TimelineEvent::MoveSegmentStart {
+                id: seg_id,
+                time: TimestampUs::from_millis(ms),
+            }));
+        }
+        app.sidebar_tab = SidebarTab::Segments;
+        let _ = app.update(Message::Undo);
+        assert_eq!(
+            app.session.as_ref().unwrap().cut_list.segments()[0].start,
+            TimestampUs::ZERO,
+            "single Undo must revert the entire continuous drag"
+        );
+
+        // 5. ClearTrack is undoable on the Subtitles tab!
+        app.sidebar_tab = SidebarTab::Subtitles;
+        let _ = app.update(Message::Subtitle(SubtitleAction::ClearTrack));
+        assert!(
+            app.session
+                .as_ref()
+                .unwrap()
+                .subtitles
+                .as_ref()
+                .unwrap()
+                .is_empty()
+        );
+        let _ = app.update(Message::Undo);
+        assert_eq!(
+            app.session
+                .as_ref()
+                .unwrap()
+                .subtitles
+                .as_ref()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // 6. Alt modifier must not fire editor shortcuts!
+        let _ = app.update(Message::Seek(TimestampUs::from_millis(5_000)));
+        let _ = app.handle_shortcut(Key::Character("s".into()), Modifiers::ALT);
+        assert_eq!(
+            app.session.as_ref().unwrap().cut_list.segments().len(),
+            1,
+            "Alt+S must not split timeline"
+        );
+
+        // 7. Stale TranscribeFinished from an older job_id is ignored!
+        app.transcribe_job_id = 9;
+        let _ = app.update(Message::TranscribeFinished(
+            8,
+            Ok(SubtitleTrack::new(SubtitleFormat::Srt)),
+        ));
+        assert_eq!(
+            app.session
+                .as_ref()
+                .unwrap()
+                .subtitles
+                .as_ref()
+                .unwrap()
+                .len(),
+            2
+        );
     }
 }

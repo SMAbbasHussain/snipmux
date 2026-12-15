@@ -45,6 +45,7 @@ const ID_CHAP_STRING: u32 = 0x85;
 const ID_CLUSTER: u32 = 0x1F43_B675;
 
 const MAX_METADATA_ELEM_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_SEEK_TARGETS: usize = 512;
 
 #[derive(Debug, Default)]
 struct MkvState {
@@ -53,7 +54,7 @@ struct MkvState {
     duration_ticks: Option<f64>,
     tracks: Vec<(u64, TrackInfo)>,
     cue_points: Vec<(u64, Vec<u64>)>, // (cue_time_ticks, track_numbers)
-    chapters: Vec<Chapter>,
+    raw_chapters: Vec<(TimestampUs, Option<TimestampUs>, String)>,
     seek_targets: Vec<(u32, u64)>, // (element_id, relative_offset_in_segment)
     seen_info: bool,
     seen_tracks: bool,
@@ -82,7 +83,8 @@ pub fn parse_mkv<R: Read + Seek>(
     let Some(ebml_len) = ebml_size else {
         return Ok(None);
     };
-    if ebml_len > MAX_METADATA_ELEM_BYTES {
+    let ebml_remaining = file_size_bytes.saturating_sub(reader.stream_position()?);
+    if ebml_len > MAX_METADATA_ELEM_BYTES || ebml_len > ebml_remaining {
         return Ok(None);
     }
     let mut ebml_buf = vec![0u8; ebml_len as usize];
@@ -144,16 +146,16 @@ pub fn parse_mkv<R: Read + Seek>(
         let Some(size) = size_opt else {
             break;
         };
-        let next_pos = reader
-            .stream_position()?
-            .saturating_add(size)
-            .min(segment_end);
+        let elem_data_pos = reader.stream_position()?;
+        let remaining = segment_end.saturating_sub(elem_data_pos);
+        let next_pos = elem_data_pos.saturating_add(size).min(segment_end);
 
         visited_offsets.insert(elem_pos.saturating_sub(segment_data_offset));
         if matches!(
             id,
             ID_SEEK_HEAD | ID_INFO | ID_TRACKS | ID_CUES | ID_CHAPTERS
         ) && size <= MAX_METADATA_ELEM_BYTES
+            && size <= remaining
         {
             let mut buf = vec![0u8; size as usize];
             reader.read_exact(&mut buf)?;
@@ -194,7 +196,8 @@ pub fn parse_mkv<R: Read + Seek>(
         let Some(size) = size_opt else {
             continue;
         };
-        if size > MAX_METADATA_ELEM_BYTES {
+        let remaining = segment_end.saturating_sub(reader.stream_position()?);
+        if size > MAX_METADATA_ELEM_BYTES || size > remaining {
             continue;
         }
         let mut buf = vec![0u8; size as usize];
@@ -235,13 +238,20 @@ pub fn parse_mkv<R: Read + Seek>(
         return Ok(None);
     }
 
+    let keyframes = KeyframeIndex::from_unsorted(kf_pts);
     let duration = match state.duration_ticks {
         Some(ticks) if ticks.is_finite() && ticks > 0.0 => {
             let us = (ticks * (state.timestamp_scale_ns as f64) / 1_000.0).round();
             TimestampUs(us.clamp(0.0, i64::MAX as f64) as i64)
         }
-        _ => kf_pts.last().copied().unwrap_or(TimestampUs::ZERO),
+        _ => keyframes
+            .as_slice()
+            .last()
+            .copied()
+            .unwrap_or(TimestampUs::ZERO),
     };
+
+    let chapters = finalize_mkv_chapters(state.raw_chapters, duration);
 
     let tracks: Vec<TrackInfo> = state
         .tracks
@@ -260,8 +270,8 @@ pub fn parse_mkv<R: Read + Seek>(
         duration,
         start_time: TimestampUs::ZERO,
         tracks,
-        keyframes: KeyframeIndex::from_unsorted(kf_pts),
-        chapters: state.chapters,
+        keyframes,
+        chapters,
         probe_source: ProbeSource::PureRustMkv,
         probe_elapsed_us: 0,
     }))
@@ -314,7 +324,9 @@ fn parse_seek_head(data: &[u8], state: &mut MkvState) {
                 _ => {}
             }
         }
-        if let (Some(sid), Some(spos)) = (seek_id, seek_pos) {
+        if let (Some(sid), Some(spos)) = (seek_id, seek_pos)
+            && state.seek_targets.len() < MAX_SEEK_TARGETS
+        {
             state.seek_targets.push((sid, spos));
         }
     }
@@ -416,7 +428,10 @@ fn parse_tracks(data: &[u8], state: &mut MkvState) {
                     for (aid, apay) in iter_ebml_slice(cpay) {
                         match aid {
                             ID_SAMPLING_FREQ => {
-                                sample_rate = read_be_float(apay).map(|f| f.round() as u32);
+                                sample_rate = read_be_float(apay)
+                                    .filter(|f| f.is_finite() && *f > 0.0)
+                                    .map(|f| f.round() as u32)
+                                    .filter(|&r| r > 0);
                             }
                             ID_CHANNELS => {
                                 channels = read_be_uint(apay).and_then(|v| u16::try_from(v).ok());
@@ -427,6 +442,11 @@ fn parse_tracks(data: &[u8], state: &mut MkvState) {
                 }
                 _ => {}
             }
+        }
+
+        if kind != TrackKind::Video {
+            fps_num = None;
+            fps_den = None;
         }
 
         state.tracks.push((
@@ -445,6 +465,7 @@ fn parse_tracks(data: &[u8], state: &mut MkvState) {
                 channels,
                 bit_rate: None,
                 color_space: None,
+                pix_fmt: None,
                 default_selected: matches!(
                     kind,
                     TrackKind::Video | TrackKind::Audio | TrackKind::Subtitle
@@ -494,7 +515,7 @@ fn parse_chapters(data: &[u8], state: &mut MkvState) {
                 continue;
             }
             let mut start_ns = 0u64;
-            let mut end_ns = 0u64;
+            let mut end_ns: Option<u64> = None;
             let mut title = String::new();
             for (cid, cpay) in iter_ebml_slice(apay) {
                 match cid {
@@ -502,7 +523,7 @@ fn parse_chapters(data: &[u8], state: &mut MkvState) {
                         start_ns = read_be_uint(cpay).unwrap_or(0);
                     }
                     ID_CHAPTER_TIME_END => {
-                        end_ns = read_be_uint(cpay).unwrap_or(0);
+                        end_ns = read_be_uint(cpay).filter(|&v| v > 0);
                     }
                     ID_CHAPTER_DISPLAY => {
                         for (did, dpay) in iter_ebml_slice(cpay) {
@@ -516,17 +537,54 @@ fn parse_chapters(data: &[u8], state: &mut MkvState) {
                     _ => {}
                 }
             }
-            state.chapters.push(Chapter {
-                title: if title.is_empty() {
-                    format!("Chapter {}", state.chapters.len() + 1)
-                } else {
-                    title
-                },
-                start: TimestampUs((start_ns / 1_000) as i64),
-                end: TimestampUs((end_ns / 1_000) as i64),
+            let start = TimestampUs((start_ns / 1_000).min(i64::MAX as u64) as i64);
+            let end = end_ns.map(|ns| TimestampUs((ns / 1_000).min(i64::MAX as u64) as i64));
+            let label = if title.is_empty() {
+                format!("Chapter {}", state.raw_chapters.len() + 1)
+            } else {
+                title
+            };
+            state.raw_chapters.push((start, end, label));
+        }
+        // Only use the first EditionEntry to avoid duplicating multi-edition chapters.
+        break;
+    }
+}
+
+fn finalize_mkv_chapters(
+    mut raw: Vec<(TimestampUs, Option<TimestampUs>, String)>,
+    total_duration: TimestampUs,
+) -> Vec<Chapter> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    raw.sort_by_key(|(start, _, _)| *start);
+    let mut chapters = Vec::with_capacity(raw.len());
+    for i in 0..raw.len() {
+        let start = if total_duration > TimestampUs::ZERO {
+            raw[i].0.clamp(TimestampUs::ZERO, total_duration)
+        } else {
+            raw[i].0.max(TimestampUs::ZERO)
+        };
+        let inferred_end = raw
+            .get(i + 1)
+            .map(|(next_start, _, _)| *next_start)
+            .unwrap_or(total_duration);
+        let raw_end = raw[i].1.filter(|&e| e > start).unwrap_or(inferred_end);
+        let end = if total_duration > TimestampUs::ZERO {
+            raw_end.clamp(start, total_duration)
+        } else {
+            raw_end.max(start)
+        };
+        if end > start {
+            chapters.push(Chapter {
+                title: raw[i].2.clone(),
+                start,
+                end,
             });
         }
     }
+    chapters
 }
 
 fn map_mkv_codec_id(codec_id: &str) -> String {

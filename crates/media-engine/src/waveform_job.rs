@@ -20,6 +20,9 @@ pub fn spawn_waveform_extraction(
     let (tx, rx) = watch::channel(initial);
 
     tokio::spawn(async move {
+        if *cancel_rx.borrow() || tx.is_closed() {
+            return;
+        }
         let mut pyramid = PeakPyramid::new(expected_duration);
         let mut cmd = configure_command(&tools.ffmpeg);
         cmd.args(["-hide_banner", "-loglevel", "error", "-i"])
@@ -48,30 +51,39 @@ pub fn spawn_waveform_extraction(
         };
 
         let Some(mut stdout) = child.stdout.take() else {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
             pyramid.finish();
             let _ = tx.send(Arc::new(pyramid));
             return;
         };
 
         let mut raw = vec![0u8; 32_768];
+        let mut combined = Vec::<u8>::with_capacity(32_772);
         let mut leftover = Vec::<u8>::with_capacity(4);
         let mut samples = Vec::<f32>::with_capacity(8_192);
         let mut last_publish = Instant::now();
 
         loop {
             tokio::select! {
+                biased;
                 changed = cancel_rx.changed() => {
-                    if changed.is_ok() && *cancel_rx.borrow() {
+                    if changed.is_err() || *cancel_rx.borrow() {
                         let _ = child.kill().await;
                         let _ = child.wait().await;
                         return;
                     }
                 }
+                _ = tx.closed() => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return;
+                }
                 read_res = stdout.read(&mut raw) => {
                     match read_res {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
-                            let mut combined = Vec::with_capacity(leftover.len() + n);
+                            combined.clear();
                             combined.extend_from_slice(&leftover);
                             combined.extend_from_slice(&raw[..n]);
                             leftover.clear();
@@ -87,7 +99,7 @@ pub fn spawn_waveform_extraction(
                             }
                             pyramid.push_pcm_chunk(&samples);
 
-                            if last_publish.elapsed() >= Duration::from_millis(80) {
+                            if last_publish.elapsed() >= Duration::from_millis(80) && !tx.is_closed() {
                                 let _ = tx.send(Arc::new(pyramid.clone()));
                                 last_publish = Instant::now();
                             }

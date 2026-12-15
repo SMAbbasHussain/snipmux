@@ -1,5 +1,5 @@
 use crate::time::{TimeRange, TimestampUs};
-use crate::waveform::{LEVEL0_BUCKET_US, PeakPyramid};
+use crate::waveform::PeakPyramid;
 use serde::{Deserialize, Serialize};
 
 /// Configuration for automatic silence detection over an audio waveform or PCM stream.
@@ -45,7 +45,8 @@ pub fn detect_silences_from_pyramid(
     }
 
     let threshold = config.threshold_linear();
-    let min_silence_us = config.min_silence.0.max(LEVEL0_BUCKET_US);
+    let bucket_us = pyramid.level0_bucket_us();
+    let min_silence_us = config.min_silence.0.max(1);
     let mut silences = Vec::new();
     let mut run_start_idx: Option<usize> = None;
 
@@ -54,8 +55,8 @@ pub fn detect_silences_from_pyramid(
         match (is_silent, run_start_idx) {
             (true, None) => run_start_idx = Some(idx),
             (false, Some(start_idx)) => {
-                let start_us = (start_idx as i64).saturating_mul(LEVEL0_BUCKET_US);
-                let end_us = ((idx as i64).saturating_mul(LEVEL0_BUCKET_US)).min(total_duration.0);
+                let start_us = (start_idx as f64 * bucket_us).round() as i64;
+                let end_us = ((idx as f64 * bucket_us).round() as i64).min(total_duration.0);
                 if end_us.saturating_sub(start_us) >= min_silence_us
                     && let Some(r) = TimeRange::new(TimestampUs(start_us), TimestampUs(end_us))
                 {
@@ -68,9 +69,8 @@ pub fn detect_silences_from_pyramid(
     }
 
     if let Some(start_idx) = run_start_idx {
-        let start_us = (start_idx as i64).saturating_mul(LEVEL0_BUCKET_US);
-        let end_us =
-            ((buckets.len() as i64).saturating_mul(LEVEL0_BUCKET_US)).min(total_duration.0);
+        let start_us = (start_idx as f64 * bucket_us).round() as i64;
+        let end_us = ((buckets.len() as f64 * bucket_us).round() as i64).min(total_duration.0);
         if end_us.saturating_sub(start_us) >= min_silence_us
             && let Some(r) = TimeRange::new(TimestampUs(start_us), TimestampUs(end_us))
         {
@@ -108,6 +108,9 @@ pub fn non_silent_ranges(
     for s in sorted {
         let s_start = s.start.clamp(TimestampUs::ZERO, total_duration);
         let s_end = s.end.clamp(TimestampUs::ZERO, total_duration);
+        if s_end <= s_start {
+            continue;
+        }
         if s_start > cursor {
             raw_keep.push(TimeRange {
                 start: cursor,

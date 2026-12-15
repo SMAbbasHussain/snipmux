@@ -131,17 +131,22 @@ pub fn view<'a, Message: Clone + 'a>(
                     .padding([3, 6])
                     .style(theme::primary_button)
                     .on_press(on_action(SegmentAction::CommitRename)),
+                button(text("×").size(10))
+                    .padding([3, 6])
+                    .style(theme::secondary_button)
+                    .on_press(on_action(SegmentAction::CancelRename)),
             ]
             .spacing(4)
             .align_y(Alignment::Center)
             .into()
         } else {
+            let short_label = truncate_label(&seg.label, 18);
             row![
-                button(text(&seg.label).size(12))
+                button(text(short_label).size(11.5))
                     .padding([2, 6])
                     .style(theme::active_pill_button(is_active))
                     .on_press(on_action(SegmentAction::Select(id))),
-                button(text("Ren").size(10))
+                button(text("Ren").size(9.5))
                     .padding([2, 5])
                     .style(theme::secondary_button)
                     .on_press(on_action(SegmentAction::StartRename(id))),
@@ -185,12 +190,12 @@ pub fn view<'a, Message: Clone + 'a>(
 
         let range_line = button(
             text(format!(
-                "{} -> {}  ({})",
-                seg.start.format_hms_ms(),
-                seg.end.format_hms_ms(),
-                seg.duration().format_hms_ms()
+                "{} -> {} ({})",
+                compact_ts(seg.start),
+                compact_ts(seg.end),
+                compact_ts(seg.duration())
             ))
-            .size(10.5)
+            .size(10.0)
             .font(Font::MONOSPACE)
             .color(if seg.enabled {
                 theme::TEXT_MUTED
@@ -198,7 +203,7 @@ pub fn view<'a, Message: Clone + 'a>(
                 Color::from_rgba(0.55, 0.58, 0.62, 0.45)
             }),
         )
-        .padding([2, 2])
+        .padding([2, 4])
         .style(theme::secondary_button)
         .on_press(on_action(SegmentAction::JumpTo(seg_start)));
 
@@ -241,4 +246,19 @@ fn db_preset_btn<'a, Message: Clone + 'a>(
     .style(theme::active_pill_button(active))
     .on_press(on_action(SegmentAction::SetSilenceDb(db)))
     .into()
+}
+
+fn truncate_label(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn compact_ts(t: TimestampUs) -> String {
+    let full = t.format_hms_ms();
+    full.strip_prefix("00:").unwrap_or(&full).to_string()
 }

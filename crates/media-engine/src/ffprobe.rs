@@ -27,11 +27,19 @@ struct FfprobeFormat {
     size: Option<String>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct FfprobeDisposition {
+    #[serde(default)]
+    attached_pic: u8,
+}
+
 #[derive(Debug, Deserialize)]
 struct FfprobeStream {
     index: usize,
     codec_type: Option<String>,
     codec_name: Option<String>,
+    pix_fmt: Option<String>,
+    duration: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
     avg_frame_rate: Option<String>,
@@ -40,6 +48,8 @@ struct FfprobeStream {
     channels: Option<u16>,
     bit_rate: Option<String>,
     color_space: Option<String>,
+    #[serde(default)]
+    disposition: FfprobeDisposition,
     #[serde(default)]
     tags: HashMap<String, String>,
 }
@@ -91,41 +101,71 @@ pub async fn probe_with_ffprobe(
     let format_name = fmt
         .and_then(|f| f.format_name.clone())
         .unwrap_or_else(|| "unknown".into());
-    let start_time = fmt
+    // Only shift timestamps against positive container start_time (avoid shifting t=0 keyframes
+    // forward when AAC audio pre-roll yields a negative format.start_time like -0.021s).
+    let raw_start_time = fmt
         .and_then(|f| f.start_time.as_deref())
         .and_then(parse_secs_opt)
         .unwrap_or(TimestampUs::ZERO);
-    let duration = fmt
+    let start_time = raw_start_time.max(TimestampUs::ZERO);
+
+    let mut duration = fmt
         .and_then(|f| f.duration.as_deref())
         .and_then(parse_secs_opt)
         .unwrap_or(TimestampUs::ZERO);
-    let file_size_bytes = fmt
+    let file_size_bytes = match fmt
         .and_then(|f| f.size.as_deref())
         .and_then(|s| s.parse::<u64>().ok())
-        .or_else(|| std::fs::metadata(path).ok().map(|m| m.len()))
-        .unwrap_or(0);
+    {
+        Some(sz) => sz,
+        None => tokio::fs::metadata(path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0),
+    };
 
+    let mut stream_max_duration = TimestampUs::ZERO;
     let tracks: Vec<TrackInfo> = parsed
         .streams
         .into_iter()
         .map(|s| {
-            let kind = match s.codec_type.as_deref() {
-                Some("video") => TrackKind::Video,
-                Some("audio") => TrackKind::Audio,
-                Some("subtitle") => TrackKind::Subtitle,
-                Some("data") => TrackKind::Data,
-                _ => TrackKind::Other,
+            let is_attached_pic = s.disposition.attached_pic != 0;
+            let kind = if is_attached_pic {
+                TrackKind::Other
+            } else {
+                match s.codec_type.as_deref() {
+                    Some("video") => TrackKind::Video,
+                    Some("audio") => TrackKind::Audio,
+                    Some("subtitle") => TrackKind::Subtitle,
+                    Some("data") => TrackKind::Data,
+                    _ => TrackKind::Other,
+                }
             };
-            let (fps_num, fps_den) = s
-                .avg_frame_rate
-                .as_deref()
-                .and_then(parse_rational)
-                .or_else(|| s.r_frame_rate.as_deref().and_then(parse_rational))
-                .map(|(n, d)| (Some(n), Some(d)))
-                .unwrap_or((None, None));
+            if let Some(d) = s.duration.as_deref().and_then(parse_secs_opt).or_else(|| {
+                s.tags
+                    .get("DURATION")
+                    .or_else(|| s.tags.get("duration"))
+                    .and_then(|t| TimestampUs::parse_hms_ms(t).ok())
+            }) && d > stream_max_duration
+            {
+                stream_max_duration = d;
+            }
+            let (fps_num, fps_den) = if kind == TrackKind::Video {
+                s.avg_frame_rate
+                    .as_deref()
+                    .and_then(parse_rational)
+                    .or_else(|| s.r_frame_rate.as_deref().and_then(parse_rational))
+                    .map(|(n, d)| (Some(n), Some(d)))
+                    .unwrap_or((None, None))
+            } else {
+                (None, None)
+            };
             let color_space = s.color_space.as_deref().map(|cs| {
-                if cs.contains("601") || cs.contains("470") || cs.contains("170m") {
+                let lc = cs.to_ascii_lowercase();
+                if lc.contains("601") || lc.contains("470") || lc.contains("170m") {
                     ColorSpace::Bt601
+                } else if lc.contains("2020") {
+                    ColorSpace::Bt2020
                 } else {
                     ColorSpace::Bt709
                 }
@@ -151,6 +191,7 @@ pub async fn probe_with_ffprobe(
                 channels: s.channels,
                 bit_rate: s.bit_rate.and_then(|v| v.parse().ok()),
                 color_space,
+                pix_fmt: s.pix_fmt,
                 default_selected: matches!(
                     kind,
                     TrackKind::Video | TrackKind::Audio | TrackKind::Subtitle
@@ -158,6 +199,10 @@ pub async fn probe_with_ffprobe(
             }
         })
         .collect();
+
+    if duration <= TimestampUs::ZERO && stream_max_duration > TimestampUs::ZERO {
+        duration = stream_max_duration;
+    }
 
     let chapters: Vec<Chapter> = parsed
         .chapters
@@ -169,6 +214,7 @@ pub async fn probe_with_ffprobe(
             let title = c
                 .tags
                 .get("title")
+                .or_else(|| c.tags.get("TITLE"))
                 .cloned()
                 .unwrap_or_else(|| format!("Chapter {}", i + 1));
             Some(Chapter {
@@ -179,12 +225,21 @@ pub async fn probe_with_ffprobe(
         })
         .collect();
 
-    let has_video = tracks.iter().any(|t| t.kind == TrackKind::Video);
-    let keyframes = if has_video {
-        probe_keyframes_packets(tools, path, start_time).await?
+    let primary_video_idx = tracks
+        .iter()
+        .find(|t| t.kind == TrackKind::Video)
+        .map(|t| t.index);
+    let keyframes = if let Some(vid_idx) = primary_video_idx {
+        probe_keyframes_packets(tools, path, vid_idx, start_time).await?
     } else {
         KeyframeIndex::default()
     };
+
+    if duration <= TimestampUs::ZERO
+        && let Some(&last_kf) = keyframes.as_slice().last()
+    {
+        duration = last_kf;
+    }
 
     Ok(MediaInfo {
         path: path.to_path_buf(),
@@ -203,14 +258,16 @@ pub async fn probe_with_ffprobe(
 async fn probe_keyframes_packets(
     tools: &ToolPaths,
     path: &Path,
+    video_stream_idx: usize,
     start_time: TimestampUs,
 ) -> Result<KeyframeIndex, MediaEngineError> {
+    let stream_sel = video_stream_idx.to_string();
     let out = configure_command(&tools.ffprobe)
         .args([
             "-v",
             "error",
             "-select_streams",
-            "v:0",
+            &stream_sel,
             "-show_entries",
             "packet=pts_time,dts_time,flags",
             "-of",

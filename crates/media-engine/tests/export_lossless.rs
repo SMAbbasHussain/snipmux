@@ -412,3 +412,93 @@ async fn test_smart_cut_mid_gop_frame_accurate_and_decodable() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn test_export_rejects_same_input_output_and_handles_relative_merge_path() {
+    let tools = ToolPaths::discover(None).expect("ffmpeg/ffprobe must be installed");
+    let dir = std::env::temp_dir().join("snipmux_audit_export_rel");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let input = dir.join("src.mp4");
+    let st = Command::new(&tools.ffmpeg)
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=4:size=160x90:rate=25",
+            "-c:v",
+            "libx264",
+            "-g",
+            "25",
+            input.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let orig_size = std::fs::metadata(&input).unwrap().len();
+    let info = probe_media(&tools, &input).await.unwrap();
+
+    let mut cuts = CutList::new(info.duration);
+    cuts.split_at(TimestampUs::from_micros(2_000_000)).unwrap();
+    let eff = cuts.effective_cut_ranges(&info.keyframes, SnapMode::PreviousKeyframe);
+
+    // 1. Output == Input must be rejected immediately without truncating source!
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let (_ctx, crx) = watch::channel(false);
+    let err = run_lossless_export(
+        &tools,
+        ExportRequest {
+            input: input.clone(),
+            output: input.clone(),
+            segments: eff.clone(),
+            smart_cut_plans: None,
+            smart_cut_hints: SmartCutCodecHints::from_media_info(&info),
+            selected_streams: info.default_selected_streams(),
+            mode: ExportMode::Merge,
+            subtitles: None,
+            subtitle_export: SubtitleExportMode::None,
+        },
+        tx,
+        crx,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("overwrite"),
+        "expected overwrite guard error, got: {err}"
+    );
+    assert_eq!(std::fs::metadata(&input).unwrap().len(), orig_size);
+
+    // 2. Relative output path in ExportMode::Merge must succeed cleanly (no doubled concat path)!
+    let rel_name = format!("snipmux_rel_merge_test_{}.mp4", std::process::id());
+    let rel_output = PathBuf::from(&rel_name);
+    let _ = std::fs::remove_file(&rel_output);
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    let (_ctx2, crx2) = watch::channel(false);
+    let outs = run_lossless_export(
+        &tools,
+        ExportRequest {
+            input: input.clone(),
+            output: rel_output.clone(),
+            segments: eff,
+            smart_cut_plans: None,
+            smart_cut_hints: SmartCutCodecHints::from_media_info(&info),
+            selected_streams: info.default_selected_streams(),
+            mode: ExportMode::Merge,
+            subtitles: None,
+            subtitle_export: SubtitleExportMode::None,
+        },
+        tx2,
+        crx2,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outs.len(), 1);
+    assert!(rel_output.is_file());
+    let _ = std::fs::remove_file(&rel_output);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -25,6 +25,7 @@ struct ParsedTrack {
     edit_media_time: i64,
     edit_empty_delay_movie_ticks: i64,
     color_space: Option<ColorSpace>,
+    stsd_raw: Option<Vec<u8>>,
 }
 
 pub fn parse_mp4<R: Read + Seek>(
@@ -37,7 +38,7 @@ pub fn parse_mp4<R: Read + Seek>(
     let mut format_name = "mp4".to_string();
     let mut moov_bytes: Option<Vec<u8>> = None;
 
-    while pos + 8 <= file_size_bytes {
+    while file_size_bytes.saturating_sub(pos) >= 8 {
         reader.seek(SeekFrom::Start(pos))?;
         let mut hdr = [0u8; 8];
         if reader.read_exact(&mut hdr).is_err() {
@@ -47,7 +48,7 @@ pub fn parse_mp4<R: Read + Seek>(
         let fourcc = [hdr[4], hdr[5], hdr[6], hdr[7]];
 
         let (box_size, header_len): (u64, u64) = if size32 == 1 {
-            if pos + 16 > file_size_bytes {
+            if file_size_bytes.saturating_sub(pos) < 16 {
                 break;
             }
             let mut ext = [0u8; 8];
@@ -68,7 +69,7 @@ pub fn parse_mp4<R: Read + Seek>(
         };
 
         let box_end = pos.saturating_add(box_size).min(file_size_bytes);
-        let payload_len = box_end.saturating_sub(pos + header_len);
+        let payload_len = box_end.saturating_sub(pos.saturating_add(header_len));
 
         match &fourcc {
             b"ftyp" => {
@@ -111,6 +112,7 @@ pub fn parse_mp4<R: Read + Seek>(
     let mut movie_duration_ticks: u64 = 0;
     let mut raw_tracks: Vec<ParsedTrack> = Vec::new();
     let mut raw_chapters: Vec<(TimestampUs, String)> = Vec::new();
+    let mut has_mvex = false;
 
     for (fourcc, payload) in iter_boxes(&moov) {
         match &fourcc {
@@ -119,6 +121,9 @@ pub fn parse_mp4<R: Read + Seek>(
                     movie_timescale = ts;
                     movie_duration_ticks = dur;
                 }
+            }
+            b"mvex" => {
+                has_mvex = true;
             }
             b"trak" => {
                 if let Some(track) = parse_trak(payload) {
@@ -136,42 +141,43 @@ pub fn parse_mp4<R: Read + Seek>(
         }
     }
 
-    if raw_tracks.is_empty() {
+    if has_mvex || raw_tracks.is_empty() {
         return Ok(None);
     }
 
-    let movie_duration_us = if movie_timescale > 0 {
-        ticks_to_us(movie_duration_ticks as i64, movie_timescale)
-    } else {
-        TimestampUs::ZERO
-    };
+    let movie_duration_us = TimestampUs::from_u64_ticks(movie_duration_ticks, movie_timescale);
 
     let mut tracks = Vec::with_capacity(raw_tracks.len());
     let mut primary_video_keyframes: Option<Vec<TimestampUs>> = None;
-    let mut max_track_duration = movie_duration_us;
+    let mut max_track_duration = movie_duration_us.max(TimestampUs::ZERO);
     let mut has_video = false;
     let mut video_total_samples: u64 = 0;
+    let mut video_all_intra_overflow = false;
 
     for (idx, rt) in raw_tracks.into_iter().enumerate() {
         let kind = rt.kind.unwrap_or(TrackKind::Other);
-        let track_dur_us = if rt.timescale > 0 {
-            ticks_to_us(rt.duration_ticks as i64, rt.timescale)
-        } else {
-            TimestampUs::ZERO
-        };
+        let total_samples: u64 = rt
+            .stts
+            .iter()
+            .fold(0u64, |acc, (c, _)| acc.saturating_add(*c as u64));
+        let total_ticks: u64 = rt.stts.iter().fold(0u64, |acc, (c, d)| {
+            acc.saturating_add((*c as u64).saturating_mul(*d as u64))
+        });
+
+        let mut track_dur_us = TimestampUs::from_u64_ticks(rt.duration_ticks, rt.timescale);
+        if track_dur_us == TimestampUs::ZERO && total_ticks > 0 && rt.timescale > 0 {
+            track_dur_us = TimestampUs::from_u64_ticks(total_ticks, rt.timescale);
+        }
         if track_dur_us > max_track_duration {
             max_track_duration = track_dur_us;
         }
 
         let (fps_num, fps_den) = if kind == TrackKind::Video {
             has_video = true;
-            let total_samples: u64 = rt.stts.iter().map(|(c, _)| *c as u64).sum();
-            let total_ticks: u64 = rt
-                .stts
-                .iter()
-                .map(|(c, d)| (*c as u64).saturating_mul(*d as u64))
-                .sum();
             video_total_samples = video_total_samples.saturating_add(total_samples);
+            if rt.stss.is_none() && total_samples > 250_000 {
+                video_all_intra_overflow = true;
+            }
 
             if primary_video_keyframes.is_none() && total_samples > 0 && rt.timescale > 0 {
                 primary_video_keyframes = Some(extract_keyframes(&rt, movie_timescale));
@@ -201,6 +207,7 @@ pub fn parse_mp4<R: Read + Seek>(
             channels: rt.channels,
             bit_rate: None,
             color_space: rt.color_space,
+            pix_fmt: None,
             default_selected: matches!(
                 kind,
                 TrackKind::Video | TrackKind::Audio | TrackKind::Subtitle
@@ -208,12 +215,12 @@ pub fn parse_mp4<R: Read + Seek>(
         });
     }
 
-    // Fragmented MP4 (no samples in moov/stts) -> fall back to ffprobe.
-    if has_video && video_total_samples == 0 {
+    // Fragmented MP4, all-intra overflow, or empty keyframe index -> fall back to ffprobe.
+    let keyframes = KeyframeIndex::from_unsorted(primary_video_keyframes.unwrap_or_default());
+    if has_video && (video_total_samples == 0 || video_all_intra_overflow || keyframes.is_empty()) {
         return Ok(None);
     }
 
-    let keyframes = KeyframeIndex::from_unsorted(primary_video_keyframes.unwrap_or_default());
     let chapters = finalize_mp4_chapters(raw_chapters, max_track_duration);
 
     Ok(Some(MediaInfo {
@@ -267,11 +274,13 @@ fn parse_mvhd(data: &[u8]) -> Option<(u32, u64)> {
     let version = *data.first()?;
     if version == 0 && data.len() >= 20 {
         let ts = u32::from_be_bytes(data[12..16].try_into().ok()?);
-        let dur = u32::from_be_bytes(data[16..20].try_into().ok()?) as u64;
+        let raw = u32::from_be_bytes(data[16..20].try_into().ok()?);
+        let dur = if raw == u32::MAX { 0 } else { raw as u64 };
         Some((ts, dur))
     } else if version == 1 && data.len() >= 32 {
         let ts = u32::from_be_bytes(data[20..24].try_into().ok()?);
-        let dur = u64::from_be_bytes(data[24..32].try_into().ok()?);
+        let raw = u64::from_be_bytes(data[24..32].try_into().ok()?);
+        let dur = if raw == u64::MAX { 0 } else { raw };
         Some((ts, dur))
     } else {
         None
@@ -328,7 +337,8 @@ fn parse_elst(data: &[u8], track: &mut ParsedTrack) {
             if off + 20 > data.len() {
                 break;
             }
-            let sd = u64::from_be_bytes(data[off..off + 8].try_into().unwrap()) as i64;
+            let sd = u64::from_be_bytes(data[off..off + 8].try_into().unwrap()).min(i64::MAX as u64)
+                as i64;
             let mt = i64::from_be_bytes(data[off + 8..off + 16].try_into().unwrap());
             off += 20;
             (sd, mt)
@@ -376,6 +386,10 @@ fn parse_mdia(data: &[u8], track: &mut ParsedTrack) {
             _ => {}
         }
     }
+    // Interpret `stsd` after the full `mdia` scan so box order (`minf` before `hdlr`) never loses metadata.
+    if let Some(stsd_bytes) = track.stsd_raw.take() {
+        parse_stsd(&stsd_bytes, track);
+    }
 }
 
 fn parse_mdhd(data: &[u8], track: &mut ParsedTrack) {
@@ -384,11 +398,13 @@ fn parse_mdhd(data: &[u8], track: &mut ParsedTrack) {
     };
     if version == 0 && data.len() >= 22 {
         track.timescale = u32::from_be_bytes(data[12..16].try_into().unwrap());
-        track.duration_ticks = u32::from_be_bytes(data[16..20].try_into().unwrap()) as u64;
+        let raw = u32::from_be_bytes(data[16..20].try_into().unwrap());
+        track.duration_ticks = if raw == u32::MAX { 0 } else { raw as u64 };
         track.language = decode_iso639_lang(u16::from_be_bytes(data[20..22].try_into().unwrap()));
     } else if version == 1 && data.len() >= 34 {
         track.timescale = u32::from_be_bytes(data[20..24].try_into().unwrap());
-        track.duration_ticks = u64::from_be_bytes(data[24..32].try_into().unwrap());
+        let raw = u64::from_be_bytes(data[24..32].try_into().unwrap());
+        track.duration_ticks = if raw == u64::MAX { 0 } else { raw };
         track.language = decode_iso639_lang(u16::from_be_bytes(data[32..34].try_into().unwrap()));
     }
 }
@@ -408,7 +424,7 @@ fn decode_iso639_lang(packed: u16) -> Option<String> {
 fn parse_stbl(data: &[u8], track: &mut ParsedTrack) {
     for (fourcc, payload) in iter_boxes(data) {
         match &fourcc {
-            b"stsd" => parse_stsd(payload, track),
+            b"stsd" => track.stsd_raw = Some(payload.to_vec()),
             b"stts" => parse_stts(payload, track),
             b"ctts" => parse_ctts(payload, track),
             b"stss" => parse_stss(payload, track),
@@ -438,11 +454,12 @@ fn parse_stsd(data: &[u8], track: &mut ParsedTrack) {
                 for (sub_cc, sub_payload) in iter_boxes(&entry_payload[78..]) {
                     if &sub_cc == b"colr"
                         && sub_payload.len() >= 10
-                        && &sub_payload[0..4] == b"nclx"
+                        && (&sub_payload[0..4] == b"nclx" || &sub_payload[0..4] == b"nclc")
                     {
                         let matrix = u16::from_be_bytes(sub_payload[8..10].try_into().unwrap());
                         track.color_space = Some(match matrix {
                             5 | 6 => ColorSpace::Bt601,
+                            9 | 10 => ColorSpace::Bt2020,
                             _ => ColorSpace::Bt709,
                         });
                     }
@@ -578,12 +595,13 @@ fn extract_keyframes(track: &ParsedTrack, movie_timescale: u32) -> Vec<Timestamp
     for target in target_indices {
         while stts_idx < track.stts.len() {
             let (count, delta) = track.stts[stts_idx];
-            let end_sample = stts_sample_start + count as u64;
+            let end_sample = stts_sample_start.saturating_add(count as u64);
             if target < end_sample {
                 break;
             }
             stts_sample_start = end_sample;
-            stts_dts_start = stts_dts_start.saturating_add((count as i64) * (delta as i64));
+            stts_dts_start =
+                stts_dts_start.saturating_add((count as i64).saturating_mul(delta as i64));
             stts_idx += 1;
         }
         if stts_idx >= track.stts.len() {
@@ -596,7 +614,7 @@ fn extract_keyframes(track: &ParsedTrack, movie_timescale: u32) -> Vec<Timestamp
         let ctts_offset = if !track.ctts.is_empty() {
             while ctts_idx < track.ctts.len() {
                 let (count, _) = track.ctts[ctts_idx];
-                let end_sample = ctts_sample_start + count as u64;
+                let end_sample = ctts_sample_start.saturating_add(count as u64);
                 if target < end_sample {
                     break;
                 }
@@ -617,11 +635,7 @@ fn extract_keyframes(track: &ParsedTrack, movie_timescale: u32) -> Vec<Timestamp
             raw_pts.saturating_sub(track.edit_media_time)
         } else {
             let base = *first_pts_ticks.get_or_insert(raw_pts);
-            if target == 0 && base > 0 {
-                0
-            } else {
-                raw_pts.saturating_sub(base.min(0))
-            }
+            raw_pts.saturating_sub(base)
         };
         let us = ticks_to_us(shifted.max(0), timescale)
             .0
@@ -646,6 +660,9 @@ fn estimate_fps(
         return (None, None);
     }
     let num = (avg_fps * 1000.0).round() as u32;
+    if num == 0 {
+        return (None, None);
+    }
     (Some(num), Some(1000))
 }
 
@@ -667,12 +684,12 @@ fn parse_chpl(data: &[u8], out: &mut Vec<(TimestampUs, String)>) {
         if data.len() < 9 {
             return;
         }
-        // v1: 1(ver) + 3(flags) + 1(reserved) + 4(entry_count) -> actually FFmpeg writes
-        // 4(ver+flags) + 4(unknown=0) + 1(count) in v1, or 4(ver+flags) + 1(count) in v0.
-        let c = data[8] as usize;
+        let c = u32::from_be_bytes(data[5..9].try_into().unwrap()) as usize;
         (c, 9usize)
-    } else {
+    } else if version == 0 {
         (data[4] as usize, 5usize)
+    } else {
+        return;
     };
 
     for i in 0..count {
@@ -703,7 +720,7 @@ fn finalize_mp4_chapters(
     mut raw: Vec<(TimestampUs, String)>,
     total_duration: TimestampUs,
 ) -> Vec<Chapter> {
-    if raw.is_empty() {
+    if raw.is_empty() || total_duration <= TimestampUs::ZERO {
         return Vec::new();
     }
     raw.sort_by_key(|(t, _)| *t);

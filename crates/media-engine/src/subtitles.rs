@@ -20,6 +20,30 @@ pub enum SubtitleExportMode {
     BurnIn,
 }
 
+struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn path(&self) -> &Path {
+        self.0.as_deref().expect("temp path present")
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 /// Extracts an embedded text subtitle stream (SubRip/ASS/WebVTT/mov_text) from any container
 /// into a `SubtitleTrack` via FFmpeg stdout pipe.
 pub async fn extract_embedded_subtitle(
@@ -47,15 +71,25 @@ pub async fn extract_embedded_subtitle(
     SubtitleTrack::parse_srt(&text).map_err(|e| MediaEngineError::Parse(e.to_string()))
 }
 
-/// Escapes a filesystem path for FFmpeg's `ass='<path>'` / `subtitles='<path>'` filtergraph syntax,
-/// handling Windows drive colons (`C:` -> `C\:`), backslashes, single quotes, and brackets.
+/// Escapes a filesystem path for FFmpeg's `ass=filename='<path>'` filtergraph syntax.
+/// Handles Windows drive colons (`C:` -> `C\:`), single quotes (`'` -> `'\\\''`),
+/// brackets, commas, semicolons, and platform path separators.
 pub fn escape_ffmpeg_filter_path(path: &Path) -> String {
-    let forward = path.to_string_lossy().replace('\\', "/");
-    let mut escaped = String::with_capacity(forward.len() + 16);
-    for ch in forward.chars() {
+    let raw = path.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    #[cfg(windows)]
+    let normalized = stripped.replace('\\', "/");
+    #[cfg(not(windows))]
+    let normalized = stripped.to_string();
+
+    let mut escaped = String::with_capacity(normalized.len() + 16);
+    for ch in normalized.chars() {
         match ch {
+            '\\' => escaped.push_str(r"\\"),
             ':' => escaped.push_str(r"\:"),
-            '\'' => escaped.push_str(r"\\\'"),
+            // Inside FFmpeg filtergraph `'...'` quoting (`av_get_token`), close the quote,
+            // emit an escaped literal quote, and reopen quoting so paths like `O'Brien` survive intact.
+            '\'' => escaped.push_str(r"'\\\''"),
             '[' => escaped.push_str(r"\["),
             ']' => escaped.push_str(r"\]"),
             ',' => escaped.push_str(r"\,"),
@@ -73,6 +107,17 @@ pub async fn apply_subtitle_to_clip(
     video_path: &Path,
     track: &SubtitleTrack,
     mode: SubtitleExportMode,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<Option<PathBuf>, MediaEngineError> {
+    apply_subtitle_to_clip_with_video_flag(tools, video_path, track, mode, true, cancel_rx).await
+}
+
+pub(crate) async fn apply_subtitle_to_clip_with_video_flag(
+    tools: &ToolPaths,
+    video_path: &Path,
+    track: &SubtitleTrack,
+    mode: SubtitleExportMode,
+    has_video: bool,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<Option<PathBuf>, MediaEngineError> {
     if track.is_empty() || mode == SubtitleExportMode::None {
@@ -95,6 +140,11 @@ pub async fn apply_subtitle_to_clip(
             Ok(None)
         }
         SubtitleExportMode::BurnIn => {
+            if !has_video {
+                return Err(MediaEngineError::InvalidExport(
+                    "cannot burn subtitles into an output with no video stream".into(),
+                ));
+            }
             burn_in_subtitle(tools, video_path, track, cancel_rx).await?;
             Ok(None)
         }
@@ -121,47 +171,60 @@ async fn soft_mux_subtitle(
     let (sub_fmt, sub_codec) = match ext.as_str() {
         "mp4" | "mov" | "m4v" => (SubtitleFormat::Srt, "mov_text"),
         "webm" => (SubtitleFormat::Vtt, "webvtt"),
-        _ => (SubtitleFormat::Srt, "srt"),
+        "mkv" | "mks" => {
+            if track.format == SubtitleFormat::Ass {
+                (SubtitleFormat::Ass, "ass")
+            } else {
+                (SubtitleFormat::Srt, "srt")
+            }
+        }
+        other => {
+            return Err(MediaEngineError::InvalidExport(format!(
+                "container `.{other}` does not support lossless subtitle Soft-Mux (use .mkv, .mp4, .mov, .webm, or Sidecar export)"
+            )));
+        }
     };
 
-    let tmp_sub = parent.join(format!(
+    let tmp_sub_guard = TempFileGuard::new(parent.join(format!(
         ".snipmux_sub_{}_{uid}.{}",
         std::process::id(),
         sub_fmt.extension()
-    ));
-    let tmp_out = parent.join(format!(".snipmux_mux_{}_{uid}.{ext}", std::process::id()));
+    )));
+    let mut tmp_out_guard =
+        TempFileGuard::new(parent.join(format!(".snipmux_mux_{}_{uid}.{ext}", std::process::id())));
 
-    tokio::fs::write(&tmp_sub, track.serialize(sub_fmt).as_bytes()).await?;
+    tokio::fs::write(tmp_sub_guard.path(), track.serialize(sub_fmt).as_bytes()).await?;
 
     let mut cmd = configure_command(&tools.ffmpeg);
     cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
         .arg(video_path)
         .arg("-i")
-        .arg(&tmp_sub)
+        .arg(tmp_sub_guard.path())
         .args([
-            "-map", "0:v?", "-map", "0:a?", "-map", "1:0", "-c:v", "copy", "-c:a", "copy", "-c:s",
-            sub_codec,
+            "-map", "0:v?", "-map", "0:a?", "-map", "0:s?", "-map", "1:0", "-c:v", "copy", "-c:a",
+            "copy", "-c:s", sub_codec,
         ]);
+    if let Some(ref lang) = track.language
+        && !lang.trim().is_empty()
+    {
+        cmd.args(["-metadata:s:s:0", &format!("language={}", lang.trim())]);
+    }
+    if let Some(ref title) = track.title
+        && !title.trim().is_empty()
+    {
+        cmd.args(["-metadata:s:s:0", &format!("title={}", title.trim())]);
+    }
     if matches!(ext.as_str(), "mp4" | "mov" | "m4v") {
         cmd.args(["-movflags", "+faststart"]);
     }
-    cmd.arg(&tmp_out)
+    cmd.arg(tmp_out_guard.path())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
 
-    let res = run_cancellable(cmd, cancel_rx).await;
-    let _ = tokio::fs::remove_file(&tmp_sub).await;
-
-    match res {
-        Ok(()) => {
-            replace_file(&tmp_out, video_path).await?;
-            Ok(())
-        }
-        Err(e) => {
-            let _ = tokio::fs::remove_file(&tmp_out).await;
-            Err(e)
-        }
-    }
+    run_cancellable(cmd, cancel_rx).await?;
+    replace_file(tmp_out_guard.path(), video_path).await?;
+    tmp_out_guard.disarm();
+    Ok(())
 }
 
 async fn burn_in_subtitle(
@@ -181,49 +244,66 @@ async fn burn_in_subtitle(
         .unwrap_or("mp4")
         .to_ascii_lowercase();
 
-    // Place temporary ASS file in `std::env::temp_dir()` with a clean ASCII name so FFmpeg libass
-    // avoids exotic filename quirks, while ALSO testing full filter-path escaping on Windows drive colons.
-    let tmp_ass =
-        std::env::temp_dir().join(format!("snipmux_burn_{}_{uid}.ass", std::process::id()));
-    let tmp_out = parent.join(format!(".snipmux_burn_{}_{uid}.{ext}", std::process::id()));
+    let tmp_ass_guard = TempFileGuard::new(
+        std::env::temp_dir().join(format!("snipmux_burn_{}_{uid}.ass", std::process::id())),
+    );
+    let mut tmp_out_guard = TempFileGuard::new(
+        parent.join(format!(".snipmux_burn_{}_{uid}.{ext}", std::process::id())),
+    );
 
-    tokio::fs::write(&tmp_ass, track.to_ass().as_bytes()).await?;
-    let escaped = escape_ffmpeg_filter_path(&tmp_ass);
-    let vf = format!("ass='{escaped}'");
+    tokio::fs::write(tmp_ass_guard.path(), track.to_ass().as_bytes()).await?;
+    let escaped = escape_ffmpeg_filter_path(tmp_ass_guard.path());
+    let vf = format!("ass=filename='{escaped}'");
 
     let mut cmd = configure_command(&tools.ffmpeg);
     cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
         .arg(video_path)
-        .args([
-            "-vf", &vf, "-c:v", "libx264", "-crf", "18", "-preset", "fast", "-pix_fmt", "yuv420p",
-            "-c:a", "copy",
+        .args(["-map", "0:v:0", "-map", "0:a?", "-sn", "-vf", &vf]);
+
+    if ext == "webm" {
+        cmd.args([
+            "-c:v",
+            "libvpx-vp9",
+            "-crf",
+            "24",
+            "-b:v",
+            "0",
+            "-deadline",
+            "good",
+            "-cpu-used",
+            "4",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "copy",
         ]);
+    } else {
+        cmd.args([
+            "-c:v", "libx264", "-crf", "18", "-preset", "fast", "-pix_fmt", "yuv420p", "-c:a",
+            "copy",
+        ]);
+    }
+
     if matches!(ext.as_str(), "mp4" | "mov" | "m4v") {
         cmd.args(["-movflags", "+faststart"]);
     }
-    cmd.arg(&tmp_out)
+    cmd.arg(tmp_out_guard.path())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
 
-    let res = run_cancellable(cmd, cancel_rx).await;
-    let _ = tokio::fs::remove_file(&tmp_ass).await;
-
-    match res {
-        Ok(()) => {
-            replace_file(&tmp_out, video_path).await?;
-            Ok(())
-        }
-        Err(e) => {
-            let _ = tokio::fs::remove_file(&tmp_out).await;
-            Err(e)
-        }
-    }
+    run_cancellable(cmd, cancel_rx).await?;
+    replace_file(tmp_out_guard.path(), video_path).await?;
+    tmp_out_guard.disarm();
+    Ok(())
 }
 
 async fn run_cancellable(
     mut cmd: tokio::process::Command,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), MediaEngineError> {
+    if *cancel_rx.borrow() {
+        return Err(MediaEngineError::Cancelled);
+    }
     let mut child = cmd.spawn()?;
     let mut stderr = child.stderr.take();
     let stderr_task = tokio::spawn(async move {
@@ -235,16 +315,23 @@ async fn run_cancellable(
         s
     });
 
-    let status = tokio::select! {
-        changed = cancel_rx.changed() => {
-            if changed.is_ok() && *cancel_rx.borrow() {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Err(MediaEngineError::Cancelled);
+    let mut cancel_open = true;
+    let status = loop {
+        tokio::select! {
+            biased;
+            changed = cancel_rx.changed(), if cancel_open => {
+                match changed {
+                    Ok(()) if *cancel_rx.borrow() => {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        return Err(MediaEngineError::Cancelled);
+                    }
+                    Ok(()) => {}
+                    Err(_) => cancel_open = false,
+                }
             }
-            child.wait().await?
+            st = child.wait() => break st?,
         }
-        st = child.wait() => st?
     };
 
     let err_msg = stderr_task.await.unwrap_or_default();
@@ -257,14 +344,28 @@ async fn run_cancellable(
     Ok(())
 }
 
-async fn replace_file(src: &Path, dst: &Path) -> Result<(), MediaEngineError> {
+/// Safely replaces `dst` with `src` without losing `dst` if Windows locks prevent direct overwrite.
+pub(crate) async fn replace_file(src: &Path, dst: &Path) -> Result<(), MediaEngineError> {
     if tokio::fs::rename(src, dst).await.is_ok() {
         return Ok(());
     }
-    // Windows does not overwrite existing files with `rename` across certain filesystems.
-    let _ = tokio::fs::remove_file(dst).await;
-    tokio::fs::rename(src, dst).await?;
-    Ok(())
+    let uid = SUB_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+    let backup = dst.with_extension(format!("snipmux_bak_{uid}"));
+    let moved_backup = tokio::fs::rename(dst, &backup).await.is_ok();
+    match tokio::fs::rename(src, dst).await {
+        Ok(()) => {
+            if moved_backup {
+                let _ = tokio::fs::remove_file(&backup).await;
+            }
+            Ok(())
+        }
+        Err(err) => {
+            if moved_backup {
+                let _ = tokio::fs::rename(&backup, dst).await;
+            }
+            Err(MediaEngineError::Io(err))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -273,10 +374,21 @@ mod tests {
 
     #[test]
     fn test_escape_ffmpeg_filter_path_windows_and_specials() {
-        let p = Path::new(r"C:\Users\O'Brien\[test]\sub,1;2.ass");
-        assert_eq!(
-            escape_ffmpeg_filter_path(p),
-            r"C\:/Users/O\\\'Brien/\[test\]/sub\,1\;2.ass"
-        );
+        #[cfg(windows)]
+        {
+            let p = Path::new(r"C:\Users\O'Brien\[test]\sub,1;2.ass");
+            assert_eq!(
+                escape_ffmpeg_filter_path(p),
+                r"C\:/Users/O'\\\''Brien/\[test\]/sub\,1\;2.ass"
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            let p = Path::new("/tmp/O'Brien/[test]/sub,1;2.ass");
+            assert_eq!(
+                escape_ffmpeg_filter_path(p),
+                r"/tmp/O'\\\''Brien/\[test\]/sub\,1\;2.ass"
+            );
+        }
     }
 }

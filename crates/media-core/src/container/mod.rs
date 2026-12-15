@@ -26,10 +26,22 @@ pub fn probe_fast(path: &Path) -> Result<Option<MediaInfo>, ContainerError> {
     let mut reader = BufReader::new(file);
 
     let mut magic = [0u8; 12];
-    let n = reader.read(&mut magic)?;
+    let mut n = 0usize;
+    while n < magic.len() {
+        let read = reader.read(&mut magic[n..])?;
+        if read == 0 {
+            break;
+        }
+        n += read;
+    }
     reader.seek(SeekFrom::Start(0))?;
 
-    let mut info = if n >= 8 && &magic[4..8] == b"ftyp" {
+    let is_mp4_like = n >= 8
+        && matches!(
+            &magic[4..8],
+            b"ftyp" | b"moov" | b"mdat" | b"free" | b"wide" | b"skip"
+        );
+    let mut info = if is_mp4_like {
         mp4::parse_mp4(&mut reader, path, file_size)?
     } else if n >= 4 && magic[0..4] == [0x1A, 0x45, 0xDF, 0xA3] {
         mkv::parse_mkv(&mut reader, path, file_size)?

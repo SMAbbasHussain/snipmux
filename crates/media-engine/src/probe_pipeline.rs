@@ -1,7 +1,7 @@
 use crate::MediaEngineError;
 use crate::discovery::ToolPaths;
 use crate::ffprobe::probe_with_ffprobe;
-use media_core::{MediaInfo, probe_fast};
+use media_core::{ContainerError, MediaInfo, probe_fast};
 use std::path::Path;
 
 /// Hybrid instant media prober:
@@ -15,7 +15,15 @@ pub async fn probe_media(tools: &ToolPaths, path: &Path) -> Result<MediaInfo, Me
         .map_err(|e| MediaEngineError::Internal(format!("probe task panicked: {e}")))?;
 
     match fast_result {
-        Ok(Some(info)) if info.duration.0 > 0 => Ok(info),
+        Ok(Some(info))
+            if info.duration.0 > 0
+                && (info.primary_video_track().is_none() || !info.keyframes.is_empty()) =>
+        {
+            Ok(info)
+        }
+        Err(ContainerError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            Err(MediaEngineError::Io(err))
+        }
         Ok(_) | Err(_) => probe_with_ffprobe(tools, path).await,
     }
 }

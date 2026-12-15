@@ -113,10 +113,19 @@ impl PeakPyramid {
     }
 
     fn samples_per_l0_bucket(&self) -> usize {
-        ((self.sample_rate as usize * LEVEL0_BUCKET_US as usize) / 1_000_000).max(1)
+        (((self.sample_rate as u64).saturating_mul(LEVEL0_BUCKET_US as u64)) / 1_000_000).max(1)
+            as usize
+    }
+
+    /// Exact duration of a Level-0 bucket in microseconds (avoids drift on non-multiple-of-100 Hz rates).
+    pub fn level0_bucket_us(&self) -> f64 {
+        (self.samples_per_l0_bucket() as f64 * 1_000_000.0) / self.sample_rate as f64
     }
 
     pub fn push_pcm_chunk(&mut self, samples: &[f32]) {
+        if self.finished {
+            return;
+        }
         let bucket_samples = self.samples_per_l0_bucket();
         for &raw in samples {
             let s = if raw.is_finite() {
@@ -192,18 +201,18 @@ impl PeakPyramid {
     /// Queries exactly `target_columns` min/max peak buckets covering `range`.
     /// Picks the optimal mipmap LOD automatically so zooming from hours to milliseconds is O(columns).
     pub fn query_peaks(&self, range: TimeRange, target_columns: usize) -> Vec<PeakBucket> {
-        if target_columns == 0 || self.levels[0].is_empty() {
+        if target_columns == 0 || self.levels[0].is_empty() || range.end <= range.start {
             return vec![PeakBucket::SILENT; target_columns];
         }
-        let span_us = range.duration().0.max(1);
+        let span_us = range.duration().0;
         let us_per_col = span_us as f64 / target_columns as f64;
 
         // Pick coarsest LOD whose bucket duration fits inside one output column.
         let mut chosen_level = 0usize;
-        let mut bucket_us = LEVEL0_BUCKET_US;
+        let mut bucket_us = self.level0_bucket_us();
         for (lvl, buckets) in self.levels.iter().enumerate().skip(1) {
-            let next_us = bucket_us * LOD_FACTOR as i64;
-            if (next_us as f64) <= us_per_col && !buckets.is_empty() {
+            let next_us = bucket_us * LOD_FACTOR as f64;
+            if next_us <= us_per_col && !buckets.is_empty() {
                 chosen_level = lvl;
                 bucket_us = next_us;
             } else {
@@ -217,8 +226,13 @@ impl PeakPyramid {
             let t0 = range.start.0 as f64 + col as f64 * us_per_col;
             let t1 = range.start.0 as f64 + (col + 1) as f64 * us_per_col;
 
-            let idx0 = ((t0 / bucket_us as f64).floor() as isize).max(0) as usize;
-            let idx1 = ((t1 / bucket_us as f64).ceil() as isize).max(0) as usize;
+            let raw_idx1 = (t1 / bucket_us).ceil();
+            if raw_idx1 <= 0.0 {
+                out.push(PeakBucket::SILENT);
+                continue;
+            }
+            let idx0 = ((t0 / bucket_us).floor() as isize).max(0) as usize;
+            let idx1 = (raw_idx1 as isize).max(0) as usize;
 
             if idx0 >= data.len() {
                 out.push(PeakBucket::SILENT);

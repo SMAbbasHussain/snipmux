@@ -64,7 +64,18 @@ impl TimestampUs {
     }
 
     pub fn clamp(self, min: Self, max: Self) -> Self {
-        Self(self.0.clamp(min.0, max.0))
+        let lo = min.0.min(max.0);
+        let hi = min.0.max(max.0);
+        Self(self.0.clamp(lo, hi))
+    }
+
+    /// Converts an unsigned container tick count and timescale to microseconds without signed wraparound.
+    pub fn from_u64_ticks(ticks: u64, timescale: u32) -> Self {
+        if timescale == 0 {
+            return Self::ZERO;
+        }
+        let us = (ticks as u128).saturating_mul(US_PER_SEC as u128) / (timescale as u128);
+        Self(us.min(i64::MAX as u128) as i64)
     }
 
     /// Normalize a raw container/stream PTS against the media's `start_time`
@@ -127,10 +138,10 @@ impl TimestampUs {
 
         let (hours, mins, sec_part) = match parts.as_slice() {
             [s] => (0i64, 0i64, *s),
-            [m, s] => (0i64, parse_u64_component(m, trimmed)? as i64, *s),
+            [m, s] => (0i64, parse_i64_component(m, trimmed)?, *s),
             [h, m, s] => (
-                parse_u64_component(h, trimmed)? as i64,
-                parse_u64_component(m, trimmed)? as i64,
+                parse_i64_component(h, trimmed)?,
+                parse_i64_component(m, trimmed)?,
                 *s,
             ),
             _ => unreachable!(),
@@ -140,7 +151,7 @@ impl TimestampUs {
             Some((w, f)) => (w, Some(f)),
             None => (sec_part, None),
         };
-        let whole_secs = parse_u64_component(whole_sec_str, trimmed)? as i64;
+        let whole_secs = parse_i64_component(whole_sec_str, trimmed)?;
         let frac_us = match frac_str {
             None | Some("") => 0i64,
             Some(f) => {
@@ -171,11 +182,11 @@ impl TimestampUs {
     }
 }
 
-fn parse_u64_component(part: &str, full: &str) -> Result<u64, TimeParseError> {
+fn parse_i64_component(part: &str, full: &str) -> Result<i64, TimeParseError> {
     if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
         return Err(TimeParseError::InvalidFormat(full.to_string()));
     }
-    part.parse::<u64>()
+    part.parse::<i64>()
         .map_err(|_| TimeParseError::OutOfRange(full.to_string()))
 }
 
@@ -245,6 +256,12 @@ mod tests {
 
         assert!(TimestampUs::parse_hms_ms("").is_err());
         assert!(TimestampUs::parse_hms_ms("bad:time").is_err());
+        assert!(TimestampUs::parse_hms_ms("18446744073709551615").is_err());
+        assert!(TimestampUs::parse_hms_ms("18446744073709551615:60:00").is_err());
+        assert_eq!(
+            TimestampUs::from_u64_ticks(u64::MAX, 1_000),
+            TimestampUs(i64::MAX)
+        );
     }
 
     #[test]

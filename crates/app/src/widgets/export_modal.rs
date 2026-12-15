@@ -1,5 +1,5 @@
 use crate::theme;
-use iced::widget::{button, column, container, progress_bar, row, text};
+use iced::widget::{button, column, container, opaque, progress_bar, row, scrollable, text};
 use iced::{Alignment, Element, Font, Length};
 use media_core::{CutMode, EffectiveSegment, SubtitleFormat, TimestampUs};
 use media_engine::{ExportMode, ExportProgress, SubtitleExportMode};
@@ -22,6 +22,7 @@ pub enum ExportModalAction {
 pub enum ExportPhase {
     Ready,
     Running(ExportProgress),
+    Cancelling,
     Done(Vec<PathBuf>),
     Failed(String),
 }
@@ -32,6 +33,7 @@ pub fn view<'a, Message: Clone + 'a>(
     cut_mode: CutMode,
     smart_reencode_edges: usize,
     stream_count: usize,
+    has_video_stream: bool,
     mode: ExportMode,
     container_ext: &str,
     has_subtitles: bool,
@@ -42,28 +44,37 @@ pub fn view<'a, Message: Clone + 'a>(
     let total_us: i64 = segments.iter().map(|s| s.effective_duration().0).sum();
     let has_keyframe_warning =
         cut_mode != CutMode::SmartCut && segments.iter().any(|s| s.requires_keyframe_warning);
-    let is_running = matches!(phase, ExportPhase::Running(_));
+    let is_running = matches!(phase, ExportPhase::Running(_) | ExportPhase::Cancelling);
+    let is_burn_in = has_subtitles && subtitle_mode == SubtitleExportMode::BurnIn;
 
-    let (title_label, badge_text, badge_color) = match cut_mode {
-        CutMode::SmartCut if smart_reencode_edges > 0 => (
-            "Smart Cut Export",
-            format!("SMART CUT · {smart_reencode_edges} PARTIAL GOP"),
+    let (title_label, badge_text, badge_color) = if is_burn_in {
+        (
+            "Burn-In Subtitle Export",
+            "VIDEO RE-ENCODE · AUDIO COPY".to_string(),
             theme::ACCENT_BLUE,
-        ),
-        CutMode::SmartCut => (
-            "Smart Cut Export",
-            "100% STREAM COPY (ALIGNED)".to_string(),
-            theme::ACCENT_CYAN,
-        ),
-        CutMode::KeyframeSnap(_) => (
-            "Lossless Export (-c copy)",
-            "ZERO RE-ENCODE".to_string(),
-            theme::ACCENT_CYAN,
-        ),
+        )
+    } else {
+        match cut_mode {
+            CutMode::SmartCut if smart_reencode_edges > 0 => (
+                "Smart Cut Export",
+                format!("SMART CUT · {smart_reencode_edges} PARTIAL GOP"),
+                theme::ACCENT_BLUE,
+            ),
+            CutMode::SmartCut => (
+                "Smart Cut Export",
+                "100% STREAM COPY (ALIGNED)".to_string(),
+                theme::ACCENT_CYAN,
+            ),
+            CutMode::KeyframeSnap(_) => (
+                "Lossless Export (-c copy)",
+                "ZERO RE-ENCODE".to_string(),
+                theme::ACCENT_CYAN,
+            ),
+        }
     };
 
     let title_row = row![
-        text(title_label).size(18).color(theme::TEXT_PRIMARY),
+        text(title_label).size(17).color(theme::TEXT_PRIMARY),
         container(text(badge_text).size(10).font(Font::MONOSPACE))
             .padding([3, 7])
             .style(theme::pill_badge(badge_color)),
@@ -77,20 +88,20 @@ pub fn view<'a, Message: Clone + 'a>(
         TimestampUs(total_us).format_hms_ms(),
         stream_count
     ))
-    .size(12.5)
+    .size(12)
     .font(Font::MONOSPACE)
     .color(theme::TEXT_MUTED);
 
-    let mut body = column![title_row, summary].spacing(12);
+    let mut body = column![title_row, summary].spacing(10);
 
     if has_keyframe_warning {
         body = body.push(
             container(
-                text("Warning: One or more segments start between keyframes (Exact mode). Stream copy may freeze briefly until the next IDR keyframe. Switch to Previous Keyframe snap for instant clean playback.")
-                    .size(11.5)
+                text("Warning: One or more segments start between keyframes (Exact mode). Stream copy may freeze briefly until the next IDR keyframe. Switch to Previous Keyframe snap or Smart Cut for instant clean playback.")
+                    .size(11.0)
                     .color(theme::ACCENT_AMBER),
             )
-            .padding(10)
+            .padding(8)
             .width(Length::Fill)
             .style(theme::pill_badge(theme::ACCENT_AMBER)),
         );
@@ -99,14 +110,14 @@ pub fn view<'a, Message: Clone + 'a>(
     // Export mode toggle
     let mode_row = row![
         text("Multi-segment:").size(12).color(theme::TEXT_MUTED),
-        button(text("Merge into 1 file").size(12))
-            .padding([6, 12])
+        button(text("Merge into 1 file").size(11.5))
+            .padding([5, 11])
             .style(theme::active_pill_button(mode == ExportMode::Merge))
             .on_press_maybe(
                 (!is_running).then(|| on_action(ExportModalAction::SetMode(ExportMode::Merge)))
             ),
-        button(text("Separate clips").size(12))
-            .padding([6, 12])
+        button(text("Separate clips").size(11.5))
+            .padding([5, 11])
             .style(theme::active_pill_button(mode == ExportMode::Separate))
             .on_press_maybe(
                 (!is_running).then(|| on_action(ExportModalAction::SetMode(ExportMode::Separate)))
@@ -122,8 +133,8 @@ pub fn view<'a, Message: Clone + 'a>(
     for &ext in CONTAINERS {
         let ext_owned = ext.to_string();
         container_row = container_row.push(
-            button(text(format!(".{ext}")).size(12).font(Font::MONOSPACE))
-                .padding([5, 11])
+            button(text(format!(".{ext}")).size(11.5).font(Font::MONOSPACE))
+                .padding([5, 10])
                 .style(theme::active_pill_button(container_ext == ext))
                 .on_press_maybe(
                     (!is_running).then(|| on_action(ExportModalAction::SetContainer(ext_owned))),
@@ -134,23 +145,32 @@ pub fn view<'a, Message: Clone + 'a>(
     body = body.push(mode_row).push(container_row);
 
     if has_subtitles {
-        let sub_options: &[(&str, SubtitleExportMode)] = &[
-            ("Off", SubtitleExportMode::None),
-            (".srt", SubtitleExportMode::Sidecar(SubtitleFormat::Srt)),
-            (".vtt", SubtitleExportMode::Sidecar(SubtitleFormat::Vtt)),
-            ("Soft-Mux", SubtitleExportMode::SoftMux),
-            ("Burn-In", SubtitleExportMode::BurnIn),
+        let sub_options: &[(&str, SubtitleExportMode, bool)] = &[
+            ("Off", SubtitleExportMode::None, true),
+            (
+                ".srt",
+                SubtitleExportMode::Sidecar(SubtitleFormat::Srt),
+                true,
+            ),
+            (
+                ".vtt",
+                SubtitleExportMode::Sidecar(SubtitleFormat::Vtt),
+                true,
+            ),
+            ("Soft-Mux", SubtitleExportMode::SoftMux, true),
+            ("Burn-In", SubtitleExportMode::BurnIn, has_video_stream),
         ];
         let mut sub_row = row![text("Subtitles:").size(12).color(theme::TEXT_MUTED)]
             .spacing(6)
             .align_y(Alignment::Center);
-        for &(label, opt) in sub_options {
+        for &(label, opt, enabled) in sub_options {
             sub_row = sub_row.push(
-                button(text(label).size(11.5).font(Font::MONOSPACE))
+                button(text(label).size(11.0).font(Font::MONOSPACE))
                     .padding([5, 9])
                     .style(theme::active_pill_button(subtitle_mode == opt))
                     .on_press_maybe(
-                        (!is_running).then(|| on_action(ExportModalAction::SetSubtitleExport(opt))),
+                        (!is_running && enabled)
+                            .then(|| on_action(ExportModalAction::SetSubtitleExport(opt))),
                     ),
             );
         }
@@ -187,23 +207,34 @@ pub fn view<'a, Message: Clone + 'a>(
                 .spacing(6),
             );
         }
+        ExportPhase::Cancelling => {
+            body = body.push(
+                container(
+                    text("Cancelling export and cleaning up temporary files...")
+                        .size(12)
+                        .color(theme::ACCENT_AMBER),
+                )
+                .padding(8)
+                .width(Length::Fill)
+                .style(theme::pill_badge(theme::ACCENT_AMBER)),
+            );
+        }
         ExportPhase::Done(paths) => {
             let first = paths.first().cloned();
-            let label = if paths.len() == 1 {
-                format!("Saved: {}", paths[0].display())
-            } else {
-                format!(
+            let label = match paths.as_slice() {
+                [] => "Export completed.".to_string(),
+                [single] => format!("Saved: {}", single.display()),
+                [head, ..] => format!(
                     "Saved {} files to {}",
                     paths.len(),
-                    paths[0]
-                        .parent()
+                    head.parent()
                         .map(|p| p.display().to_string())
                         .unwrap_or_default()
-                )
+                ),
             };
             let mut done_col = column![
                 text(label)
-                    .size(12)
+                    .size(11.5)
                     .font(Font::MONOSPACE)
                     .color(theme::ACCENT_CYAN),
             ]
@@ -212,7 +243,7 @@ pub fn view<'a, Message: Clone + 'a>(
                 && let Some(dir) = p.parent()
             {
                 done_col = done_col.push(
-                    button(text("Open Output Folder").size(12))
+                    button(text("Open Output Folder").size(11.5))
                         .padding([6, 12])
                         .style(theme::secondary_button)
                         .on_press(on_action(ExportModalAction::OpenOutputFolder(
@@ -231,7 +262,7 @@ pub fn view<'a, Message: Clone + 'a>(
             body = body.push(
                 container(
                     text(format!("Export failed: {err}"))
-                        .size(12)
+                        .size(11.5)
                         .color(theme::ACCENT_CORAL),
                 )
                 .padding(10)
@@ -241,39 +272,49 @@ pub fn view<'a, Message: Clone + 'a>(
         }
     }
 
-    let footer = if is_running {
-        row![
-            button(text("Cancel Export").size(12.5))
+    let footer = match phase {
+        ExportPhase::Running(_) => row![
+            button(text("Cancel Export").size(12))
                 .padding([8, 16])
                 .style(theme::danger_button)
                 .on_press(on_action(ExportModalAction::CancelExport)),
         ]
-        .spacing(10)
-    } else {
-        let can_start = !segments.is_empty() && stream_count > 0;
-        row![
-            button(text("Close").size(12.5))
+        .spacing(10),
+        ExportPhase::Cancelling => row![
+            button(text("Cancelling...").size(12))
                 .padding([8, 16])
-                .style(theme::secondary_button)
-                .on_press(on_action(ExportModalAction::Close)),
-            button(text("Choose Output & Export").size(12.5))
-                .padding([8, 18])
-                .style(theme::primary_button)
-                .on_press_maybe(can_start.then(|| on_action(ExportModalAction::StartExport))),
+                .style(theme::danger_button),
         ]
-        .spacing(10)
+        .spacing(10),
+        _ => {
+            let can_start = !segments.is_empty() && stream_count > 0;
+            row![
+                button(text("Close").size(12))
+                    .padding([8, 16])
+                    .style(theme::secondary_button)
+                    .on_press(on_action(ExportModalAction::Close)),
+                button(text("Choose Output & Export").size(12))
+                    .padding([8, 18])
+                    .style(theme::primary_button)
+                    .on_press_maybe(can_start.then(|| on_action(ExportModalAction::StartExport))),
+            ]
+            .spacing(10)
+        }
     };
 
-    let card = container(column![body, footer].spacing(18))
-        .padding(22)
-        .width(540)
+    let scrollable_body = container(scrollable(body).height(Length::Shrink)).max_height(360);
+
+    let card = container(column![scrollable_body, footer].spacing(14))
+        .padding(20)
+        .width(530)
         .style(theme::modal_card);
 
-    container(card)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .center_x(Length::Fill)
-        .center_y(Length::Fill)
-        .style(theme::modal_backdrop)
-        .into()
+    opaque(
+        container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .style(theme::modal_backdrop),
+    )
 }

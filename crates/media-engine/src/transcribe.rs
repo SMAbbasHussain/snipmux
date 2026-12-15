@@ -1,13 +1,22 @@
 use crate::MediaEngineError;
-use crate::discovery::{ToolPaths, configure_command};
+use crate::discovery::{ToolPaths, configure_command, is_executable_file};
 use media_core::SubtitleTrack;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::sync::{mpsc, watch};
 
 static TRANSCRIBE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WhisperModelPreset {
@@ -127,23 +136,24 @@ pub fn discover_local_models() -> Vec<(Option<WhisperModelPreset>, PathBuf)> {
 }
 
 /// Locates an external `whisper-cli` (`whisper.cpp`) binary if installed.
+/// Avoids matching generic Python `openai-whisper`'s `whisper` CLI which has incompatible flags.
 pub fn discover_whisper_cli(override_path: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = override_path
-        && p.is_file()
+        && is_executable_file(p)
     {
         return Some(p.to_path_buf());
     }
     if let Ok(env_p) = std::env::var("SNIPMUX_WHISPER_CLI") {
         let p = PathBuf::from(env_p);
-        if p.is_file() {
+        if is_executable_file(&p) {
             return Some(p);
         }
     }
 
     let names: &[&str] = if cfg!(windows) {
-        &["whisper-cli.exe", "whisper-cpp.exe", "whisper.exe"]
+        &["whisper-cli.exe", "whisper-cpp.exe"]
     } else {
-        &["whisper-cli", "whisper-cpp", "whisper"]
+        &["whisper-cli", "whisper-cpp"]
     };
 
     if let Ok(exe) = std::env::current_exe()
@@ -151,17 +161,18 @@ pub fn discover_whisper_cli(override_path: Option<&Path>) -> Option<PathBuf> {
     {
         for name in names {
             let cand = dir.join(name);
-            if cand.is_file() {
+            if is_executable_file(&cand) {
                 return Some(cand);
             }
         }
     }
 
     if let Some(path_os) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_os) {
-            for name in names {
+        let dirs: Vec<PathBuf> = std::env::split_paths(&path_os).collect();
+        for name in names {
+            for dir in &dirs {
                 let cand = dir.join(name);
-                if cand.is_file() {
+                if is_executable_file(&cand) {
                     return Some(cand);
                 }
             }
@@ -188,6 +199,8 @@ pub async fn extract_whisper_wav_16k(
         .args([
             "-map",
             &format!("0:{audio_stream_idx}"),
+            "-map_metadata",
+            "-1",
             "-vn",
             "-sn",
             "-dn",
@@ -203,22 +216,44 @@ pub async fn extract_whisper_wav_16k(
         .stderr(Stdio::piped());
 
     let mut child = cmd.spawn()?;
-    let status = tokio::select! {
-        changed = cancel_rx.changed() => {
-            if changed.is_ok() && *cancel_rx.borrow() {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Err(MediaEngineError::Cancelled);
-            }
-            child.wait().await?
+    let mut stderr = child.stderr.take();
+    let stderr_task = tokio::spawn(async move {
+        let mut s = String::new();
+        if let Some(ref mut err) = stderr {
+            let _ = err.read_to_string(&mut s).await;
         }
-        st = child.wait() => st?
+        s
+    });
+
+    let mut cancel_open = true;
+    let status = loop {
+        tokio::select! {
+            biased;
+            changed = cancel_rx.changed(), if cancel_open => {
+                match changed {
+                    Ok(()) if *cancel_rx.borrow() => {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        return Err(MediaEngineError::Cancelled);
+                    }
+                    Ok(()) => {}
+                    Err(_) => cancel_open = false,
+                }
+            }
+            st = child.wait() => break st?,
+        }
     };
 
+    let stderr_msg = stderr_task.await.unwrap_or_default();
     if !status.success() {
+        let detail = if stderr_msg.trim().is_empty() {
+            "failed to extract 16 kHz mono WAV audio for Whisper".to_string()
+        } else {
+            stderr_msg.trim().to_string()
+        };
         return Err(MediaEngineError::ProcessFailed {
             tool: "ffmpeg",
-            message: "failed to extract 16 kHz mono WAV audio for Whisper".into(),
+            message: detail,
         });
     }
     Ok(())
@@ -240,10 +275,27 @@ pub async fn run_whisper_transcription(
         )));
     }
 
+    // Verify a Whisper engine is available BEFORE extracting the 16 kHz WAV file!
+    let use_in_process = cfg!(feature = "whisper") && req.whisper_cli_override.is_none();
+    let cli_path_opt = if use_in_process {
+        None
+    } else {
+        match discover_whisper_cli(req.whisper_cli_override.as_deref()) {
+            Some(p) => Some(p),
+            None => {
+                return Err(MediaEngineError::InvalidExport(format!(
+                    "No Whisper engine available. Either place `whisper-cli` (from whisper.cpp) on PATH or next to SnipMux (or set SNIPMUX_WHISPER_CLI), or compile SnipMux with `--features whisper-vulkan`. Models folder: {}",
+                    default_models_dir().display()
+                )));
+            }
+        }
+    };
+
     let uid = TRANSCRIBE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let temp_dir =
         std::env::temp_dir().join(format!("snipmux_whisper_{}_{uid}", std::process::id()));
     tokio::fs::create_dir_all(&temp_dir).await?;
+    let _temp_guard = TempDirGuard(temp_dir.clone());
     let wav_path = temp_dir.join("audio_16k.wav");
 
     let _ = progress_tx.send(TranscribeProgress {
@@ -251,107 +303,150 @@ pub async fn run_whisper_transcription(
         status: "Extracting 16 kHz mono audio...".into(),
     });
 
-    let result = async {
-        extract_whisper_wav_16k(tools, &req.input, req.audio_stream_idx, &wav_path, &mut cancel_rx)
-            .await?;
+    extract_whisper_wav_16k(
+        tools,
+        &req.input,
+        req.audio_stream_idx,
+        &wav_path,
+        &mut cancel_rx,
+    )
+    .await?;
 
-        #[cfg(feature = "whisper")]
-        {
-            if req.whisper_cli_override.is_none() {
-                return run_in_process_whisper_rs(&wav_path, &req, &progress_tx).await;
-            }
-        }
+    #[cfg(feature = "whisper")]
+    if use_in_process {
+        return run_in_process_whisper_rs(&wav_path, &req, &progress_tx).await;
+    }
 
-        let Some(cli_path) = discover_whisper_cli(req.whisper_cli_override.as_deref()) else {
-            return Err(MediaEngineError::InvalidExport(format!(
-                "No Whisper engine available. Either place `whisper-cli` (from whisper.cpp) on PATH or next to SnipMux (or set SNIPMUX_WHISPER_CLI), or compile SnipMux with `--features whisper-vulkan`. Models folder: {}",
-                default_models_dir().display()
-            )));
-        };
+    let cli_path = cli_path_opt.expect("verified whisper-cli above");
+    let language = if req.language.trim().is_empty() {
+        "auto"
+    } else {
+        req.language.trim()
+    };
 
-        let out_prefix = temp_dir.join("transcript");
-        let _ = progress_tx.send(TranscribeProgress {
-            fraction: 0.2,
-            status: if req.use_gpu {
-                "Transcribing locally with Whisper (GPU)...".into()
-            } else {
-                "Transcribing locally with Whisper (CPU)...".into()
-            },
-        });
+    let out_prefix = temp_dir.join("transcript");
+    let _ = progress_tx.send(TranscribeProgress {
+        fraction: 0.2,
+        status: if req.use_gpu {
+            "Transcribing locally with Whisper (GPU)...".into()
+        } else {
+            "Transcribing locally with Whisper (CPU)...".into()
+        },
+    });
 
-        let mut cmd = configure_command(&cli_path);
-        cmd.arg("-m")
-            .arg(&req.model_path)
-            .arg("-f")
-            .arg(&wav_path)
-            .args(["-l", &req.language, "-osrt", "-pp", "-of"])
-            .arg(&out_prefix);
-        if !req.use_gpu {
-            cmd.arg("-ng");
-        }
-        cmd.stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut cmd = configure_command(&cli_path);
+    cmd.arg("-m")
+        .arg(&req.model_path)
+        .arg("-f")
+        .arg(&wav_path)
+        .args(["-l", language, "-osrt", "-pp", "-of"])
+        .arg(&out_prefix);
+    if !req.use_gpu {
+        cmd.arg("-ng");
+    }
+    cmd.stdout(Stdio::null()).stderr(Stdio::piped());
 
-        let mut child = cmd.spawn()?;
-        let stderr = child.stderr.take();
-        let mut stderr_lines = stderr.map(|s| BufReader::new(s).lines());
-        let mut err_tail = String::new();
+    let mut child = cmd.spawn()?;
+    let mut err_lines: VecDeque<String> = VecDeque::with_capacity(16);
 
-        if let Some(ref mut lines) = stderr_lines {
-            loop {
-                tokio::select! {
-                    changed = cancel_rx.changed() => {
-                        if changed.is_ok() && *cancel_rx.borrow() {
+    if let Some(stderr) = child.stderr.take() {
+        let mut reader = BufReader::new(stderr);
+        let mut raw_line = Vec::<u8>::with_capacity(256);
+        let mut cancel_open = true;
+
+        loop {
+            raw_line.clear();
+            tokio::select! {
+                biased;
+                changed = cancel_rx.changed(), if cancel_open => {
+                    match changed {
+                        Ok(()) if *cancel_rx.borrow() => {
                             let _ = child.kill().await;
                             let _ = child.wait().await;
                             return Err(MediaEngineError::Cancelled);
                         }
+                        Ok(()) => {}
+                        Err(_) => cancel_open = false,
                     }
-                    line_res = lines.next_line() => {
-                        match line_res? {
-                            Some(line) => {
-                                if let Some(pct) = parse_whisper_progress_percent(&line) {
+                }
+                read_res = reader.read_until(b'\n', &mut raw_line) => {
+                    match read_res? {
+                        0 => break,
+                        _ => {
+                            let chunk = String::from_utf8_lossy(&raw_line);
+                            for seg in chunk.split(['\r', '\n']) {
+                                let trimmed = seg.trim();
+                                if trimmed.is_empty() {
+                                    continue;
+                                }
+                                if let Some(pct) = parse_whisper_progress_percent(trimmed) {
                                     let _ = progress_tx.send(TranscribeProgress {
                                         fraction: (0.2 + 0.78 * (pct / 100.0)).clamp(0.2, 0.98),
                                         status: format!("Transcribing locally... {pct:.0}%"),
                                     });
-                                } else if !line.trim().is_empty() {
-                                    err_tail = line;
+                                } else {
+                                    if err_lines.len() >= 15 {
+                                        err_lines.pop_front();
+                                    }
+                                    err_lines.push_back(trimmed.to_string());
                                 }
                             }
-                            None => break,
                         }
                     }
                 }
             }
         }
-
-        let status = child.wait().await?;
-        if !status.success() {
-            return Err(MediaEngineError::ProcessFailed {
-                tool: "whisper-cli",
-                message: err_tail,
-            });
-        }
-
-        let srt_path = temp_dir.join("transcript.srt");
-        let srt_content = tokio::fs::read_to_string(&srt_path).await.map_err(|e| {
-            MediaEngineError::Parse(format!("whisper-cli did not produce transcript.srt: {e}"))
-        })?;
-        let mut track = SubtitleTrack::parse_srt(&srt_content)
-            .map_err(|e| MediaEngineError::Parse(e.to_string()))?;
-        track.language = Some(req.language.clone());
-        track.title = Some("Whisper AI Transcript".into());
-
-        let _ = progress_tx.send(TranscribeProgress {
-            fraction: 1.0,
-            status: format!("Transcribed {} cue(s)", track.len()),
-        });
-        Ok(track)
     }
-    .await;
 
-    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
-    result
+    let status = child.wait().await?;
+    if !status.success() {
+        let joined = err_lines.into_iter().collect::<Vec<_>>().join(" | ");
+        return Err(MediaEngineError::ProcessFailed {
+            tool: "whisper-cli",
+            message: joined,
+        });
+    }
+
+    let srt_path = temp_dir.join("transcript.srt");
+    let srt_content = tokio::fs::read_to_string(&srt_path).await.map_err(|e| {
+        MediaEngineError::Parse(format!("whisper-cli did not produce transcript.srt: {e}"))
+    })?;
+    let mut track = SubtitleTrack::parse_srt(&srt_content)
+        .map_err(|e| MediaEngineError::Parse(e.to_string()))?;
+    track.language = Some(language.to_string());
+    track.title = Some("Whisper AI Transcript".into());
+
+    let _ = progress_tx.send(TranscribeProgress {
+        fraction: 1.0,
+        status: format!("Transcribed {} cue(s)", track.len()),
+    });
+    Ok(track)
+}
+
+/// Extracts exact PCM `data` chunk bytes from a RIFF/WAVE buffer (skipping any `LIST/INFO` chunks).
+#[allow(dead_code)]
+fn extract_wav_data_chunk(wav_bytes: &[u8]) -> &[u8] {
+    if wav_bytes.len() < 12 || &wav_bytes[0..4] != b"RIFF" || &wav_bytes[8..12] != b"WAVE" {
+        return wav_bytes.get(44..).unwrap_or(&[]);
+    }
+    let mut off = 12usize;
+    while off + 8 <= wav_bytes.len() {
+        let id = &wav_bytes[off..off + 4];
+        let size = u32::from_le_bytes([
+            wav_bytes[off + 4],
+            wav_bytes[off + 5],
+            wav_bytes[off + 6],
+            wav_bytes[off + 7],
+        ]) as usize;
+        off += 8;
+        let end = off.saturating_add(size).min(wav_bytes.len());
+        if id == b"data" {
+            return &wav_bytes[off..end];
+        }
+        // RIFF chunks are word-aligned (2 bytes).
+        off = end.saturating_add(size & 1);
+    }
+    &[]
 }
 
 #[cfg(feature = "whisper")]
@@ -365,13 +460,16 @@ async fn run_in_process_whisper_rs(
 
     let wav_bytes = tokio::fs::read(wav_path).await?;
     let model_path = req.model_path.clone();
-    let language = req.language.clone();
+    let language = if req.language.trim().is_empty() {
+        "auto".to_string()
+    } else {
+        req.language.trim().to_string()
+    };
     let use_gpu = req.use_gpu;
     let tx = progress_tx.clone();
 
     tokio::task::spawn_blocking(move || {
-        // Skip 44-byte RIFF/WAVE header; convert s16le PCM to normalized f32.
-        let pcm_bytes = wav_bytes.get(44..).unwrap_or(&[]);
+        let pcm_bytes = extract_wav_data_chunk(&wav_bytes);
         let samples: Vec<f32> = pcm_bytes
             .chunks_exact(2)
             .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
@@ -417,11 +515,15 @@ async fn run_in_process_whisper_rs(
         track.title = Some("Whisper AI Transcript".into());
         for i in 0..n {
             let text = state.full_get_segment_text(i).unwrap_or_default();
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
             let t0_cs = state.full_get_segment_t0(i).unwrap_or(0);
             let t1_cs = state.full_get_segment_t1(i).unwrap_or(0);
             let start = TimestampUs((t0_cs * 10_000).max(0));
             let end = TimestampUs((t1_cs * 10_000).max(start.0 + 100_000));
-            let _ = track.add_cue(start, end, text.trim());
+            let _ = track.add_cue(start, end, trimmed);
         }
 
         let _ = tx.send(TranscribeProgress {
@@ -435,13 +537,14 @@ async fn run_in_process_whisper_rs(
 }
 
 fn parse_whisper_progress_percent(line: &str) -> Option<f32> {
-    // Matches `whisper_print_progress_callback: progress =  45%`
+    // Matches `whisper_print_progress_callback: progress =  45%` (even with trailing text).
     let idx = line.find("progress")?;
     let tail = &line[idx..];
     let eq = tail.find('=')?;
     let after = tail[eq + 1..].trim();
-    let num_str = after.strip_suffix('%').unwrap_or(after).trim();
-    num_str.parse::<f32>().ok().map(|v| v.clamp(0.0, 100.0))
+    let num_part = after.split('%').next()?.trim();
+    let val = num_part.parse::<f32>().ok()?;
+    val.is_finite().then(|| val.clamp(0.0, 100.0))
 }
 
 #[cfg(test)]
@@ -454,6 +557,28 @@ mod tests {
             parse_whisper_progress_percent("whisper_print_progress_callback: progress =  65%"),
             Some(65.0)
         );
+        assert_eq!(
+            parse_whisper_progress_percent("progress = 80% (eta 2s)"),
+            Some(80.0)
+        );
+        assert_eq!(parse_whisper_progress_percent("progress = NaN%"), None);
         assert_eq!(parse_whisper_progress_percent("random log line"), None);
+    }
+
+    #[test]
+    fn test_extract_wav_data_chunk_skips_list_info() {
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&0u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        // LIST chunk with INFO metadata
+        wav.extend_from_slice(b"LIST");
+        wav.extend_from_slice(&8u32.to_le_bytes());
+        wav.extend_from_slice(b"INFOtest");
+        // Actual PCM data chunk
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&4u32.to_le_bytes());
+        wav.extend_from_slice(&[1, 2, 3, 4]);
+        assert_eq!(extract_wav_data_chunk(&wav), &[1, 2, 3, 4]);
     }
 }
