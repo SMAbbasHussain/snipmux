@@ -49,9 +49,8 @@ fn test_mp4_moov_at_eof_and_64bit_largesize() {
     let mut mdhd_payload = vec![0u8; 24];
     mdhd_payload[12..16].copy_from_slice(&30_000u32.to_be_bytes());
     mdhd_payload[16..20].copy_from_slice(&120_000u32.to_be_bytes());
-    let eng: u16 = (((b'e' - 0x60) as u16) << 10)
-        | (((b'n' - 0x60) as u16) << 5)
-        | ((b'g' - 0x60) as u16);
+    let eng: u16 =
+        (((b'e' - 0x60) as u16) << 10) | (((b'n' - 0x60) as u16) << 5) | ((b'g' - 0x60) as u16);
     mdhd_payload[20..22].copy_from_slice(&eng.to_be_bytes());
     let mdhd = mp4_box(b"mdhd", &mdhd_payload);
 
