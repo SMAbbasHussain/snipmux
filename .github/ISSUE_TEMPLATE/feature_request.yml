@@ -1,0 +1,28 @@
+name: Feature Request
+description: Suggest a workflow improvement, container parser, or Phase 2 capability
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or workflow need
+      description: What slows you down today or what workflow does this unlock?
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Component area
+      options:
+        - Container Parser (media-core)
+        - Lossless Export / Smart Cut (media-engine)
+        - Subtitle Editor / Local Whisper AI
+        - Timeline / GPU Viewport UI (app)
+        - Packaging / CI / Docs

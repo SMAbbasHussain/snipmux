@@ -1,0 +1,44 @@
+name: Bug Report
+description: Report a crash, parser error, UI glitch, or lossless export issue
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the unexpected behavior clearly.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open file (container/codec)...
+        2. Set In/Out points or scrub...
+        3. Click Export...
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows 11
+        - Windows 10
+        - Linux (Wayland)
+        - Linux (X11)
+        - macOS
+    validations:
+      required: true
+  - type: input
+    id: media
+    attributes:
+      label: Media container & codecs
+      placeholder: "e.g. MP4 (H.264 + AAC, 4K60, OBS recording)"
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs (`RUST_LOG=info`)
+      render: shell
