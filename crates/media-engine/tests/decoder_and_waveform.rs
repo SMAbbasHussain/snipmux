@@ -1,0 +1,179 @@
+use media_core::{TimeRange, TimestampUs};
+use media_engine::{
+    MasterClock, ToolPaths, VideoDecoderHandle, probe_media, spawn_waveform_extraction,
+};
+use std::process::Command;
+use std::time::Duration;
+use tokio::sync::watch;
+
+#[tokio::test]
+async fn test_scrub_coalescing_no_process_storm_and_yuv420_planes() {
+    let tools = ToolPaths::discover(None).expect("ffmpeg/ffprobe must be available");
+    let dir = std::env::temp_dir().join("snipmux_test_decoder");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let clip = dir.join("scrub_5s.mp4");
+    let status = Command::new(&tools.ffmpeg)
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=5:size=320x180:rate=30",
+            "-c:v",
+            "libx264",
+            "-g",
+            "30",
+            clip.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let info = probe_media(&tools, &clip).await.unwrap();
+    let clock = MasterClock::new();
+    let decoder = VideoDecoderHandle::spawn(tools, &info, clock);
+    let mut rx = decoder.frame_receiver();
+
+    // Fire 50 rapid scrub timestamps in quick succession (simulating 60Hz dragging).
+    let mut final_target = TimestampUs::ZERO;
+    for i in 1..=50 {
+        final_target = TimestampUs::from_millis(i * 80); // ends at 4.000s
+        decoder.request_scrub_frame(final_target);
+        if i % 10 == 0 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    // Wait for the final target frame to settle.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let frame = loop {
+        if let Some(f) = rx.borrow().clone()
+            && f.pts == final_target
+        {
+            break f;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for final coalesced scrub frame (got {:?})",
+            rx.borrow().as_ref().map(|f| f.pts)
+        );
+        let _ = tokio::time::timeout(Duration::from_millis(200), rx.changed()).await;
+    };
+
+    let stats = decoder.stats();
+    assert!(
+        stats.peak_active_workers <= 1,
+        "coalescing must guarantee at most 1 active ffmpeg worker, observed {}",
+        stats.peak_active_workers
+    );
+
+    // Verify exact even-aligned YUV420p plane sizes.
+    assert_eq!(frame.width % 2, 0);
+    assert_eq!(frame.height % 2, 0);
+    assert_eq!(frame.y.len(), (frame.width * frame.height) as usize);
+    assert_eq!(
+        frame.u.len(),
+        ((frame.width / 2) * (frame.height / 2)) as usize
+    );
+    assert_eq!(
+        frame.v.len(),
+        ((frame.width / 2) * (frame.height / 2)) as usize
+    );
+
+    drop(decoder);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_progressive_waveform_extraction_silence_then_tone() {
+    let tools = ToolPaths::discover(None).expect("ffmpeg/ffprobe must be available");
+    let dir = std::env::temp_dir().join("snipmux_test_waveform_job");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1.5s silence followed by 1.5s 440Hz sine tone (3.0s total).
+    let clip = dir.join("silence_then_tone.mp4");
+    let status = Command::new(&tools.ffmpeg)
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=3:size=160x90:rate=15",
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=if(gte(t\\,1.5)\\,0.8*sin(2*PI*440*t)\\,0):d=3:s=48000",
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "aac",
+            clip.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let info = probe_media(&tools, &clip).await.unwrap();
+    let audio_idx = info.primary_audio_track().unwrap().index;
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let mut rx = spawn_waveform_extraction(tools, clip, audio_idx, info.duration, cancel_rx);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let pyramid = loop {
+        let p = rx.borrow().clone();
+        if p.is_finished() {
+            break p;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "waveform timed out");
+        let _ = tokio::time::timeout(Duration::from_millis(200), rx.changed()).await;
+    };
+
+    let silent_half = pyramid.query_peaks(
+        TimeRange::new(
+            TimestampUs::from_millis(200),
+            TimestampUs::from_millis(1_200),
+        )
+        .unwrap(),
+        10,
+    );
+    let tone_half = pyramid.query_peaks(
+        TimeRange::new(
+            TimestampUs::from_millis(1_800),
+            TimestampUs::from_millis(2_800),
+        )
+        .unwrap(),
+        10,
+    );
+
+    let max_silent = silent_half
+        .iter()
+        .map(|b| b.peak_abs_f32())
+        .fold(0.0f32, f32::max);
+    let max_tone = tone_half
+        .iter()
+        .map(|b| b.peak_abs_f32())
+        .fold(0.0f32, f32::max);
+
+    assert!(
+        max_silent < 0.05,
+        "first half should be near silent, got {max_silent}"
+    );
+    assert!(
+        max_tone > 0.5,
+        "second half should contain loud 440Hz tone, got {max_tone}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
