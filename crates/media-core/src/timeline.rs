@@ -700,7 +700,7 @@ impl ProjectFile {
     }
 
     pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
-        let raw: RawProjectFile = serde_json::from_str(json)?;
+        let raw: RawProjectFile = serde_json::from_str(json.trim_start_matches('\u{FEFF}'))?;
         // Preserve v1 `snap_mode` when `cut_mode` was absent in older project files.
         let cut_mode = raw.cut_mode.unwrap_or(CutMode::KeyframeSnap(raw.snap_mode));
         let mut cut_list = raw.cut_list;
@@ -958,7 +958,8 @@ mod tests {
                 "next_id": 0
             }
         }"#;
-        let proj = ProjectFile::from_json(v1_json).unwrap();
+        let bom_prefixed = format!("\u{FEFF}{v1_json}");
+        let proj = ProjectFile::from_json(&bom_prefixed).unwrap();
         assert_eq!(proj.cut_mode, CutMode::KeyframeSnap(SnapMode::Exact));
         assert!(proj.cut_list.duration().0 >= 1);
         assert_eq!(proj.cut_list.segments().len(), 1);
