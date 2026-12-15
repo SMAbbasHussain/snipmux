@@ -6,6 +6,11 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+default = []
+whisper = ["dep:whisper-rs"]
+whisper-vulkan = ["whisper", "whisper-rs/vulkan"]
+
 [dependencies]
 media-core.workspace = true
 serde.workspace = true
@@ -14,3 +19,4 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 cpal.workspace = true
+whisper-rs = { version = "0.14", optional = true }

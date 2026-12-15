@@ -1,6 +1,9 @@
 use crate::MediaEngineError;
 use crate::discovery::{ToolPaths, configure_command};
-use media_core::{EffectiveSegment, MediaInfo, SmartCutPlan, TimeRange, TimestampUs};
+use crate::subtitles::{SubtitleExportMode, apply_subtitle_to_clip};
+use media_core::{
+    EffectiveSegment, MediaInfo, SmartCutPlan, SubtitleTrack, TimeRange, TimestampUs,
+};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -54,6 +57,9 @@ pub struct ExportRequest {
     pub smart_cut_hints: SmartCutCodecHints,
     pub selected_streams: Vec<usize>,
     pub mode: ExportMode,
+    /// Optional edited/transcribed subtitle track remapped automatically to match exported cuts.
+    pub subtitles: Option<SubtitleTrack>,
+    pub subtitle_export: SubtitleExportMode,
 }
 
 #[derive(Debug, Clone)]
@@ -97,10 +103,87 @@ pub async fn run_lossless_export(
         tokio::fs::create_dir_all(parent).await?;
     }
 
-    if let Some(plans) = req.smart_cut_plans.clone() {
-        return run_smart_cut_export(tools, &req, &plans, progress_tx, &mut cancel_rx).await;
+    let produced_clips = if let Some(plans) = req.smart_cut_plans.clone() {
+        run_smart_cut_export(tools, &req, &plans, progress_tx.clone(), &mut cancel_rx).await?
+    } else {
+        run_stream_copy_export(tools, &req, progress_tx.clone(), &mut cancel_rx).await?
+    };
+
+    // Remap and apply subtitles (Sidecar, SoftMux, or BurnIn) to each produced output clip.
+    if let Some(ref sub_track) = req.subtitles
+        && req.subtitle_export != SubtitleExportMode::None
+        && !sub_track.is_empty()
+    {
+        let cut_ranges = extract_export_ranges(&req);
+        let is_merge = produced_clips.len() == 1;
+        let remapped = sub_track.remap_for_ranges(&cut_ranges, is_merge);
+        let mut all_outputs = produced_clips.clone();
+
+        for (i, clip_path) in produced_clips.iter().enumerate() {
+            if let Some(remapped_track) = remapped.get(i) {
+                let _ = progress_tx.send(ExportProgress {
+                    fraction: 0.96,
+                    current_segment: i + 1,
+                    total_segments: produced_clips.len(),
+                    status: match req.subtitle_export {
+                        SubtitleExportMode::Sidecar(_) => {
+                            "Writing remapped subtitle sidecar...".into()
+                        }
+                        SubtitleExportMode::SoftMux => "Soft-muxing subtitles losslessly...".into(),
+                        SubtitleExportMode::BurnIn => "Burning subtitles into video...".into(),
+                        SubtitleExportMode::None => String::new(),
+                    },
+                });
+                if let Some(sidecar) = apply_subtitle_to_clip(
+                    tools,
+                    clip_path,
+                    remapped_track,
+                    req.subtitle_export,
+                    &mut cancel_rx,
+                )
+                .await?
+                {
+                    all_outputs.push(sidecar);
+                }
+            }
+        }
+        let _ = progress_tx.send(ExportProgress {
+            fraction: 1.0,
+            current_segment: produced_clips.len(),
+            total_segments: produced_clips.len(),
+            status: "Export with subtitles complete".into(),
+        });
+        return Ok(all_outputs);
     }
 
+    Ok(produced_clips)
+}
+
+fn extract_export_ranges(req: &ExportRequest) -> Vec<TimeRange> {
+    if let Some(ref plans) = req.smart_cut_plans {
+        plans
+            .iter()
+            .filter_map(|p| match (p.leading_reencode, p.stream_copy_body) {
+                (Some(a), Some(b)) => TimeRange::new(a.start, b.end),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            })
+            .collect()
+    } else {
+        req.segments
+            .iter()
+            .filter_map(|s| TimeRange::new(s.effective_start, s.effective_end))
+            .collect()
+    }
+}
+
+async fn run_stream_copy_export(
+    tools: &ToolPaths,
+    req: &ExportRequest,
+    progress_tx: mpsc::UnboundedSender<ExportProgress>,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<Vec<PathBuf>, MediaEngineError> {
     if req.segments.is_empty() {
         return Err(MediaEngineError::InvalidExport(
             "no enabled segments selected for export".into(),
@@ -121,7 +204,7 @@ pub async fn run_lossless_export(
             &req.selected_streams,
             (0, 1, 0.0, 1.0),
             &progress_tx,
-            &mut cancel_rx,
+            cancel_rx,
         )
         .await?;
         let _ = progress_tx.send(ExportProgress {
@@ -130,7 +213,7 @@ pub async fn run_lossless_export(
             total_segments: 1,
             status: "Export complete".into(),
         });
-        return Ok(vec![req.output]);
+        return Ok(vec![req.output.clone()]);
     }
 
     match req.mode {
@@ -149,7 +232,7 @@ pub async fn run_lossless_export(
                     &req.selected_streams,
                     (idx, total_segments, base_frac, span_frac),
                     &progress_tx,
-                    &mut cancel_rx,
+                    cancel_rx,
                 )
                 .await?;
                 outputs.push(seg_path);
@@ -182,7 +265,7 @@ pub async fn run_lossless_export(
                         &req.selected_streams,
                         (idx, total_segments, base_frac, span_frac),
                         &progress_tx,
-                        &mut cancel_rx,
+                        cancel_rx,
                     )
                     .await?;
                     part_paths.push(part_path);
@@ -203,7 +286,7 @@ pub async fn run_lossless_export(
                     cut_weight,
                     1.0 - cut_weight,
                     &progress_tx,
-                    &mut cancel_rx,
+                    cancel_rx,
                 )
                 .await?;
 

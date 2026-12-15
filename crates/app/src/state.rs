@@ -13,8 +13,8 @@ use media_core::{
 };
 use media_engine::{
     AudioPlayer, ExportMode, ExportProgress, ExportRequest, MasterClock, SmartCutCodecHints,
-    ToolPaths, VideoDecoderHandle, Yuv420Frame, probe_media, run_lossless_export,
-    spawn_waveform_extraction,
+    SubtitleExportMode, ToolPaths, VideoDecoderHandle, Yuv420Frame, probe_media,
+    run_lossless_export, spawn_waveform_extraction,
 };
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -870,6 +870,8 @@ impl AppState {
                     smart_cut_hints: SmartCutCodecHints::from_media_info(&sess.info),
                     selected_streams,
                     mode: self.export_mode,
+                    subtitles: None,
+                    subtitle_export: SubtitleExportMode::None,
                 };
 
                 Task::perform(

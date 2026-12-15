@@ -1,7 +1,7 @@
 use media_core::{CutList, SnapMode, TimestampUs};
 use media_engine::{
-    ExportMode, ExportRequest, SmartCutCodecHints, ToolPaths, format_concat_manifest, probe_media,
-    probe_with_ffprobe, run_lossless_export,
+    ExportMode, ExportRequest, SmartCutCodecHints, SubtitleExportMode, ToolPaths,
+    format_concat_manifest, probe_media, probe_with_ffprobe, run_lossless_export,
 };
 use std::path::PathBuf;
 use std::process::Command;
@@ -83,6 +83,8 @@ async fn test_lossless_single_cut_zero_reencode() {
         smart_cut_hints: SmartCutCodecHints::default(),
         selected_streams: vec![0],
         mode: ExportMode::Merge,
+        subtitles: None,
+        subtitle_export: SubtitleExportMode::None,
     };
 
     let exported = run_lossless_export(&tools, req, tx, cancel_rx)
@@ -169,6 +171,8 @@ async fn test_lossless_multi_segment_merge_with_tricky_filename() {
         smart_cut_hints: SmartCutCodecHints::default(),
         selected_streams: info.default_selected_streams(),
         mode: ExportMode::Merge,
+        subtitles: None,
+        subtitle_export: SubtitleExportMode::None,
     };
 
     let exported = run_lossless_export(&tools, req, tx, cancel_rx)
@@ -267,6 +271,8 @@ async fn test_shifted_start_time_cut_alignment() {
         smart_cut_hints: SmartCutCodecHints::default(),
         selected_streams: info.default_selected_streams(),
         mode: ExportMode::Merge,
+        subtitles: None,
+        subtitle_export: SubtitleExportMode::None,
     };
 
     run_lossless_export(&tools, req, tx, cancel_rx)
@@ -365,6 +371,8 @@ async fn test_smart_cut_mid_gop_frame_accurate_and_decodable() {
         smart_cut_hints: SmartCutCodecHints::from_media_info(&info),
         selected_streams: info.default_selected_streams(),
         mode: ExportMode::Merge,
+        subtitles: None,
+        subtitle_export: SubtitleExportMode::None,
     };
 
     run_lossless_export(&tools, req, tx, cancel_rx)

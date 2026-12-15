@@ -1,5 +1,6 @@
 //! Async media execution engine for SnipMux: FFmpeg/ffprobe discovery,
-//! hybrid probing, YUV420p frame decoding, audio playback, and lossless export.
+//! hybrid probing, YUV420p frame decoding, audio playback, Smart Cut/lossless export,
+//! subtitle muxing/burn-in, and offline Whisper AI transcription.
 
 pub mod audio;
 pub mod decoder;
@@ -7,6 +8,8 @@ pub mod discovery;
 pub mod export;
 pub mod ffprobe;
 pub mod probe_pipeline;
+pub mod subtitles;
+pub mod transcribe;
 pub mod waveform_job;
 
 pub use audio::{AudioPlayer, MasterClock};
@@ -18,6 +21,15 @@ pub use export::{
 };
 pub use ffprobe::probe_with_ffprobe;
 pub use probe_pipeline::probe_media;
+pub use subtitles::{
+    SubtitleExportMode, apply_subtitle_to_clip, escape_ffmpeg_filter_path,
+    extract_embedded_subtitle,
+};
+pub use transcribe::{
+    TranscribeProgress, TranscribeRequest, WhisperModelPreset, default_models_dir,
+    discover_local_models, discover_whisper_cli, extract_whisper_wav_16k,
+    run_whisper_transcription,
+};
 pub use waveform_job::spawn_waveform_extraction;
 
 use thiserror::Error;
