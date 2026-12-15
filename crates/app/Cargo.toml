@@ -1,0 +1,17 @@
+[package]
+name = "snipmux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+media-core.workspace = true
+media-engine.workspace = true
+iced.workspace = true
+tokio.workspace = true
+rfd.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+bytemuck.workspace = true

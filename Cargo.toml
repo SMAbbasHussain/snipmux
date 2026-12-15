@@ -1,0 +1,33 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/media-core",
+    "crates/media-engine",
+    "crates/app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/snipmux/snipmux"
+rust-version = "1.85"
+
+[workspace.dependencies]
+media-core = { path = "crates/media-core" }
+media-engine = { path = "crates/media-engine" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "process", "io-util", "sync", "time", "fs", "macros"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+cpal = "0.15"
+rfd = "0.15"
+bytemuck = { version = "1", features = ["derive"] }
+iced = { version = "0.14", features = ["wgpu", "canvas", "tokio", "advanced"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

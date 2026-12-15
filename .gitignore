@@ -1,0 +1,9 @@
+/target/
+.cargo/config.toml
+**/*.rs.bk
+*.pdb
+*.log
+.DS_Store
+Thumbs.db
+test-media/
+tmp/
