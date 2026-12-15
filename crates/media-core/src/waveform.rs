@@ -93,6 +93,10 @@ impl PeakPyramid {
         self.levels.get(level).map_or(0, Vec::len)
     }
 
+    pub fn level0_buckets(&self) -> &[PeakBucket] {
+        &self.levels[0]
+    }
+
     pub fn decoded_duration(&self) -> TimestampUs {
         let us = (self.total_samples_ingested as u128 * 1_000_000) / self.sample_rate as u128;
         TimestampUs(us.min(i64::MAX as u128) as i64)

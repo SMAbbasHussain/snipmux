@@ -1,5 +1,7 @@
 use crate::container::ContainerError;
-use crate::probe::{ColorSpace, KeyframeIndex, MediaInfo, ProbeSource, TrackInfo, TrackKind};
+use crate::probe::{
+    Chapter, ColorSpace, KeyframeIndex, MediaInfo, ProbeSource, TrackInfo, TrackKind,
+};
 use crate::time::TimestampUs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -108,6 +110,7 @@ pub fn parse_mp4<R: Read + Seek>(
     let mut movie_timescale: u32 = 0;
     let mut movie_duration_ticks: u64 = 0;
     let mut raw_tracks: Vec<ParsedTrack> = Vec::new();
+    let mut raw_chapters: Vec<(TimestampUs, String)> = Vec::new();
 
     for (fourcc, payload) in iter_boxes(&moov) {
         match &fourcc {
@@ -120,6 +123,13 @@ pub fn parse_mp4<R: Read + Seek>(
             b"trak" => {
                 if let Some(track) = parse_trak(payload) {
                     raw_tracks.push(track);
+                }
+            }
+            b"udta" => {
+                for (u_cc, u_payload) in iter_boxes(payload) {
+                    if &u_cc == b"chpl" {
+                        parse_chpl(u_payload, &mut raw_chapters);
+                    }
                 }
             }
             _ => {}
@@ -204,6 +214,7 @@ pub fn parse_mp4<R: Read + Seek>(
     }
 
     let keyframes = KeyframeIndex::from_unsorted(primary_video_keyframes.unwrap_or_default());
+    let chapters = finalize_mp4_chapters(raw_chapters, max_track_duration);
 
     Ok(Some(MediaInfo {
         path: path.to_path_buf(),
@@ -213,7 +224,7 @@ pub fn parse_mp4<R: Read + Seek>(
         start_time: TimestampUs::ZERO,
         tracks,
         keyframes,
-        chapters: Vec::new(),
+        chapters,
         probe_source: ProbeSource::PureRustMp4,
         probe_elapsed_us: 0,
     }))
@@ -644,4 +655,72 @@ fn ticks_to_us(ticks: i64, timescale: u32) -> TimestampUs {
     }
     let us = (ticks as i128 * 1_000_000) / (timescale as i128);
     TimestampUs(us.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
+}
+
+/// Parses Nero MP4 chapter list (`udta -> chpl`, timestamps in 100-nanosecond ticks).
+fn parse_chpl(data: &[u8], out: &mut Vec<(TimestampUs, String)>) {
+    if data.len() < 5 {
+        return;
+    }
+    let version = data[0];
+    let (count, mut off) = if version == 1 {
+        if data.len() < 9 {
+            return;
+        }
+        // v1: 1(ver) + 3(flags) + 1(reserved) + 4(entry_count) -> actually FFmpeg writes
+        // 4(ver+flags) + 4(unknown=0) + 1(count) in v1, or 4(ver+flags) + 1(count) in v0.
+        let c = data[8] as usize;
+        (c, 9usize)
+    } else {
+        (data[4] as usize, 5usize)
+    };
+
+    for i in 0..count {
+        if off + 9 > data.len() {
+            break;
+        }
+        let ticks_100ns = u64::from_be_bytes(data[off..off + 8].try_into().unwrap());
+        let title_len = data[off + 8] as usize;
+        off += 9;
+        if off + title_len > data.len() {
+            break;
+        }
+        let title_raw = String::from_utf8_lossy(&data[off..off + title_len])
+            .trim_end_matches('\0')
+            .to_string();
+        off += title_len;
+        let title = if title_raw.is_empty() {
+            format!("Chapter {}", i + 1)
+        } else {
+            title_raw
+        };
+        let us = (ticks_100ns / 10).min(i64::MAX as u64) as i64;
+        out.push((TimestampUs(us), title));
+    }
+}
+
+fn finalize_mp4_chapters(
+    mut raw: Vec<(TimestampUs, String)>,
+    total_duration: TimestampUs,
+) -> Vec<Chapter> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    raw.sort_by_key(|(t, _)| *t);
+    let mut chapters = Vec::with_capacity(raw.len());
+    for i in 0..raw.len() {
+        let start = raw[i].0.clamp(TimestampUs::ZERO, total_duration);
+        let end = raw
+            .get(i + 1)
+            .map(|(t, _)| (*t).clamp(start, total_duration))
+            .unwrap_or(total_duration);
+        if end > start {
+            chapters.push(Chapter {
+                title: raw[i].1.clone(),
+                start,
+                end,
+            });
+        }
+    }
+    chapters
 }

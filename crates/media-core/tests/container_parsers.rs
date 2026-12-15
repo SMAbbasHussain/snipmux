@@ -264,3 +264,73 @@ fn test_mkv_cues_extraction_and_missing_cues_fallback() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_mp4_and_mkv_chapter_extraction() {
+    let dir = std::env::temp_dir().join("snipmux_test_chapters");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let meta_file = dir.join("chapters.txt");
+    std::fs::write(
+        &meta_file,
+        ";FFMETADATA1\n\
+         [CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=2000\ntitle=Opening\n\
+         [CHAPTER]\nTIMEBASE=1/1000\nSTART=2000\nEND=4000\ntitle=Climax\n",
+    )
+    .unwrap();
+
+    let mp4 = dir.join("with_chapters.mp4");
+    let mkv = dir.join("with_chapters.mkv");
+
+    let st_mp4 = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=4:size=160x90:rate=30",
+            "-i",
+            meta_file.to_str().unwrap(),
+            "-map_metadata",
+            "1",
+            "-c:v",
+            "libx264",
+            "-g",
+            "30",
+            mp4.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st_mp4.success());
+
+    let st_mkv = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-i",
+            mp4.to_str().unwrap(),
+            "-c",
+            "copy",
+            mkv.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st_mkv.success());
+
+    let mp4_info = probe_fast(&mp4).unwrap().expect("mp4 with chapters");
+    assert_eq!(mp4_info.chapters.len(), 2);
+    assert_eq!(mp4_info.chapters[0].title, "Opening");
+    assert_eq!(mp4_info.chapters[1].title, "Climax");
+    assert!((mp4_info.chapters[1].start.as_secs_f64() - 2.0).abs() < 0.05);
+
+    let mkv_info = probe_fast(&mkv).unwrap().expect("mkv with chapters");
+    assert_eq!(mkv_info.chapters.len(), 2);
+    assert_eq!(mkv_info.chapters[0].title, "Opening");
+    assert_eq!(mkv_info.chapters[1].title, "Climax");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

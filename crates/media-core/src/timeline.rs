@@ -1,5 +1,5 @@
-use crate::probe::KeyframeIndex;
-use crate::time::TimestampUs;
+use crate::probe::{Chapter, KeyframeIndex};
+use crate::time::{TimeRange, TimestampUs};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use thiserror::Error;
@@ -28,6 +28,47 @@ pub enum SnapMode {
     PreviousKeyframe,
     NearestKeyframe,
     Exact,
+}
+
+/// Top-level cutting strategy:
+/// - `KeyframeSnap`: 100% stream-copy (`-c copy`) aligned according to `SnapMode`.
+/// - `SmartCut`: Frame-accurate cutting that re-encodes ONLY the leading partial GOP before the
+///   first keyframe and stream-copies the remaining body losslessly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CutMode {
+    KeyframeSnap(SnapMode),
+    SmartCut,
+}
+
+impl Default for CutMode {
+    fn default() -> Self {
+        Self::KeyframeSnap(SnapMode::PreviousKeyframe)
+    }
+}
+
+/// Exact partial-GOP plan for a single segment under `CutMode::SmartCut`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmartCutPlan {
+    pub source_id: u64,
+    pub label: String,
+    /// Optional leading partial GOP `[requested_start .. next_keyframe]` to re-encode.
+    /// `None` when `requested_start` already sits on a keyframe (pure 100% stream copy).
+    pub leading_reencode: Option<TimeRange>,
+    /// Lossless `-c copy` body `[next_keyframe .. requested_end]`.
+    /// `None` only when the entire segment fits inside a single GOP before the next keyframe.
+    pub stream_copy_body: Option<TimeRange>,
+}
+
+impl SmartCutPlan {
+    pub fn is_pure_stream_copy(&self) -> bool {
+        self.leading_reencode.is_none() && self.stream_copy_body.is_some()
+    }
+
+    pub fn total_duration(&self) -> TimestampUs {
+        let a = self.leading_reencode.map(|r| r.duration().0).unwrap_or(0);
+        let b = self.stream_copy_body.map(|r| r.duration().0).unwrap_or(0);
+        TimestampUs(a.saturating_add(b))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -317,6 +358,67 @@ impl CutList {
         self.next_id = 2;
     }
 
+    /// Inverts enabled/disabled state on every segment (e.g., turn "cut out" marks into "keep").
+    pub fn invert_enabled(&mut self) {
+        self.push_undo();
+        for seg in &mut self.segments {
+            seg.enabled = !seg.enabled;
+        }
+    }
+
+    /// Replaces the current segment list with labeled ranges (e.g., from silence detection or chapters)
+    /// as a single undoable edit.
+    pub fn replace_with_ranges(
+        &mut self,
+        ranges: &[(TimeRange, String)],
+    ) -> Result<(), TimelineError> {
+        let valid: Vec<(TimeRange, String)> = ranges
+            .iter()
+            .filter_map(|(r, label)| {
+                let s = r.start.clamp(TimestampUs::ZERO, self.duration);
+                let e = r.end.clamp(TimestampUs::ZERO, self.duration);
+                TimeRange::new(s, e).map(|nr| (nr, label.clone()))
+            })
+            .collect();
+        if valid.is_empty() {
+            return Err(TimelineError::InvalidBounds {
+                start: TimestampUs::ZERO,
+                end: TimestampUs::ZERO,
+            });
+        }
+
+        self.push_undo();
+        let mut new_segs = Vec::with_capacity(valid.len());
+        for (i, (range, raw_label)) in valid.into_iter().enumerate() {
+            let id = self.next_id;
+            self.next_id += 1;
+            let label = if raw_label.trim().is_empty() {
+                format!("Segment {}", i + 1)
+            } else {
+                raw_label
+            };
+            new_segs.push(Segment {
+                id,
+                start: range.start,
+                end: range.end,
+                label,
+                enabled: true,
+            });
+        }
+        self.active_segment_id = new_segs.first().map(|s| s.id);
+        self.segments = new_segs;
+        Ok(())
+    }
+
+    /// Replaces segments with media chapters as a single undoable action.
+    pub fn load_from_chapters(&mut self, chapters: &[Chapter]) -> Result<(), TimelineError> {
+        let pairs: Vec<(TimeRange, String)> = chapters
+            .iter()
+            .filter_map(|c| TimeRange::new(c.start, c.end).map(|r| (r, c.title.clone())))
+            .collect();
+        self.replace_with_ranges(&pairs)
+    }
+
     pub fn undo(&mut self) -> bool {
         if let Some(prev) = self.undo_stack.pop() {
             let current = self.snapshot();
@@ -388,19 +490,72 @@ impl CutList {
             })
             .collect()
     }
+
+    /// Computes frame-accurate Smart Cut plans for all enabled segments:
+    /// re-encodes ONLY the tiny partial GOP before the first keyframe (`leading_reencode`),
+    /// while stream-copying the remaining body (`stream_copy_body`) at zero quality loss.
+    pub fn smart_cut_plans(&self, keyframes: &KeyframeIndex) -> Vec<SmartCutPlan> {
+        self.segments
+            .iter()
+            .filter(|s| s.enabled && s.end > s.start)
+            .map(|seg| plan_smart_cut_segment(seg, keyframes))
+            .collect()
+    }
+}
+
+pub fn plan_smart_cut_segment(seg: &Segment, keyframes: &KeyframeIndex) -> SmartCutPlan {
+    // Already aligned to a keyframe (or no keyframe index available) -> 100% pure stream copy.
+    if keyframes.is_empty() || keyframes.is_keyframe(seg.start, KEYFRAME_MATCH_TOLERANCE_US) {
+        let aligned_start = keyframes
+            .nearest(seg.start)
+            .filter(|&kf| {
+                kf.0.abs_diff(seg.start.0) <= KEYFRAME_MATCH_TOLERANCE_US as u64 && kf < seg.end
+            })
+            .unwrap_or(seg.start);
+        return SmartCutPlan {
+            source_id: seg.id,
+            label: seg.label.clone(),
+            leading_reencode: None,
+            stream_copy_body: TimeRange::new(aligned_start, seg.end),
+        };
+    }
+
+    // Find the first IDR keyframe strictly after `seg.start`.
+    match keyframes.next_strict(seg.start) {
+        Some(next_kf) if next_kf < seg.end => SmartCutPlan {
+            source_id: seg.id,
+            label: seg.label.clone(),
+            leading_reencode: TimeRange::new(seg.start, next_kf),
+            stream_copy_body: TimeRange::new(next_kf, seg.end),
+        },
+        _ => {
+            // Entire short segment lies inside one GOP before the next keyframe.
+            SmartCutPlan {
+                source_id: seg.id,
+                label: seg.label.clone(),
+                leading_reencode: TimeRange::new(seg.start, seg.end),
+                stream_copy_body: None,
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectFile {
     pub version: u32,
     pub media_path: PathBuf,
+    #[serde(default)]
     pub snap_mode: SnapMode,
+    #[serde(default)]
+    pub cut_mode: CutMode,
+    #[serde(default)]
+    pub export_container: Option<String>,
     pub selected_streams: Vec<usize>,
     pub cut_list: CutList,
 }
 
 impl ProjectFile {
-    pub const CURRENT_VERSION: u32 = 1;
+    pub const CURRENT_VERSION: u32 = 2;
 
     pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string_pretty(self)
@@ -505,11 +660,106 @@ mod tests {
             version: ProjectFile::CURRENT_VERSION,
             media_path: PathBuf::from("demo.mp4"),
             snap_mode: SnapMode::PreviousKeyframe,
+            cut_mode: CutMode::SmartCut,
+            export_container: Some("mkv".into()),
             selected_streams: vec![0, 1],
             cut_list: cuts.clone(),
         };
         let encoded = project.to_json_pretty().unwrap();
         let decoded = ProjectFile::from_json(&encoded).unwrap();
         assert_eq!(decoded.cut_list.segments(), cuts.segments());
+        assert_eq!(decoded.cut_mode, CutMode::SmartCut);
+    }
+
+    #[test]
+    fn test_smart_cut_plans_keyframe_vs_mid_gop_vs_single_gop() {
+        let keyframes = KeyframeIndex::from_unsorted(vec![
+            TimestampUs::ZERO,
+            TimestampUs::from_micros(2_000_000),
+            TimestampUs::from_micros(4_000_000),
+            TimestampUs::from_micros(6_000_000),
+        ]);
+
+        let mut cuts = CutList::new(TimestampUs::from_micros(8_000_000));
+        // 1. Aligned to keyframe [0..2s] -> pure stream copy!
+        let s1 = cuts.segments()[0].id;
+        cuts.set_out_point(s1, TimestampUs::from_micros(2_000_000))
+            .unwrap();
+        // 2. Mid-GOP start [2.6s..5.5s] -> re-encode [2.6..4.0s] + copy [4.0..5.5s]!
+        cuts.add_segment(
+            TimestampUs::from_micros(2_600_000),
+            TimestampUs::from_micros(5_500_000),
+            "MidGOP",
+        )
+        .unwrap();
+        // 3. Tiny single-GOP clip [6.2s..7.5s] (no next keyframe before end) -> re-encode [6.2..7.5s], no copy body!
+        cuts.add_segment(
+            TimestampUs::from_micros(6_200_000),
+            TimestampUs::from_micros(7_500_000),
+            "TinyTail",
+        )
+        .unwrap();
+
+        let plans = cuts.smart_cut_plans(&keyframes);
+        assert_eq!(plans.len(), 3);
+
+        assert!(plans[0].is_pure_stream_copy());
+        assert_eq!(
+            plans[0].stream_copy_body,
+            TimeRange::new(TimestampUs::ZERO, TimestampUs::from_micros(2_000_000))
+        );
+
+        assert!(!plans[1].is_pure_stream_copy());
+        assert_eq!(
+            plans[1].leading_reencode,
+            TimeRange::new(
+                TimestampUs::from_micros(2_600_000),
+                TimestampUs::from_micros(4_000_000)
+            )
+        );
+        assert_eq!(
+            plans[1].stream_copy_body,
+            TimeRange::new(
+                TimestampUs::from_micros(4_000_000),
+                TimestampUs::from_micros(5_500_000)
+            )
+        );
+
+        assert_eq!(
+            plans[2].leading_reencode,
+            TimeRange::new(
+                TimestampUs::from_micros(6_200_000),
+                TimestampUs::from_micros(7_500_000)
+            )
+        );
+        assert!(plans[2].stream_copy_body.is_none());
+    }
+
+    #[test]
+    fn test_load_from_chapters_and_invert_undo() {
+        let chapters = vec![
+            Chapter {
+                title: "Intro".into(),
+                start: TimestampUs::ZERO,
+                end: TimestampUs::from_micros(3_000_000),
+            },
+            Chapter {
+                title: "Main".into(),
+                start: TimestampUs::from_micros(3_000_000),
+                end: TimestampUs::from_micros(10_000_000),
+            },
+        ];
+        let mut cuts = CutList::new(TimestampUs::from_micros(10_000_000));
+        cuts.load_from_chapters(&chapters).unwrap();
+        assert_eq!(cuts.segments().len(), 2);
+        assert_eq!(cuts.segments()[0].label, "Intro");
+        assert_eq!(cuts.segments()[1].label, "Main");
+
+        cuts.invert_enabled();
+        assert!(cuts.segments().iter().all(|s| !s.enabled));
+        assert!(cuts.undo());
+        assert!(cuts.segments().iter().all(|s| s.enabled));
+        assert!(cuts.undo());
+        assert_eq!(cuts.segments().len(), 1);
     }
 }
