@@ -1,0 +1,296 @@
+use crate::time::{TimeRange, TimestampUs};
+
+pub const WAVEFORM_SAMPLE_RATE: u32 = 8_000;
+pub const LEVEL0_SAMPLES_PER_BUCKET: usize = 80; // 10ms at 8kHz
+pub const LEVEL0_BUCKET_US: i64 = 10_000;
+const LOD_FACTOR: usize = 4;
+const NUM_LEVELS: usize = 4; // 10ms, 40ms, 160ms, 640ms
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PeakBucket {
+    pub min: i16,
+    pub max: i16,
+}
+
+impl PeakBucket {
+    pub const SILENT: Self = Self { min: 0, max: 0 };
+
+    pub fn from_f32_bounds(min: f32, max: f32) -> Self {
+        let to_i16 = |v: f32| -> i16 {
+            if !v.is_finite() {
+                return 0;
+            }
+            (v.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16
+        };
+        Self {
+            min: to_i16(min),
+            max: to_i16(max),
+        }
+    }
+
+    pub fn min_f32(self) -> f32 {
+        self.min as f32 / i16::MAX as f32
+    }
+
+    pub fn max_f32(self) -> f32 {
+        self.max as f32 / i16::MAX as f32
+    }
+
+    pub fn peak_abs_f32(self) -> f32 {
+        self.min_f32().abs().max(self.max_f32().abs())
+    }
+
+    pub fn merge(self, other: Self) -> Self {
+        Self {
+            min: self.min.min(other.min),
+            max: self.max.max(other.max),
+        }
+    }
+}
+
+/// 4-level min/max mipmap audio peak pyramid supporting progressive background ingestion
+/// and O(columns) viewport queries across arbitrary zoom levels.
+#[derive(Debug, Clone)]
+pub struct PeakPyramid {
+    sample_rate: u32,
+    expected_duration: TimestampUs,
+    levels: [Vec<PeakBucket>; NUM_LEVELS],
+    total_samples_ingested: u64,
+    partial_count: usize,
+    partial_min: f32,
+    partial_max: f32,
+    finished: bool,
+}
+
+impl PeakPyramid {
+    pub fn new(expected_duration: TimestampUs) -> Self {
+        Self::with_sample_rate(WAVEFORM_SAMPLE_RATE, expected_duration)
+    }
+
+    pub fn with_sample_rate(sample_rate: u32, expected_duration: TimestampUs) -> Self {
+        let sr = sample_rate.max(1);
+        Self {
+            sample_rate: sr,
+            expected_duration: TimestampUs(expected_duration.0.max(0)),
+            levels: Default::default(),
+            total_samples_ingested: 0,
+            partial_count: 0,
+            partial_min: 0.0,
+            partial_max: 0.0,
+            finished: false,
+        }
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.finished
+    }
+
+    pub fn level_len(&self, level: usize) -> usize {
+        self.levels.get(level).map_or(0, Vec::len)
+    }
+
+    pub fn decoded_duration(&self) -> TimestampUs {
+        let us = (self.total_samples_ingested as u128 * 1_000_000) / self.sample_rate as u128;
+        TimestampUs(us.min(i64::MAX as u128) as i64)
+    }
+
+    pub fn progress_fraction(&self) -> f32 {
+        if self.finished {
+            return 1.0;
+        }
+        if self.expected_duration.0 <= 0 {
+            return 0.0;
+        }
+        (self.decoded_duration().0 as f32 / self.expected_duration.0 as f32).clamp(0.0, 1.0)
+    }
+
+    fn samples_per_l0_bucket(&self) -> usize {
+        ((self.sample_rate as usize * LEVEL0_BUCKET_US as usize) / 1_000_000).max(1)
+    }
+
+    pub fn push_pcm_chunk(&mut self, samples: &[f32]) {
+        let bucket_samples = self.samples_per_l0_bucket();
+        for &raw in samples {
+            let s = if raw.is_finite() {
+                raw.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            if self.partial_count == 0 {
+                self.partial_min = s;
+                self.partial_max = s;
+            } else {
+                if s < self.partial_min {
+                    self.partial_min = s;
+                }
+                if s > self.partial_max {
+                    self.partial_max = s;
+                }
+            }
+            self.partial_count += 1;
+            self.total_samples_ingested += 1;
+
+            if self.partial_count >= bucket_samples {
+                let b = PeakBucket::from_f32_bounds(self.partial_min, self.partial_max);
+                self.push_l0_bucket(b);
+                self.partial_count = 0;
+                self.partial_min = 0.0;
+                self.partial_max = 0.0;
+            }
+        }
+    }
+
+    pub fn finish(&mut self) {
+        if self.partial_count > 0 {
+            let b = PeakBucket::from_f32_bounds(self.partial_min, self.partial_max);
+            self.push_l0_bucket(b);
+            self.partial_count = 0;
+            self.partial_min = 0.0;
+            self.partial_max = 0.0;
+        }
+        // Flush trailing partial rollups into upper mipmap levels.
+        for lvl in 1..NUM_LEVELS {
+            let child_len = self.levels[lvl - 1].len();
+            let expected_parent_len = child_len.div_ceil(LOD_FACTOR);
+            if self.levels[lvl].len() < expected_parent_len {
+                let start = self.levels[lvl].len() * LOD_FACTOR;
+                let mut merged = self.levels[lvl - 1][start];
+                for &b in &self.levels[lvl - 1][start + 1..] {
+                    merged = merged.merge(b);
+                }
+                self.levels[lvl].push(merged);
+            }
+        }
+        self.finished = true;
+    }
+
+    fn push_l0_bucket(&mut self, bucket: PeakBucket) {
+        self.levels[0].push(bucket);
+        for lvl in 1..NUM_LEVELS {
+            let child_len = self.levels[lvl - 1].len();
+            if child_len % LOD_FACTOR == 0 {
+                let start = child_len - LOD_FACTOR;
+                let mut merged = self.levels[lvl - 1][start];
+                for &b in &self.levels[lvl - 1][start + 1..child_len] {
+                    merged = merged.merge(b);
+                }
+                self.levels[lvl].push(merged);
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Queries exactly `target_columns` min/max peak buckets covering `range`.
+    /// Picks the optimal mipmap LOD automatically so zooming from hours to milliseconds is O(columns).
+    pub fn query_peaks(&self, range: TimeRange, target_columns: usize) -> Vec<PeakBucket> {
+        if target_columns == 0 || self.levels[0].is_empty() {
+            return vec![PeakBucket::SILENT; target_columns];
+        }
+        let span_us = range.duration().0.max(1);
+        let us_per_col = span_us as f64 / target_columns as f64;
+
+        // Pick coarsest LOD whose bucket duration fits inside one output column.
+        let mut chosen_level = 0usize;
+        let mut bucket_us = LEVEL0_BUCKET_US;
+        for (lvl, buckets) in self.levels.iter().enumerate().skip(1) {
+            let next_us = bucket_us * LOD_FACTOR as i64;
+            if (next_us as f64) <= us_per_col && !buckets.is_empty() {
+                chosen_level = lvl;
+                bucket_us = next_us;
+            } else {
+                break;
+            }
+        }
+
+        let data = &self.levels[chosen_level];
+        let mut out = Vec::with_capacity(target_columns);
+        for col in 0..target_columns {
+            let t0 = range.start.0 as f64 + col as f64 * us_per_col;
+            let t1 = range.start.0 as f64 + (col + 1) as f64 * us_per_col;
+
+            let idx0 = ((t0 / bucket_us as f64).floor() as isize).max(0) as usize;
+            let idx1 = ((t1 / bucket_us as f64).ceil() as isize).max(0) as usize;
+
+            if idx0 >= data.len() {
+                out.push(PeakBucket::SILENT);
+                continue;
+            }
+            let end = idx1.max(idx0 + 1).min(data.len());
+            let mut acc = data[idx0];
+            for &b in &data[idx0 + 1..end] {
+                acc = acc.merge(b);
+            }
+            out.push(acc);
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_transient_spike_preserved_across_lods() {
+        // 10 seconds at 8kHz = 80,000 samples -> 1,000 L0 buckets, 250 L1, 62 L2, 15 L3.
+        let mut pyr = PeakPyramid::new(TimestampUs::from_micros(10_000_000));
+        let mut pcm = vec![0.0f32; 80_000];
+        // Inject a single 1-sample transient spike at t = 5.0s (sample 40_000).
+        pcm[40_000] = 0.95;
+        pcm[40_001] = -0.85;
+
+        // Stream in irregular chunks to test progressive boundary handling.
+        for chunk in pcm.chunks(1_023) {
+            pyr.push_pcm_chunk(chunk);
+        }
+        pyr.finish();
+
+        assert!(pyr.is_finished());
+        assert_eq!(pyr.progress_fraction(), 1.0);
+        assert_eq!(pyr.level_len(0), 1_000);
+        assert_eq!(pyr.level_len(1), 250);
+        assert!(pyr.level_len(3) >= 15);
+
+        // Zoomed-out query (entire 10s in 10 columns -> uses Level 3!) must still preserve the spike!
+        let zoomed_out = pyr.query_peaks(
+            TimeRange::new(TimestampUs::ZERO, TimestampUs::from_micros(10_000_000)).unwrap(),
+            10,
+        );
+        assert_eq!(zoomed_out.len(), 10);
+        assert!(zoomed_out[0].peak_abs_f32() < 0.01);
+        assert!(zoomed_out[5].max_f32() > 0.90);
+        assert!(zoomed_out[5].min_f32() < -0.80);
+
+        // Zoomed-in query (4.9s..5.1s in 20 columns -> uses Level 0!) preserves exact spike timing.
+        let zoomed_in = pyr.query_peaks(
+            TimeRange::new(
+                TimestampUs::from_micros(4_900_000),
+                TimestampUs::from_micros(5_100_000),
+            )
+            .unwrap(),
+            20,
+        );
+        assert!(zoomed_in[10].max_f32() > 0.90);
+        assert!(zoomed_in[0].peak_abs_f32() < 0.01);
+    }
+
+    #[test]
+    fn test_silent_and_progressive_progress() {
+        let mut pyr = PeakPyramid::new(TimestampUs::from_micros(4_000_000));
+        assert_eq!(pyr.progress_fraction(), 0.0);
+        let empty = pyr.query_peaks(
+            TimeRange::new(TimestampUs::ZERO, TimestampUs::from_micros(4_000_000)).unwrap(),
+            8,
+        );
+        assert_eq!(empty, vec![PeakBucket::SILENT; 8]);
+
+        // Feed 2 seconds (halfway).
+        pyr.push_pcm_chunk(&vec![0.0f32; 16_000]);
+        assert!((pyr.progress_fraction() - 0.5).abs() < 0.02);
+    }
+}
