@@ -89,7 +89,9 @@ pub fn parse_mkv<R: Read + Seek>(
     reader.read_exact(&mut ebml_buf)?;
     for (id, payload) in iter_ebml_slice(&ebml_buf) {
         if id == ID_DOC_TYPE {
-            let dt = String::from_utf8_lossy(payload).trim_end_matches('\0').to_string();
+            let dt = String::from_utf8_lossy(payload)
+                .trim_end_matches('\0')
+                .to_string();
             if dt == "webm" {
                 state.format_name = "webm".to_string();
             } else if dt != "matroska" {
@@ -148,8 +150,10 @@ pub fn parse_mkv<R: Read + Seek>(
             .min(segment_end);
 
         visited_offsets.insert(elem_pos.saturating_sub(segment_data_offset));
-        if matches!(id, ID_SEEK_HEAD | ID_INFO | ID_TRACKS | ID_CUES | ID_CHAPTERS)
-            && size <= MAX_METADATA_ELEM_BYTES
+        if matches!(
+            id,
+            ID_SEEK_HEAD | ID_INFO | ID_TRACKS | ID_CUES | ID_CHAPTERS
+        ) && size <= MAX_METADATA_ELEM_BYTES
         {
             let mut buf = vec![0u8; size as usize];
             reader.read_exact(&mut buf)?;

@@ -53,6 +53,21 @@ pub fn panel_card(_theme: &Theme) -> container::Style {
     }
 }
 
+pub fn hud_pill(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgba(
+            0.055, 0.067, 0.090, 0.90,
+        ))),
+        text_color: Some(TEXT_PRIMARY),
+        border: Border {
+            color: BORDER_STRONG,
+            width: 1.0,
+            radius: 7.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
 pub fn toolbar_bar(_theme: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Color(BG_PANEL)),

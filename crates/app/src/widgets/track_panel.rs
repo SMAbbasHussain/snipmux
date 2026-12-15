@@ -56,7 +56,9 @@ pub fn view<'a, Message: Clone + 'a>(
         let idx = t.index;
         let row_widget = container(
             row![
-                checkbox(is_selected).on_toggle(move |_| on_toggle(idx)).size(15),
+                checkbox(is_selected)
+                    .on_toggle(move |_| on_toggle(idx))
+                    .size(15),
                 badge,
                 column![
                     text(format!("#{}  {}", t.index, details.join(" · ")))
@@ -80,16 +82,10 @@ pub fn view<'a, Message: Clone + 'a>(
         list = list.push(row_widget);
     }
 
-    container(
-        column![
-            header,
-            scrollable(list).height(Length::Fill),
-        ]
-        .spacing(8),
-    )
-    .padding(10)
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(theme::panel_card)
-    .into()
+    container(column![header, scrollable(list).height(Length::Fill),].spacing(8))
+        .padding(10)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(theme::panel_card)
+        .into()
 }

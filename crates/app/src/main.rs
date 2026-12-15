@@ -25,8 +25,8 @@ fn main() -> iced::Result {
     .subscription(AppState::subscription)
     .theme(theme::studio_theme())
     .window(window::Settings {
-        size: Size::new(1280.0, 800.0),
-        min_size: Some(Size::new(900.0, 580.0)),
+        size: Size::new(1220.0, 740.0),
+        min_size: Some(Size::new(880.0, 540.0)),
         ..window::Settings::default()
     })
     .run()

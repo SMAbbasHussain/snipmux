@@ -79,11 +79,15 @@ pub fn view<'a, Message: Clone + 'a>(
         button(text("Merge into 1 file").size(12))
             .padding([6, 12])
             .style(theme::active_pill_button(mode == ExportMode::Merge))
-            .on_press_maybe((!is_running).then(|| on_action(ExportModalAction::SetMode(ExportMode::Merge)))),
+            .on_press_maybe(
+                (!is_running).then(|| on_action(ExportModalAction::SetMode(ExportMode::Merge)))
+            ),
         button(text("Separate clips").size(12))
             .padding([6, 12])
             .style(theme::active_pill_button(mode == ExportMode::Separate))
-            .on_press_maybe((!is_running).then(|| on_action(ExportModalAction::SetMode(ExportMode::Separate)))),
+            .on_press_maybe(
+                (!is_running).then(|| on_action(ExportModalAction::SetMode(ExportMode::Separate)))
+            ),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
@@ -129,10 +133,20 @@ pub fn view<'a, Message: Clone + 'a>(
             let label = if paths.len() == 1 {
                 format!("Saved: {}", paths[0].display())
             } else {
-                format!("Saved {} files to {}", paths.len(), paths[0].parent().map(|p| p.display().to_string()).unwrap_or_default())
+                format!(
+                    "Saved {} files to {}",
+                    paths.len(),
+                    paths[0]
+                        .parent()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default()
+                )
             };
             let mut done_col = column![
-                text(label).size(12).font(Font::MONOSPACE).color(theme::ACCENT_CYAN),
+                text(label)
+                    .size(12)
+                    .font(Font::MONOSPACE)
+                    .color(theme::ACCENT_CYAN),
             ]
             .spacing(8);
             if let Some(p) = first
@@ -156,10 +170,14 @@ pub fn view<'a, Message: Clone + 'a>(
         }
         ExportPhase::Failed(err) => {
             body = body.push(
-                container(text(format!("Export failed: {err}")).size(12).color(theme::ACCENT_CORAL))
-                    .padding(10)
-                    .width(Length::Fill)
-                    .style(theme::pill_badge(theme::ACCENT_CORAL)),
+                container(
+                    text(format!("Export failed: {err}"))
+                        .size(12)
+                        .color(theme::ACCENT_CORAL),
+                )
+                .padding(10)
+                .width(Length::Fill)
+                .style(theme::pill_badge(theme::ACCENT_CORAL)),
             );
         }
     }

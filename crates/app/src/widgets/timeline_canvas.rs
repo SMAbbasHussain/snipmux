@@ -191,8 +191,8 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
                         let dx = local_x - prev;
                         state.last_pan_x = Some(local_x);
                         let span = (self.data.view_end.0 - self.data.view_start.0).max(1) as f64;
-                        let delta_us = (-(dx as f64) / bounds.width.max(1.0) as f64 * span).round()
-                            as i64;
+                        let delta_us =
+                            (-(dx as f64) / bounds.width.max(1.0) as f64 * span).round() as i64;
                         Some(
                             Action::publish((self.on_event)(TimelineEvent::Pan { delta_us }))
                                 .and_capture(),
@@ -528,7 +528,11 @@ fn draw_keyframes(frame: &mut Frame, data: &TimelineCanvas<'_>, w: f32, track_to
 
     for &kf in kfs[start_idx..end_idx].iter().step_by(stride) {
         let x = data.time_to_x(kf, w);
-        frame.fill_rectangle(Point::new(x - 1.0, track_top + 1.0), Size::new(2.0, 8.0), color);
+        frame.fill_rectangle(
+            Point::new(x - 1.0, track_top + 1.0),
+            Size::new(2.0, 8.0),
+            color,
+        );
     }
 }
 

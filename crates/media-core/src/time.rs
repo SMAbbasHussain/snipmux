@@ -17,7 +17,9 @@ pub enum TimeParseError {
 }
 
 /// Exact integer timestamp in microseconds (zero floating-point drift).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 pub struct TimestampUs(pub i64);
 
 impl TimestampUs {
@@ -255,6 +257,9 @@ mod tests {
 
         // PTS slightly earlier than start_offset clamps to zero on the timeline.
         let earlier_pts = TimestampUs::from_micros(10_400_000);
-        assert_eq!(earlier_pts.normalize_against(start_offset), TimestampUs::ZERO);
+        assert_eq!(
+            earlier_pts.normalize_against(start_offset),
+            TimestampUs::ZERO
+        );
     }
 }

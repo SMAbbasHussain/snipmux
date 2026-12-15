@@ -149,7 +149,10 @@ impl AppState {
                         .set_title("Open Video or Audio File")
                         .add_filter(
                             "Media Files",
-                            &["mp4", "mkv", "mov", "webm", "ts", "m2ts", "avi", "m4v", "flv", "mp3", "wav", "flac"],
+                            &[
+                                "mp4", "mkv", "mov", "webm", "ts", "m2ts", "avi", "m4v", "flv",
+                                "mp3", "wav", "flac",
+                            ],
                         )
                         .pick_file()
                         .await
@@ -174,11 +177,7 @@ impl AppState {
                 self.status_message = Some(format!("Indexing {}...", path.display()));
                 self.export_open = false;
                 Task::perform(
-                    async move {
-                        probe_media(&tools, &path)
-                            .await
-                            .map_err(|e| e.to_string())
-                    },
+                    async move { probe_media(&tools, &path).await.map_err(|e| e.to_string()) },
                     Message::MediaProbed,
                 )
             }
@@ -714,7 +713,8 @@ impl AppState {
         if let Some(ref mut sess) = self.session {
             let total = sess.info.duration.0.max(1);
             let span = sess.view_end.0 - sess.view_start.0;
-            let new_start = (sess.view_start.0.saturating_add(delta_us)).clamp(0, (total - span).max(0));
+            let new_start =
+                (sess.view_start.0.saturating_add(delta_us)).clamp(0, (total - span).max(0));
             sess.view_start = TimestampUs(new_start);
             sess.view_end = TimestampUs((new_start + span).min(total));
         }
@@ -754,7 +754,10 @@ impl AppState {
 
     fn view_top_bar(&self) -> Element<'_, Message> {
         let brand = row![
-            text("SNIPMUX").size(14).font(Font::MONOSPACE).color(theme::ACCENT_CYAN),
+            text("SNIPMUX")
+                .size(14)
+                .font(Font::MONOSPACE)
+                .color(theme::ACCENT_CYAN),
             container(text("PURE RUST · LOSSLESS").size(9.5).font(Font::MONOSPACE))
                 .padding([2, 6])
                 .style(theme::pill_badge(theme::ACCENT_BLUE)),
@@ -889,8 +892,8 @@ impl AppState {
         };
 
         let hud_top = container(
-            row![
-                container(
+            container(
+                row![
                     text(format!(
                         "{} / {}",
                         sess.playhead.format_hms_ms(),
@@ -898,14 +901,14 @@ impl AppState {
                     ))
                     .size(12)
                     .font(Font::MONOSPACE)
-                    .color(theme::TEXT_PRIMARY)
-                )
-                .padding([4, 8])
-                .style(theme::panel_card),
-                kf_badge,
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
+                    .color(theme::TEXT_PRIMARY),
+                    kf_badge,
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding([5, 9])
+            .style(theme::hud_pill),
         )
         .padding(10);
 
@@ -916,23 +919,30 @@ impl AppState {
 
         let transport = container(
             row![
-                button(text(if sess.playing { "Pause (Space)" } else { "Play (Space)" }).size(12))
-                    .padding([6, 14])
-                    .style(theme::primary_button)
-                    .on_press(Message::TogglePlayPause),
-                button(text("◀ KF").size(11.5))
+                button(
+                    text(if sess.playing {
+                        "Pause (Space)"
+                    } else {
+                        "Play (Space)"
+                    })
+                    .size(12)
+                )
+                .padding([6, 14])
+                .style(theme::primary_button)
+                .on_press(Message::TogglePlayPause),
+                button(text("« KF").size(11.5).font(Font::MONOSPACE))
                     .padding([6, 9])
                     .style(theme::secondary_button)
                     .on_press(Message::StepKeyframe(-1)),
-                button(text("◀ 1f").size(11.5))
+                button(text("‹ 1f").size(11.5).font(Font::MONOSPACE))
                     .padding([6, 9])
                     .style(theme::secondary_button)
                     .on_press(Message::StepFrames(-1)),
-                button(text("1f ▶").size(11.5))
+                button(text("1f ›").size(11.5).font(Font::MONOSPACE))
                     .padding([6, 9])
                     .style(theme::secondary_button)
                     .on_press(Message::StepFrames(1)),
-                button(text("KF ▶").size(11.5))
+                button(text("KF »").size(11.5).font(Font::MONOSPACE))
                     .padding([6, 9])
                     .style(theme::secondary_button)
                     .on_press(Message::StepKeyframe(1)),
@@ -1010,11 +1020,15 @@ impl AppState {
         .width(310)
         .height(Length::Fill);
 
-        container(row![left_stage, right_sidebar].spacing(8).height(Length::Fill))
-            .padding(8)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        container(
+            row![left_stage, right_sidebar]
+                .spacing(8)
+                .height(Length::Fill),
+        )
+        .padding(8)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
     }
 }
 

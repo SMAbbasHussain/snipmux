@@ -12,7 +12,10 @@ pub enum TimelineError {
     #[error("segment {0} not found")]
     SegmentNotFound(u64),
     #[error("invalid segment bounds: start ({start}) must be strictly less than end ({end})")]
-    InvalidBounds { start: TimestampUs, end: TimestampUs },
+    InvalidBounds {
+        start: TimestampUs,
+        end: TimestampUs,
+    },
     #[error("split point {0} does not fall strictly inside any segment")]
     SplitPointNotInsideSegment(TimestampUs),
     #[error("cannot delete the last remaining segment")]
@@ -156,7 +159,10 @@ impl CutList {
             .ok_or(TimelineError::SegmentNotFound(segment_id))?;
         let end = self.segments[idx].end;
         if clamped >= end {
-            return Err(TimelineError::InvalidBounds { start: clamped, end });
+            return Err(TimelineError::InvalidBounds {
+                start: clamped,
+                end,
+            });
         }
         if self.segments[idx].start == clamped {
             return Ok(());
@@ -175,7 +181,10 @@ impl CutList {
             .ok_or(TimelineError::SegmentNotFound(segment_id))?;
         let start = self.segments[idx].start;
         if clamped <= start {
-            return Err(TimelineError::InvalidBounds { start, end: clamped });
+            return Err(TimelineError::InvalidBounds {
+                start,
+                end: clamped,
+            });
         }
         if self.segments[idx].end == clamped {
             return Ok(());

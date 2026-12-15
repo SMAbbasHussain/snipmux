@@ -101,7 +101,8 @@ pub struct AudioPlayer {
 
 impl AudioPlayer {
     pub fn new(clock: MasterClock) -> Self {
-        let buffer: Arc<Mutex<VecDeque<f32>>> = Arc::new(Mutex::new(VecDeque::with_capacity(65_536)));
+        let buffer: Arc<Mutex<VecDeque<f32>>> =
+            Arc::new(Mutex::new(VecDeque::with_capacity(65_536)));
         let volume_bits = Arc::new(AtomicU32::new(1.0f32.to_bits()));
         let (stream, sample_rate, channels) = init_cpal_output(buffer.clone(), volume_bits.clone());
 

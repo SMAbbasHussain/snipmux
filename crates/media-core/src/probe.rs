@@ -178,9 +178,18 @@ mod tests {
             TimestampUs::from_micros(2_000_000),
         ]);
         assert_eq!(idx.len(), 3);
-        assert_eq!(idx.nearest_before(TimestampUs::from_micros(2_000_000)), Some(TimestampUs::from_micros(2_000_000)));
-        assert_eq!(idx.prev_strict(TimestampUs::from_micros(2_000_000)), Some(TimestampUs::ZERO));
-        assert_eq!(idx.next_strict(TimestampUs::from_micros(2_000_000)), Some(TimestampUs::from_micros(6_000_000)));
+        assert_eq!(
+            idx.nearest_before(TimestampUs::from_micros(2_000_000)),
+            Some(TimestampUs::from_micros(2_000_000))
+        );
+        assert_eq!(
+            idx.prev_strict(TimestampUs::from_micros(2_000_000)),
+            Some(TimestampUs::ZERO)
+        );
+        assert_eq!(
+            idx.next_strict(TimestampUs::from_micros(2_000_000)),
+            Some(TimestampUs::from_micros(6_000_000))
+        );
         assert_eq!(idx.next_strict(TimestampUs::from_micros(6_000_000)), None);
         assert!(idx.is_keyframe(TimestampUs::from_micros(2_003_000), 5_000));
         assert!(!idx.is_keyframe(TimestampUs::from_micros(2_500_000), 5_000));

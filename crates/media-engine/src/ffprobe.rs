@@ -136,11 +136,7 @@ pub async fn probe_with_ffprobe(
                 .or_else(|| s.tags.get("LANGUAGE"))
                 .filter(|v| v.as_str() != "und")
                 .cloned();
-            let title = s
-                .tags
-                .get("title")
-                .or_else(|| s.tags.get("TITLE"))
-                .cloned();
+            let title = s.tags.get("title").or_else(|| s.tags.get("TITLE")).cloned();
             TrackInfo {
                 index: s.index,
                 kind,

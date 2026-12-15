@@ -114,19 +114,12 @@ pub fn view<'a, Message: Clone + 'a>(
         list = list.push(card);
     }
 
-    container(
-        column![
-            header,
-            quick_actions,
-            scrollable(list).height(Length::Fill),
-        ]
-        .spacing(8),
-    )
-    .padding(10)
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(theme::panel_card)
-    .into()
+    container(column![header, quick_actions, scrollable(list).height(Length::Fill),].spacing(8))
+        .padding(10)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(theme::panel_card)
+        .into()
 }
 
 use iced::Color;

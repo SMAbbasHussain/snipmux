@@ -388,11 +388,7 @@ fn decode_iso639_lang(packed: u16) -> Option<String> {
     let c3 = ((packed & 0x1F) as u8) + 0x60;
     if c1.is_ascii_lowercase() && c2.is_ascii_lowercase() && c3.is_ascii_lowercase() {
         let s = String::from_utf8(vec![c1, c2, c3]).ok()?;
-        if s == "und" {
-            None
-        } else {
-            Some(s)
-        }
+        if s == "und" { None } else { Some(s) }
     } else {
         None
     }
@@ -429,7 +425,9 @@ fn parse_stsd(data: &[u8], track: &mut ParsedTrack) {
             }
             if entry_payload.len() > 78 {
                 for (sub_cc, sub_payload) in iter_boxes(&entry_payload[78..]) {
-                    if &sub_cc == b"colr" && sub_payload.len() >= 10 && &sub_payload[0..4] == b"nclx"
+                    if &sub_cc == b"colr"
+                        && sub_payload.len() >= 10
+                        && &sub_payload[0..4] == b"nclx"
                     {
                         let matrix = u16::from_be_bytes(sub_payload[8..10].try_into().unwrap());
                         track.color_space = Some(match matrix {
@@ -594,7 +592,11 @@ fn extract_keyframes(track: &ParsedTrack, movie_timescale: u32) -> Vec<Timestamp
                 ctts_sample_start = end_sample;
                 ctts_idx += 1;
             }
-            track.ctts.get(ctts_idx).map(|(_, off)| *off as i64).unwrap_or(0)
+            track
+                .ctts
+                .get(ctts_idx)
+                .map(|(_, off)| *off as i64)
+                .unwrap_or(0)
         } else {
             0
         };
@@ -620,7 +622,11 @@ fn extract_keyframes(track: &ParsedTrack, movie_timescale: u32) -> Vec<Timestamp
     keyframes
 }
 
-fn estimate_fps(total_samples: u64, total_ticks: u64, timescale: u32) -> (Option<u32>, Option<u32>) {
+fn estimate_fps(
+    total_samples: u64,
+    total_ticks: u64,
+    timescale: u32,
+) -> (Option<u32>, Option<u32>) {
     if total_samples == 0 || total_ticks == 0 || timescale == 0 {
         return (None, None);
     }

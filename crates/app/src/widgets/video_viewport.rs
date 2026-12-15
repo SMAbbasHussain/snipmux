@@ -263,7 +263,13 @@ impl Primitive for YuvPrimitive {
         }
 
         if frame.generation != pipeline.last_uploaded_generation {
-            write_plane(queue, &pipeline.y_texture, &frame.y, frame.width, frame.height);
+            write_plane(
+                queue,
+                &pipeline.y_texture,
+                &frame.y,
+                frame.width,
+                frame.height,
+            );
             write_plane(
                 queue,
                 &pipeline.u_texture,
