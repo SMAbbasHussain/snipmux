@@ -10,6 +10,7 @@ pub mod ffprobe;
 pub mod probe_pipeline;
 pub mod snapshot;
 pub mod subtitles;
+pub mod thumbnails;
 pub mod transcribe;
 pub mod waveform_job;
 
@@ -27,6 +28,7 @@ pub use subtitles::{
     SubtitleExportMode, apply_subtitle_to_clip, escape_ffmpeg_filter_path,
     extract_embedded_subtitle,
 };
+pub use thumbnails::{ThumbnailFrame, ThumbnailStrip, spawn_thumbnail_extraction};
 pub use transcribe::{
     TranscribeProgress, TranscribeRequest, WhisperModelPreset, default_models_dir,
     discover_local_models, discover_whisper_cli, extract_whisper_wav_16k,

@@ -106,6 +106,7 @@ pub enum MenuCommand {
     ZoomIn,
     ZoomOut,
     ZoomFit,
+    ToggleTimelineThumbnails,
     SelectSidebarTab(SidebarTab),
     OpenShortcutsModal,
 }
@@ -126,6 +127,7 @@ pub struct MenuContext {
     pub playback_rate: f64,
     pub cut_mode: CutMode,
     pub sidebar_tab: SidebarTab,
+    pub show_thumbnails: bool,
     pub open_menu: Option<TopMenu>,
 }
 
@@ -564,6 +566,14 @@ pub fn view_dropdown_overlay<'a, Message: Clone + 'a>(
                     ctx.has_session,
                     false,
                     on_command(MenuCommand::ZoomFit),
+                ),
+                menu_sep(),
+                menu_item(
+                    "Timeline Filmstrip & Hover Preview",
+                    None,
+                    true,
+                    ctx.show_thumbnails,
+                    on_command(MenuCommand::ToggleTimelineThumbnails),
                 ),
                 menu_sep(),
                 menu_item(

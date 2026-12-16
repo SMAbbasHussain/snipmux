@@ -5,11 +5,11 @@ use crate::widgets::hint;
 use crate::widgets::menu_bar::{self, MenuCommand, MenuContext, TopMenu};
 use crate::widgets::segment_list::{self, SegmentAction};
 use crate::widgets::subtitle_panel::{self, SubtitleAction, TranscribePhase};
-use crate::widgets::timeline_canvas::{TimelineCanvas, TimelineEvent};
+use crate::widgets::timeline_canvas::{TimelineCanvas, TimelineEvent, TimelineThumbnail};
 use crate::widgets::track_panel;
 use crate::widgets::video_viewport::VideoViewport;
 use iced::keyboard::{self, Key, Modifiers, key::Named};
-use iced::widget::{button, canvas, column, container, row, rule, slider, stack, text};
+use iced::widget::{button, canvas, column, container, image, row, rule, slider, stack, text};
 use iced::{Alignment, Color, Element, Event, Font, Length, Padding, Subscription, Task, window};
 use media_core::{
     CutList, CutMode, MediaInfo, PeakPyramid, ProbeSource, ProjectFile, SilenceConfig, SnapMode,
@@ -18,10 +18,11 @@ use media_core::{
 };
 use media_engine::{
     AudioPlayer, ExportMode, ExportProgress, ExportRequest, MasterClock, SmartCutCodecHints,
-    SubtitleExportMode, ToolPaths, TranscribeProgress, TranscribeRequest, VideoDecoderHandle,
-    WhisperModelPreset, Yuv420Frame, capture_frame_snapshot, default_snapshot_filename,
-    discover_local_models, extract_embedded_subtitle, probe_media, run_lossless_export,
-    run_whisper_transcription, spawn_waveform_extraction,
+    SubtitleExportMode, ThumbnailStrip, ToolPaths, TranscribeProgress, TranscribeRequest,
+    VideoDecoderHandle, WhisperModelPreset, Yuv420Frame, capture_frame_snapshot,
+    default_snapshot_filename, discover_local_models, extract_embedded_subtitle, probe_media,
+    run_lossless_export, run_whisper_transcription, spawn_thumbnail_extraction,
+    spawn_waveform_extraction,
 };
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
@@ -82,6 +83,7 @@ pub enum Message {
     Redo,
     ZoomFit,
     ZoomBy(f64),
+    ToggleTimelineThumbnails,
     ToggleStream(usize),
     SelectSidebarTab(SidebarTab),
     Timeline(TimelineEvent),
@@ -125,6 +127,9 @@ struct LoadedSession {
     waveform_rx: Option<watch::Receiver<Arc<PeakPyramid>>>,
     waveform_cancel: Option<watch::Sender<bool>>,
     latest_waveform: Option<Arc<PeakPyramid>>,
+    thumb_rx: Option<watch::Receiver<Arc<ThumbnailStrip>>>,
+    thumb_cancel: Option<watch::Sender<bool>>,
+    thumbnails: Vec<TimelineThumbnail>,
     timeline_cache: canvas::Cache,
 }
 
@@ -171,6 +176,9 @@ impl Drop for LoadedSession {
         if let Some(tx) = self.waveform_cancel.take() {
             let _ = tx.send(true);
         }
+        if let Some(tx) = self.thumb_cancel.take() {
+            let _ = tx.send(true);
+        }
     }
 }
 
@@ -191,6 +199,7 @@ pub struct AppState {
     volume: f32,
     muted: bool,
     playback_rate: f64,
+    show_timeline_thumbnails: bool,
     sidebar_tab: SidebarTab,
     open_menu: Option<TopMenu>,
     shortcuts_open: bool,
@@ -258,6 +267,7 @@ impl AppState {
             volume: 1.0,
             muted: false,
             playback_rate: 1.0,
+            show_timeline_thumbnails: true,
             sidebar_tab: SidebarTab::Segments,
             open_menu: None,
             shortcuts_open: false,
@@ -333,7 +343,7 @@ impl AppState {
         let has_bg_work = self
             .session
             .as_ref()
-            .is_some_and(|s| s.waveform_rx.is_some())
+            .is_some_and(|s| s.waveform_rx.is_some() || s.thumb_rx.is_some())
             || matches!(
                 self.export_phase,
                 ExportPhase::Running(_) | ExportPhase::Cancelling
@@ -681,7 +691,7 @@ impl AppState {
                     Some(aud) => {
                         let (cancel_tx, cancel_rx) = watch::channel(false);
                         let rx = spawn_waveform_extraction(
-                            tools,
+                            tools.clone(),
                             info.path.clone(),
                             aud.index,
                             duration,
@@ -690,6 +700,24 @@ impl AppState {
                         (Some(rx), Some(cancel_tx))
                     }
                     None => (None, None),
+                };
+
+                let (thumb_rx, thumb_cancel) = if cfg!(test) {
+                    (None, None)
+                } else if let Some(vid) = info.primary_video_track() {
+                    let (cancel_tx, cancel_rx) = watch::channel(false);
+                    let rx = spawn_thumbnail_extraction(
+                        tools,
+                        info.path.clone(),
+                        vid.index,
+                        vid.width.unwrap_or(640),
+                        vid.height.unwrap_or(360),
+                        duration,
+                        cancel_rx,
+                    );
+                    (Some(rx), Some(cancel_tx))
+                } else {
+                    (None, None)
                 };
 
                 self.session = Some(LoadedSession {
@@ -711,6 +739,9 @@ impl AppState {
                     waveform_rx,
                     waveform_cancel,
                     latest_waveform: None,
+                    thumb_rx,
+                    thumb_cancel,
+                    thumbnails: Vec::new(),
                     timeline_cache: canvas::Cache::new(),
                 });
                 Task::none()
@@ -780,6 +811,56 @@ impl AppState {
                                     sess.invalidate_timeline_cache();
                                 }
                                 sess.waveform_rx = None;
+                            }
+                        }
+                    }
+                    if let Some(ref mut rx) = sess.thumb_rx {
+                        let sync_thumbs =
+                            |strip: &ThumbnailStrip, dest: &mut Vec<TimelineThumbnail>| {
+                                let existing = dest.len();
+                                if strip.len() > existing {
+                                    for f in &strip.frames()[existing..] {
+                                        dest.push(TimelineThumbnail {
+                                            pts: f.pts,
+                                            width: f.width,
+                                            height: f.height,
+                                            handle: image::Handle::from_rgba(
+                                                f.width,
+                                                f.height,
+                                                f.rgba.to_vec(),
+                                            ),
+                                        });
+                                    }
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                        match rx.has_changed() {
+                            Ok(true) => {
+                                let strip = rx.borrow_and_update().clone();
+                                if sync_thumbs(&strip, &mut sess.thumbnails) {
+                                    sess.invalidate_timeline_cache();
+                                }
+                                if strip.is_finished() {
+                                    sess.thumb_rx = None;
+                                }
+                            }
+                            Ok(false) => {
+                                let strip = rx.borrow().clone();
+                                if sync_thumbs(&strip, &mut sess.thumbnails) {
+                                    sess.invalidate_timeline_cache();
+                                }
+                                if strip.is_finished() {
+                                    sess.thumb_rx = None;
+                                }
+                            }
+                            Err(_) => {
+                                let strip = rx.borrow().clone();
+                                if sync_thumbs(&strip, &mut sess.thumbnails) {
+                                    sess.invalidate_timeline_cache();
+                                }
+                                sess.thumb_rx = None;
                             }
                         }
                     }
@@ -1037,6 +1118,14 @@ impl AppState {
                 if let Some(ref sess) = self.session {
                     let anchor = sess.playhead;
                     self.zoom_around(factor, anchor);
+                }
+                Task::none()
+            }
+
+            Message::ToggleTimelineThumbnails => {
+                self.show_timeline_thumbnails = !self.show_timeline_thumbnails;
+                if let Some(ref sess) = self.session {
+                    sess.invalidate_timeline_cache();
                 }
                 Task::none()
             }
@@ -1803,6 +1892,9 @@ impl AppState {
                     MenuCommand::ZoomIn => self.update(Message::ZoomBy(0.75)),
                     MenuCommand::ZoomOut => self.update(Message::ZoomBy(1.33)),
                     MenuCommand::ZoomFit => self.update(Message::ZoomFit),
+                    MenuCommand::ToggleTimelineThumbnails => {
+                        self.update(Message::ToggleTimelineThumbnails)
+                    }
                     MenuCommand::SelectSidebarTab(tab) => {
                         self.update(Message::SelectSidebarTab(tab))
                     }
@@ -2727,6 +2819,7 @@ impl AppState {
                 playback_rate: self.playback_rate,
                 cut_mode: self.cut_mode,
                 sidebar_tab: self.sidebar_tab,
+                show_thumbnails: self.show_timeline_thumbnails,
                 open_menu: self.open_menu,
             };
             if let Some(dropdown) =
@@ -3573,6 +3666,8 @@ impl AppState {
                 chapters: &sess.info.chapters,
                 snap_mode: self.effective_snap_mode(),
                 waveform: sess.latest_waveform.as_ref(),
+                thumbnails: &sess.thumbnails,
+                show_thumbnails: self.show_timeline_thumbnails,
                 subtitles: sess.subtitles.as_ref(),
                 subtitle_issue_ids: &sess.subtitle_issue_ids,
                 static_cache: &sess.timeline_cache,

@@ -333,3 +333,70 @@ async fn test_capture_frame_snapshot_png_and_jpg_native_resolution() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn test_progressive_thumbnail_extraction_and_nearest_lookup() {
+    let tools = ToolPaths::discover(None).expect("ffmpeg/ffprobe must be available");
+    let dir = std::env::temp_dir().join("snipmux_test_thumbs");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let clip = dir.join("thumbs_6s.mp4");
+    let status = Command::new(&tools.ffmpeg)
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=duration=6:size=320x180:rate=15",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            clip.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let info = probe_media(&tools, &clip).await.unwrap();
+    let vid = info.primary_video_track().unwrap();
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let mut rx = media_engine::spawn_thumbnail_extraction(
+        tools,
+        clip,
+        vid.index,
+        vid.width.unwrap_or(320),
+        vid.height.unwrap_or(180),
+        info.duration,
+        cancel_rx,
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let strip = loop {
+        let cur = rx.borrow().clone();
+        if cur.is_finished() {
+            break cur;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "thumbnail extraction timed out"
+        );
+        let _ = tokio::time::timeout(Duration::from_millis(200), rx.changed()).await;
+    };
+
+    assert!(
+        strip.len() >= 4,
+        "expected >=4 thumbnails for 6s clip, got {}",
+        strip.len()
+    );
+    for f in strip.frames() {
+        assert_eq!(f.rgba.len(), (f.width * f.height * 4) as usize);
+    }
+    let nearest = strip.nearest(TimestampUs::from_millis(3_000)).unwrap();
+    assert!((nearest.pts.0 - 3_000_000).abs() <= 2_000_000);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

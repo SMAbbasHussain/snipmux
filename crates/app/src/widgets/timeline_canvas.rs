@@ -1,6 +1,7 @@
 use crate::theme;
 use iced::mouse;
-use iced::widget::canvas::{self, Action, Canvas, Frame, Geometry, Path, Stroke, Text};
+use iced::widget::canvas::{self, Action, Canvas, Frame, Geometry, Image, Path, Stroke, Text};
+use iced::widget::image;
 use iced::{Color, Element, Event, Font, Length, Point, Rectangle, Renderer, Size, Theme};
 use media_core::{
     Chapter, CutList, KeyframeIndex, PeakPyramid, SnapMode, SubtitleTrack, TimeRange, TimestampUs,
@@ -76,6 +77,13 @@ enum DragKind {
     Pan,
 }
 
+pub struct TimelineThumbnail {
+    pub pts: TimestampUs,
+    pub width: u32,
+    pub height: u32,
+    pub handle: image::Handle,
+}
+
 pub struct TimelineCanvas<'a> {
     pub duration: TimestampUs,
     pub view_start: TimestampUs,
@@ -86,6 +94,8 @@ pub struct TimelineCanvas<'a> {
     pub chapters: &'a [Chapter],
     pub snap_mode: SnapMode,
     pub waveform: Option<&'a Arc<PeakPyramid>>,
+    pub thumbnails: &'a [TimelineThumbnail],
+    pub show_thumbnails: bool,
     pub subtitles: Option<&'a SubtitleTrack>,
     pub subtitle_issue_ids: &'a HashSet<u64>,
     pub static_cache: &'a canvas::Cache,
@@ -534,6 +544,30 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
                 // 1. Adaptive Time Ruler (major + minor sub-ticks)
                 draw_ruler(frame, &self.data, w, span_us);
 
+                // 1b. Subtle background filmstrip strip (cached in static_cache, zero playback cost)
+                if self.data.show_thumbnails && !self.data.thumbnails.is_empty() && track_h > 24.0 {
+                    let first = &self.data.thumbnails[0];
+                    let aspect =
+                        (first.width.max(1) as f32 / first.height.max(1) as f32).clamp(0.5, 3.0);
+                    let tile_h = (track_h - 2.0).max(16.0);
+                    let tile_w = (tile_h * aspect).clamp(48.0, 220.0);
+                    let mut tx = 0.0f32;
+                    while tx < w {
+                        let draw_w = (w - tx).min(tile_w);
+                        let center_t = self.data.x_to_time(tx + draw_w * 0.5, w);
+                        if let Some(thumb) = nearest_thumbnail(self.data.thumbnails, center_t) {
+                            frame.draw_image(
+                                Rectangle::new(
+                                    Point::new(tx, track_top + 1.0),
+                                    Size::new(draw_w, tile_h),
+                                ),
+                                Image::new(&thumb.handle).opacity(0.20_f32),
+                            );
+                        }
+                        tx += tile_w;
+                    }
+                }
+
                 // Precompute enabled segment pixel spans for dual-tone kept vs cut-out waveform coloring.
                 let enabled_spans: Vec<(f32, f32)> = self
                     .data
@@ -753,42 +787,88 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
         // Layer 2 (Dynamic overlay): hover crosshair + razor signal-vermilion playhead (~6 primitives).
         let mut overlay = Frame::new(renderer, bounds.size());
 
-        // 5. Hover Cursor Hairline & Timecode Pill
+        // 5. Hover Cursor Hairline, Timecode Pill & Optional Floating Thumbnail Preview
         if let Some(pos) = cursor.position_in(bounds) {
             let hover_t = self.data.x_to_time(pos.x, w);
             overlay.stroke(
                 &Path::line(Point::new(pos.x, track_top), Point::new(pos.x, h)),
                 Stroke::default()
-                    .with_color(Color::from_rgba(0.937, 0.945, 0.961, 0.22))
+                    .with_color(Color::from_rgba(0.937, 0.945, 0.961, 0.24))
                     .with_width(1.0),
             );
             let label = hover_t.format_hms_ms();
-            let tooltip_w = 88.0;
-            let tooltip_y = (sub_top - 22.0).max(track_top + 4.0);
-            let text_x = if pos.x + tooltip_w + 8.0 > w {
-                (pos.x - tooltip_w - 6.0).max(4.0)
+            if self.data.show_thumbnails
+                && let Some(thumb) = nearest_thumbnail(self.data.thumbnails, hover_t)
+                && track_h >= 68.0
+            {
+                let aspect =
+                    (thumb.width.max(1) as f32 / thumb.height.max(1) as f32).clamp(0.5, 2.5);
+                let max_img_h = (track_h - 30.0).clamp(38.0, 74.0);
+                let mut img_h = max_img_h;
+                let mut img_w = img_h * aspect;
+                if img_w > 136.0 {
+                    img_w = 136.0;
+                    img_h = (img_w / aspect).max(32.0);
+                }
+                let card_w = img_w + 8.0;
+                let card_h = img_h + 24.0;
+                let card_x = (pos.x - card_w * 0.5).clamp(4.0, (w - card_w - 4.0).max(4.0));
+                let card_y = (sub_top - card_h - 4.0).max(track_top + 3.0);
+                let card_rect =
+                    Path::rectangle(Point::new(card_x, card_y), Size::new(card_w, card_h));
+                overlay.fill(&card_rect, Color::from_rgba(0.059, 0.063, 0.071, 0.96));
+                overlay.stroke(
+                    &card_rect,
+                    Stroke::default()
+                        .with_color(theme::BORDER_FOCUS)
+                        .with_width(1.0),
+                );
+                overlay.draw_image(
+                    Rectangle::new(
+                        Point::new(card_x + 4.0, card_y + 4.0),
+                        Size::new(img_w, img_h),
+                    ),
+                    Image::new(&thumb.handle),
+                );
+                overlay.fill_text(Text {
+                    content: label,
+                    position: Point::new(
+                        card_x + (card_w - 78.0).max(6.0) * 0.5,
+                        card_y + img_h + 7.0,
+                    ),
+                    color: theme::TEXT_PRIMARY,
+                    size: 10.5.into(),
+                    font: Font::MONOSPACE,
+                    ..Text::default()
+                });
             } else {
-                pos.x + 7.0
-            };
-            let pill_rect = Path::rectangle(
-                Point::new(text_x - 4.0, tooltip_y),
-                Size::new(tooltip_w, 18.0),
-            );
-            overlay.fill(&pill_rect, Color::from_rgba(0.086, 0.094, 0.110, 0.94));
-            overlay.stroke(
-                &pill_rect,
-                Stroke::default()
-                    .with_color(theme::BORDER_FOCUS)
-                    .with_width(1.0),
-            );
-            overlay.fill_text(Text {
-                content: label,
-                position: Point::new(text_x + 1.0, tooltip_y + 3.0),
-                color: theme::TEXT_PRIMARY,
-                size: 10.5.into(),
-                font: Font::MONOSPACE,
-                ..Text::default()
-            });
+                let tooltip_w = 88.0;
+                let tooltip_y = (sub_top - 22.0).max(track_top + 4.0);
+                let text_x = if pos.x + tooltip_w + 8.0 > w {
+                    (pos.x - tooltip_w - 6.0).max(4.0)
+                } else {
+                    pos.x + 7.0
+                };
+                let pill_rect = Path::rectangle(
+                    Point::new(text_x - 4.0, tooltip_y),
+                    Size::new(tooltip_w, 18.0),
+                );
+                overlay.fill(&pill_rect, Color::from_rgba(0.086, 0.094, 0.110, 0.94));
+                overlay.stroke(
+                    &pill_rect,
+                    Stroke::default()
+                        .with_color(theme::BORDER_FOCUS)
+                        .with_width(1.0),
+                );
+                overlay.fill_text(Text {
+                    content: label,
+                    position: Point::new(text_x + 1.0, tooltip_y + 3.0),
+                    color: theme::TEXT_PRIMARY,
+                    size: 10.5.into(),
+                    font: Font::MONOSPACE,
+                    ..Text::default()
+                });
+            }
         }
 
         // 6. Signal-Vermilion Razor Playhead
@@ -853,6 +933,26 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
             return mouse::Interaction::Pointer;
         }
         mouse::Interaction::default()
+    }
+}
+
+fn nearest_thumbnail(thumbs: &[TimelineThumbnail], pts: TimestampUs) -> Option<&TimelineThumbnail> {
+    if thumbs.is_empty() {
+        return None;
+    }
+    let idx = thumbs.partition_point(|t| t.pts < pts);
+    if idx == 0 {
+        Some(&thumbs[0])
+    } else if idx >= thumbs.len() {
+        thumbs.last()
+    } else {
+        let prev = &thumbs[idx - 1];
+        let next = &thumbs[idx];
+        if (pts.0 - prev.pts.0).abs() <= (next.pts.0 - pts.0).abs() {
+            Some(prev)
+        } else {
+            Some(next)
+        }
     }
 }
 
