@@ -1,8 +1,9 @@
-use crate::metadata::ContainerMetadata;
+use crate::metadata::{ContainerMetadata, ExternalTrack, StreamMetadataOverride};
 use crate::probe::{Chapter, KeyframeIndex};
 use crate::subtitle::SubtitleTrack;
 use crate::time::{TimeRange, TimestampUs};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use thiserror::Error;
 
@@ -910,6 +911,10 @@ pub struct ProjectFile {
     pub metadata: ContainerMetadata,
     #[serde(default)]
     pub chapters: Vec<Chapter>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_tracks: Vec<ExternalTrack>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub stream_overrides: BTreeMap<usize, StreamMetadataOverride>,
 }
 
 #[derive(Deserialize)]
@@ -930,6 +935,10 @@ struct RawProjectFile {
     metadata: ContainerMetadata,
     #[serde(default)]
     chapters: Vec<Chapter>,
+    #[serde(default)]
+    external_tracks: Vec<ExternalTrack>,
+    #[serde(default)]
+    stream_overrides: BTreeMap<usize, StreamMetadataOverride>,
 }
 
 impl ProjectFile {
@@ -961,6 +970,8 @@ impl ProjectFile {
             subtitles,
             metadata: raw.metadata,
             chapters: raw.chapters,
+            external_tracks: raw.external_tracks,
+            stream_overrides: raw.stream_overrides,
         })
     }
 }
@@ -1151,6 +1162,8 @@ mod tests {
             subtitles: None,
             metadata: ContainerMetadata::default(),
             chapters: Vec::new(),
+            external_tracks: Vec::new(),
+            stream_overrides: BTreeMap::new(),
         };
         let encoded = project.to_json_pretty().unwrap();
         let decoded = ProjectFile::from_json(&encoded).unwrap();

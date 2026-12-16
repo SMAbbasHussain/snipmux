@@ -1,5 +1,6 @@
-use crate::{Chapter, EffectiveSegment, TimeRange, TimestampUs};
+use crate::{Chapter, EffectiveSegment, TimeRange, TimestampUs, TrackKind};
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 
 /// Lossless header-only display-matrix rotation (zero video re-encoding).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -69,6 +70,174 @@ impl ContainerMetadata {
 
     pub fn has_overrides(&self) -> bool {
         self.has_text_tags() || self.rotation != Rotation::Deg0
+    }
+}
+
+/// Kind of external media stream muxed losslessly alongside the primary file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ExternalTrackKind {
+    #[default]
+    Audio,
+    Subtitle,
+    Video,
+}
+
+impl ExternalTrackKind {
+    pub fn infer_from_path(path: &Path) -> Self {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        match ext.as_str() {
+            "srt" | "vtt" | "ass" | "ssa" | "sub" => Self::Subtitle,
+            "mp4" | "mkv" | "mov" | "webm" | "avi" | "ts" | "m2ts" | "m4v" => Self::Video,
+            _ => Self::Audio,
+        }
+    }
+
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::Audio => "EXT AUD",
+            Self::Subtitle => "EXT SUB",
+            Self::Video => "EXT VID",
+        }
+    }
+
+    pub fn map_spec(self) -> &'static str {
+        match self {
+            Self::Audio => "a:0",
+            Self::Subtitle => "s:0",
+            Self::Video => "v:0",
+        }
+    }
+}
+
+/// An external audio, subtitle, or video file to mux losslessly into exported outputs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalTrack {
+    pub path: PathBuf,
+    #[serde(default)]
+    pub kind: ExternalTrackKind,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub language: String,
+    /// Per-stream sync offset in milliseconds (`-30_000..=30_000`; positive delays playback).
+    #[serde(default)]
+    pub delay_ms: i64,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub is_forced: bool,
+}
+
+impl ExternalTrack {
+    pub fn from_path(path: PathBuf) -> Self {
+        let kind = ExternalTrackKind::infer_from_path(&path);
+        let title = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("External Track")
+            .to_string();
+        Self {
+            path,
+            kind,
+            title,
+            language: String::new(),
+            delay_ms: 0,
+            is_default: false,
+            is_forced: false,
+        }
+    }
+
+    pub fn display_name(&self) -> String {
+        self.path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("external")
+            .to_string()
+    }
+}
+
+/// Per-source-stream lossless metadata, disposition, and sync-delay overrides.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamMetadataOverride {
+    /// Custom track title (empty = keep original).
+    #[serde(default)]
+    pub title: String,
+    /// ISO 639-2 language tag (e.g. `"eng"`, `"jpn"`; empty = keep original).
+    #[serde(default)]
+    pub language: String,
+    /// Per-stream sync offset in milliseconds (`-30_000..=30_000`) applied via `-itsoffset`.
+    #[serde(default)]
+    pub delay_ms: i64,
+    /// Explicit `default` disposition flag (`None` = unchanged).
+    #[serde(default)]
+    pub is_default: Option<bool>,
+    /// Explicit `forced` disposition flag (`None` = unchanged).
+    #[serde(default)]
+    pub is_forced: Option<bool>,
+}
+
+impl StreamMetadataOverride {
+    pub fn is_empty(&self) -> bool {
+        self.title.trim().is_empty()
+            && self.language.trim().is_empty()
+            && self.delay_ms == 0
+            && self.is_default.is_none()
+            && self.is_forced.is_none()
+    }
+
+    pub fn clamp_delay_ms(ms: i64) -> i64 {
+        ms.clamp(-30_000, 30_000)
+    }
+}
+
+/// Common ISO 639-2 language tags for quick cycling in the Streams inspector.
+pub const COMMON_LANGUAGES: &[&str] = &[
+    "", "eng", "jpn", "spa", "fra", "deu", "por", "ita", "zho", "kor", "ara", "hin", "rus", "und",
+];
+
+/// Advances to the next ISO 639-2 language code in [`COMMON_LANGUAGES`].
+pub fn next_common_language(current: &str) -> String {
+    let cur = current.trim().to_ascii_lowercase();
+    let idx = COMMON_LANGUAGES
+        .iter()
+        .position(|&code| code == cur)
+        .map(|i| (i + 1) % COMMON_LANGUAGES.len())
+        .unwrap_or(1);
+    COMMON_LANGUAGES[idx].to_string()
+}
+
+/// Picks a clean container/file extension for lossless single-stream demuxing (`-c copy`).
+pub fn demux_extension_for_track(kind: TrackKind, codec_name: &str) -> &'static str {
+    let c = codec_name.trim().to_ascii_lowercase();
+    match kind {
+        TrackKind::Video => match c.as_str() {
+            "h264" | "avc1" | "hevc" | "h265" | "hvc1" | "av1" | "av01" => "mp4",
+            "vp8" | "vp9" => "webm",
+            _ => "mkv",
+        },
+        TrackKind::Audio => match c.as_str() {
+            "aac" => "m4a",
+            "mp3" => "mp3",
+            "opus" => "opus",
+            "vorbis" => "ogg",
+            "flac" => "flac",
+            "ac3" => "ac3",
+            "eac3" => "eac3",
+            s if s.starts_with("pcm_") => "wav",
+            _ => "mka",
+        },
+        TrackKind::Subtitle => match c.as_str() {
+            "ass" | "ssa" => "ass",
+            "webvtt" | "vtt" => "vtt",
+            "subrip" | "srt" | "mov_text" | "tx3g" | "text" => "srt",
+            "hdmv_pgs_subtitle" | "pgssub" => "sup",
+            _ => "mks",
+        },
+        TrackKind::Data | TrackKind::Other => "bin",
     }
 }
 
@@ -277,5 +446,32 @@ mod tests {
         assert_eq!(remapped[0].end, TimestampUs::from_millis(2_000));
         assert_eq!(remapped[1].start, TimestampUs::from_millis(2_000));
         assert_eq!(remapped[1].end, TimestampUs::from_millis(6_000));
+    }
+
+    #[test]
+    fn test_external_track_inference_and_demux_extensions() {
+        let aud = ExternalTrack::from_path(PathBuf::from("commentary.wav"));
+        assert_eq!(aud.kind, ExternalTrackKind::Audio);
+        assert_eq!(aud.title, "commentary");
+        let sub = ExternalTrack::from_path(PathBuf::from("captions.srt"));
+        assert_eq!(sub.kind, ExternalTrackKind::Subtitle);
+        let vid = ExternalTrack::from_path(PathBuf::from("broll.mkv"));
+        assert_eq!(vid.kind, ExternalTrackKind::Video);
+
+        assert_eq!(next_common_language(""), "eng");
+        assert_eq!(next_common_language("eng"), "jpn");
+        assert_eq!(next_common_language("und"), "");
+
+        assert_eq!(demux_extension_for_track(TrackKind::Video, "h264"), "mp4");
+        assert_eq!(demux_extension_for_track(TrackKind::Audio, "aac"), "m4a");
+        assert_eq!(
+            demux_extension_for_track(TrackKind::Audio, "pcm_s16le"),
+            "wav"
+        );
+        assert_eq!(
+            demux_extension_for_track(TrackKind::Subtitle, "mov_text"),
+            "srt"
+        );
+        assert_eq!(demux_extension_for_track(TrackKind::Subtitle, "ass"), "ass");
     }
 }

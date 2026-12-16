@@ -27,8 +27,10 @@ pub use export_preset::{
 };
 pub use joiner::{JoinCompatibility, JoinItem, validate_join_compatibility};
 pub use metadata::{
-    ContainerMetadata, Rotation, add_chapter_marker, chapters_from_segments,
-    escape_ffmetadata_value, remap_chapters_for_merged_ranges, serialize_ffmetadata,
+    COMMON_LANGUAGES, ContainerMetadata, ExternalTrack, ExternalTrackKind, Rotation,
+    StreamMetadataOverride, add_chapter_marker, chapters_from_segments, demux_extension_for_track,
+    escape_ffmetadata_value, next_common_language, remap_chapters_for_merged_ranges,
+    serialize_ffmetadata,
 };
 pub use prefs::{
     AppPreferences, MAX_RECENT_FILES, default_autosave_path, default_config_dir, default_prefs_path,

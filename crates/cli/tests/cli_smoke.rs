@@ -69,6 +69,8 @@ fn test_snipmux_cli_probe_export_cutlist_render_and_join() {
         subtitles: None,
         metadata: ContainerMetadata::default(),
         chapters: Vec::new(),
+        external_tracks: Vec::new(),
+        stream_overrides: std::collections::BTreeMap::new(),
     };
     let proj_path = dir.join("demo.snipmux.json");
     std::fs::write(&proj_path, project.to_json_pretty().unwrap()).unwrap();

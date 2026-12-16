@@ -273,6 +273,8 @@ async fn cmd_render(args: &[String]) -> Result<(), String> {
         metadata: project.metadata,
         chapters: project.chapters,
         filename_template,
+        external_tracks: project.external_tracks,
+        stream_overrides: project.stream_overrides,
         ..ExportRequest::default()
     };
 

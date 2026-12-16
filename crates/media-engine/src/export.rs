@@ -7,12 +7,13 @@ use crate::hw_encode::{
 use crate::subtitles::{SubtitleExportMode, apply_subtitle_to_clip_with_video_flag, replace_file};
 use media_core::{
     AudioExportFormat, AudioFilterPlan, AudioProcessingOptions, CaptionStylePreset, Chapter,
-    ContainerMetadata, DEFAULT_FILENAME_TEMPLATE, EffectiveSegment, ExportPreset, MediaInfo,
-    Rotation, SmartCutPlan, SubtitleTrack, TimeRange, TimestampUs, TrackKind, VideoEffects,
-    build_audio_filter_plan, build_video_fx_filter_complex, compute_target_video_bitrate_kbps,
+    ContainerMetadata, DEFAULT_FILENAME_TEMPLATE, EffectiveSegment, ExportPreset, ExternalTrack,
+    ExternalTrackKind, MediaInfo, Rotation, SmartCutPlan, StreamMetadataOverride, SubtitleTrack,
+    TimeRange, TimestampUs, TrackKind, VideoEffects, build_audio_filter_plan,
+    build_video_fx_filter_complex, compute_target_video_bitrate_kbps, demux_extension_for_track,
     format_segment_filename, remap_chapters_for_merged_ranges, serialize_ffmetadata,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -291,6 +292,11 @@ pub struct ExportRequest {
     pub reverse: bool,
     /// Optional source playhead timestamp whose frame is embedded losslessly as container cover art (`attached_pic`).
     pub cover_frame_pts: Option<TimestampUs>,
+    /// External audio, subtitle, or video files to mux losslessly into exported outputs.
+    pub external_tracks: Vec<ExternalTrack>,
+    /// Per-source-stream metadata, disposition (`default`/`forced`), and sync delay (`±ms`) overrides,
+    /// keyed by source stream index (`TrackInfo::index`).
+    pub stream_overrides: BTreeMap<usize, StreamMetadataOverride>,
 }
 
 impl Default for ExportRequest {
@@ -317,6 +323,8 @@ impl Default for ExportRequest {
             speed_factor: 1.0,
             reverse: false,
             cover_frame_pts: None,
+            external_tracks: Vec::new(),
+            stream_overrides: BTreeMap::new(),
         }
     }
 }
@@ -846,6 +854,39 @@ pub async fn run_lossless_export(
         }
     }
     drop(anim_stage_guard);
+
+    // Apply lossless per-stream sync delay (`-itsoffset`), language/title/disposition flags,
+    // and external audio/subtitle/video track muxing (skip on GIF/WebP and raw audio-only outputs).
+    let has_stream_overrides = req
+        .stream_overrides
+        .iter()
+        .any(|(src_idx, ovr)| req.selected_streams.contains(src_idx) && !ovr.is_empty());
+    let has_external_or_stream_mux = !req.export_preset.is_image_animation()
+        && !req.export_preset.is_audio_only()
+        && (!req.external_tracks.is_empty() || has_stream_overrides);
+    if has_external_or_stream_mux {
+        let total = produced_clips.len().max(1);
+        for (i, clip_path) in produced_clips.iter().enumerate() {
+            let _ = progress_tx.send(ExportProgress {
+                fraction: (0.95 + 0.02 * (i as f32 / total as f32)).min(0.97),
+                current_segment: i + 1,
+                total_segments: total,
+                status: format!("Muxing external tracks & stream flags ({}/{total})…", i + 1),
+            });
+            let clip_dur = clip_durations.get(i).copied().unwrap_or(TimestampUs::ZERO);
+            apply_stream_overrides_and_external_tracks(
+                tools,
+                clip_path,
+                &req.selected_streams,
+                &req.stream_overrides,
+                &req.external_tracks,
+                req.audio_options.mix_audio_tracks,
+                clip_dur,
+                &mut cancel_rx,
+            )
+            .await?;
+        }
+    }
 
     // Apply lossless container metadata, display-matrix rotation & chapters (skip on GIF/WebP and raw audio formats).
     let has_meta_step = !req.export_preset.is_image_animation()
@@ -1749,6 +1790,340 @@ async fn apply_metadata_rotation_and_chapters(
     replace_file(tmp_out.path(), clip_path).await?;
     tmp_out.disarm();
     Ok(())
+}
+
+/// Formats an FFmpeg `-disposition` flag string from optional `default`/`forced` overrides.
+fn format_disposition_arg(is_default: Option<bool>, is_forced: Option<bool>) -> Option<String> {
+    let mut parts = String::new();
+    match is_default {
+        Some(true) => parts.push_str("+default"),
+        Some(false) => parts.push_str("-default"),
+        None => {}
+    }
+    match is_forced {
+        Some(true) => parts.push_str("+forced"),
+        Some(false) => parts.push_str("-forced"),
+        None => {}
+    }
+    if parts.is_empty() { None } else { Some(parts) }
+}
+
+/// Losslessly applies per-stream sync offsets (`-itsoffset`), track language/title metadata,
+/// `default`/`forced` dispositions, and muxes any external audio/subtitle/video files.
+#[allow(clippy::too_many_arguments)]
+async fn apply_stream_overrides_and_external_tracks(
+    tools: &ToolPaths,
+    clip_path: &Path,
+    selected_streams: &[usize],
+    stream_overrides: &BTreeMap<usize, StreamMetadataOverride>,
+    external_tracks: &[ExternalTrack],
+    audio_was_mixed: bool,
+    clip_duration: TimestampUs,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<(), MediaEngineError> {
+    for ext in external_tracks {
+        if !ext.path.exists() {
+            return Err(MediaEngineError::InvalidExport(format!(
+                "external track file not found: {}",
+                ext.path.display()
+            )));
+        }
+    }
+
+    let probed = crate::ffprobe::probe_with_ffprobe(tools, clip_path).await?;
+    let clip_stream_count = probed.tracks.len();
+    let mut tmp_out = TempFileGuard::new(sibling_temp_output(clip_path));
+
+    let mut cmd = configure_command(&tools.ffmpeg);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
+
+    // Input 0 is always the base clip without offset.
+    cmd.arg("-i").arg(clip_path);
+    let mut next_input_idx: usize = 1;
+
+    // Resolve per-stream overrides for clip_path's streams.
+    // When audio wasn't mixed down, clip stream `i` maps directly to `selected_streams[i]`
+    // (any trailing streams such as soft-muxed subtitles are preserved untouched).
+    struct StreamPlan {
+        map_input_idx: usize,
+        map_spec: String,
+        codec_override: Option<&'static str>,
+        title: String,
+        language: String,
+        is_default: Option<bool>,
+        is_forced: Option<bool>,
+    }
+
+    let mut plans: Vec<StreamPlan> = Vec::with_capacity(clip_stream_count + external_tracks.len());
+    for clip_idx in 0..clip_stream_count {
+        let ovr = if !audio_was_mixed {
+            selected_streams
+                .get(clip_idx)
+                .and_then(|src_idx| stream_overrides.get(src_idx))
+        } else if probed
+            .tracks
+            .get(clip_idx)
+            .is_some_and(|t| t.kind == TrackKind::Video)
+        {
+            selected_streams
+                .first()
+                .and_then(|src_idx| stream_overrides.get(src_idx))
+        } else {
+            None
+        };
+
+        let map_input_idx = if let Some(o) = ovr
+            && o.delay_ms != 0
+        {
+            let secs = StreamMetadataOverride::clamp_delay_ms(o.delay_ms) as f64 / 1_000.0;
+            cmd.args(["-itsoffset", &format!("{secs:.3}")]);
+            cmd.arg("-i").arg(clip_path);
+            let idx = next_input_idx;
+            next_input_idx += 1;
+            idx
+        } else {
+            0
+        };
+
+        plans.push(StreamPlan {
+            map_input_idx,
+            map_spec: clip_idx.to_string(),
+            codec_override: None,
+            title: ovr.map(|o| o.title.trim().to_string()).unwrap_or_default(),
+            language: ovr
+                .map(|o| o.language.trim().to_ascii_lowercase())
+                .unwrap_or_default(),
+            is_default: ovr.and_then(|o| o.is_default),
+            is_forced: ovr.and_then(|o| o.is_forced),
+        });
+    }
+
+    let mp4_target = is_mp4_family(clip_path);
+    for ext in external_tracks {
+        if ext.delay_ms != 0 {
+            let secs = StreamMetadataOverride::clamp_delay_ms(ext.delay_ms) as f64 / 1_000.0;
+            cmd.args(["-itsoffset", &format!("{secs:.3}")]);
+        }
+        // Bound external audio length to the exported clip duration so background music stops
+        // cleanly at clip end without truncating clips when an audio voiceover is shorter.
+        if ext.kind == ExternalTrackKind::Audio && clip_duration > TimestampUs::ZERO {
+            cmd.args(["-t", &format!("{:.6}", clip_duration.as_secs_f64())]);
+        }
+        cmd.arg("-i").arg(&ext.path);
+        let in_idx = next_input_idx;
+        next_input_idx += 1;
+
+        let ext_file_ext = output_ext(&ext.path).to_ascii_lowercase();
+        let codec_override = match ext.kind {
+            ExternalTrackKind::Subtitle if mp4_target => Some("mov_text"),
+            ExternalTrackKind::Audio
+                if mp4_target && matches!(ext_file_ext.as_str(), "wav" | "ogg") =>
+            {
+                Some("aac")
+            }
+            _ => None,
+        };
+
+        plans.push(StreamPlan {
+            map_input_idx: in_idx,
+            map_spec: ext.kind.map_spec().to_string(),
+            codec_override,
+            title: ext.title.trim().to_string(),
+            language: ext.language.trim().to_ascii_lowercase(),
+            is_default: ext.is_default.then_some(true),
+            is_forced: ext.is_forced.then_some(true),
+        });
+    }
+
+    for plan in &plans {
+        cmd.args(["-map", &format!("{}:{}", plan.map_input_idx, plan.map_spec)]);
+    }
+    cmd.args(["-c", "copy"]);
+    for (out_idx, plan) in plans.iter().enumerate() {
+        if let Some(codec) = plan.codec_override {
+            cmd.args([&format!("-c:{out_idx}"), codec]);
+            if codec == "aac" {
+                cmd.args([&format!("-b:{out_idx}"), "192k"]);
+            }
+        }
+        if !plan.language.is_empty() {
+            cmd.args([
+                &format!("-metadata:s:{out_idx}"),
+                &format!("language={}", plan.language),
+            ]);
+        }
+        if !plan.title.is_empty() {
+            cmd.args([
+                &format!("-metadata:s:{out_idx}"),
+                &format!("title={}", plan.title),
+            ]);
+        }
+        if let Some(disp) = format_disposition_arg(plan.is_default, plan.is_forced) {
+            cmd.args([&format!("-disposition:{out_idx}"), &disp]);
+        }
+    }
+
+    if mp4_target {
+        cmd.args(["-movflags", "+faststart"]);
+    }
+
+    let mut child = cmd
+        .arg(tmp_out.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stderr_handle = child.stderr.take().map(|mut err_pipe| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut err_pipe, &mut buf).await;
+            String::from_utf8_lossy(&buf).trim().to_string()
+        })
+    });
+
+    let status = tokio::select! {
+        biased;
+        _ = cancel_rx.changed() => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(MediaEngineError::Cancelled);
+        }
+        res = child.wait() => res?,
+    };
+
+    if !status.success() {
+        let stderr = match stderr_handle {
+            Some(h) => h.await.unwrap_or_default(),
+            None => String::new(),
+        };
+        return Err(MediaEngineError::ProcessFailed {
+            tool: "ffmpeg",
+            message: if stderr.is_empty() {
+                "lossless stream/external-track mux failed".into()
+            } else {
+                stderr
+            },
+        });
+    }
+
+    replace_file(tmp_out.path(), clip_path).await?;
+    tmp_out.disarm();
+    Ok(())
+}
+
+/// Losslessly demuxes every video, audio, and subtitle stream from `info` into individual files
+/// inside `output_dir` using `-c copy` (converting MP4 `mov_text` to `.srt` automatically).
+pub async fn demux_all_tracks(
+    tools: &ToolPaths,
+    info: &MediaInfo,
+    output_dir: &Path,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<Vec<PathBuf>, MediaEngineError> {
+    let demuxable: Vec<_> = info
+        .tracks
+        .iter()
+        .filter(|t| {
+            matches!(
+                t.kind,
+                TrackKind::Video | TrackKind::Audio | TrackKind::Subtitle
+            )
+        })
+        .collect();
+    if demuxable.is_empty() {
+        return Err(MediaEngineError::InvalidExport(
+            "no video, audio, or subtitle tracks found to demux".into(),
+        ));
+    }
+    tokio::fs::create_dir_all(output_dir).await?;
+
+    let stem = info
+        .path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("media");
+    let mut outputs = Vec::with_capacity(demuxable.len());
+
+    for track in demuxable {
+        if *cancel_rx.borrow() {
+            return Err(MediaEngineError::Cancelled);
+        }
+        let kind_label = match track.kind {
+            TrackKind::Video => "video",
+            TrackKind::Audio => "audio",
+            TrackKind::Subtitle => "sub",
+            TrackKind::Data | TrackKind::Other => "data",
+        };
+        let lang_suffix = track
+            .language
+            .as_deref()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric()))
+            .map(|l| format!("_{}", l.to_ascii_lowercase()))
+            .unwrap_or_default();
+        let ext = demux_extension_for_track(track.kind, &track.codec_name);
+        let out_path = output_dir.join(format!(
+            "{stem}_track{:02}_{kind_label}{lang_suffix}.{ext}",
+            track.index
+        ));
+
+        let mut cmd = configure_command(&tools.ffmpeg);
+        cmd.args(["-hide_banner", "-loglevel", "error", "-y"])
+            .arg("-i")
+            .arg(&info.path)
+            .args(["-map", &format!("0:{}", track.index)]);
+
+        let codec_lower = track.codec_name.to_ascii_lowercase();
+        if track.kind == TrackKind::Subtitle
+            && matches!(codec_lower.as_str(), "mov_text" | "tx3g" | "text")
+        {
+            cmd.args(["-c:s", "srt"]);
+        } else {
+            cmd.args(["-c", "copy"]);
+        }
+        if matches!(ext, "mp4" | "m4a" | "mov") {
+            cmd.args(["-movflags", "+faststart"]);
+        }
+
+        let mut child = cmd
+            .arg(&out_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let stderr_handle = child.stderr.take().map(|mut err_pipe| {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let _ = tokio::io::AsyncReadExt::read_to_end(&mut err_pipe, &mut buf).await;
+                String::from_utf8_lossy(&buf).trim().to_string()
+            })
+        });
+
+        let status = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(MediaEngineError::Cancelled);
+            }
+            res = child.wait() => res?,
+        };
+
+        if !status.success() {
+            let stderr = match stderr_handle {
+                Some(h) => h.await.unwrap_or_default(),
+                None => String::new(),
+            };
+            return Err(MediaEngineError::ProcessFailed {
+                tool: "ffmpeg",
+                message: if stderr.is_empty() {
+                    format!("failed to demux track #{}", track.index)
+                } else {
+                    stderr
+                },
+            });
+        }
+        outputs.push(out_path);
+    }
+
+    Ok(outputs)
 }
 
 fn subtitle_status_label(mode: SubtitleExportMode) -> &'static str {

@@ -28,8 +28,8 @@ pub use decoder::{
 };
 pub use discovery::ToolPaths;
 pub use export::{
-    ExportMode, ExportProgress, ExportRequest, SmartCutCodecHints, format_concat_manifest,
-    run_lossless_export,
+    ExportMode, ExportProgress, ExportRequest, SmartCutCodecHints, demux_all_tracks,
+    format_concat_manifest, run_lossless_export,
 };
 pub use ffprobe::probe_with_ffprobe;
 pub use hw_encode::{

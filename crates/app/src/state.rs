@@ -18,11 +18,12 @@ use iced::widget::{
 use iced::{Alignment, Color, Element, Event, Font, Length, Padding, Subscription, Task, window};
 use media_core::{
     AppPreferences, AudioProcessingOptions, BlurRegion, BlurStyle, CaptionStylePreset, Chapter,
-    ContainerMetadata, CutList, CutListExportFormat, CutMode, ExportPreset, JoinItem,
-    MAX_RECENT_FILES, MediaInfo, PeakPyramid, PreviewCutsAction, ProbeSource, ProjectFile,
-    SilenceConfig, SnapMode, SubtitleFormat, SubtitleIssue, SubtitleLintConfig, SubtitleTrack,
-    TimeRange, TimestampUs, TrackKind, VideoEffects, add_chapter_marker, chapters_from_segments,
-    default_autosave_path, detect_silences_from_pyramid, estimate_export_bytes, export_cut_list,
+    ContainerMetadata, CutList, CutListExportFormat, CutMode, ExportPreset, ExternalTrack,
+    JoinItem, MAX_RECENT_FILES, MediaInfo, PeakPyramid, PreviewCutsAction, ProbeSource,
+    ProjectFile, SilenceConfig, SnapMode, StreamMetadataOverride, SubtitleFormat, SubtitleIssue,
+    SubtitleLintConfig, SubtitleTrack, TimeRange, TimestampUs, TrackKind, VideoEffects,
+    add_chapter_marker, chapters_from_segments, default_autosave_path,
+    detect_silences_from_pyramid, estimate_export_bytes, export_cut_list, next_common_language,
     non_silent_ranges, strip_markup_tags,
 };
 use media_engine::{
@@ -30,13 +31,13 @@ use media_engine::{
     DetectedHwEncoders, ExportMode, ExportProgress, ExportRequest, HwAccelMode, MasterClock,
     ModelDownloadProgress, SmartCutCodecHints, SubtitleExportMode, ThumbnailStrip, ToolPaths,
     TranscribeProgress, TranscribeRequest, VideoDecoderHandle, WhisperModelPreset, Yuv420Frame,
-    capture_frame_snapshot, default_snapshot_filename, detect_black_frames, detect_hw_encoders,
-    detect_scene_changes, discover_local_models, discover_whisper_cli, download_whisper_preset,
-    extract_embedded_subtitle, install_whisper_cli, probe_media, ranges_from_split_points,
-    run_batch_join, run_batch_queue, run_lossless_export, run_whisper_transcription,
-    spawn_thumbnail_extraction, spawn_waveform_extraction,
+    capture_frame_snapshot, default_snapshot_filename, demux_all_tracks, detect_black_frames,
+    detect_hw_encoders, detect_scene_changes, discover_local_models, discover_whisper_cli,
+    download_whisper_preset, extract_embedded_subtitle, install_whisper_cli, probe_media,
+    ranges_from_split_points, run_batch_join, run_batch_queue, run_lossless_export,
+    run_whisper_transcription, spawn_thumbnail_extraction, spawn_waveform_extraction,
 };
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -74,6 +75,8 @@ pub struct ExportSnapshot {
     pub cover_frame_pts: Option<TimestampUs>,
     pub metadata: ContainerMetadata,
     pub write_chapters: bool,
+    pub external_tracks: Vec<ExternalTrack>,
+    pub stream_overrides: BTreeMap<usize, StreamMetadataOverride>,
 }
 
 #[derive(Debug, Clone)]
@@ -122,6 +125,9 @@ pub enum Message {
     ClearVideoEffects,
     CropGuide(crop_guide::CropGuideEvent),
     Stream(StreamAction),
+    ExternalTrackPicked(u64, Option<PathBuf>),
+    DemuxDirPicked(u64, Option<PathBuf>),
+    DemuxFinished(u64, Result<Vec<PathBuf>, String>),
     SelectSidebarTab(SidebarTab),
     Timeline(TimelineEvent),
     Segment(SegmentAction),
@@ -168,6 +174,8 @@ struct LoadedSession {
     subtitle_issues: Vec<SubtitleIssue>,
     subtitle_issue_ids: HashSet<u64>,
     selected_streams: BTreeSet<usize>,
+    external_tracks: Vec<ExternalTrack>,
+    stream_overrides: BTreeMap<usize, StreamMetadataOverride>,
     active_audio_stream: Option<usize>,
     playhead: TimestampUs,
     view_start: TimestampUs,
@@ -270,6 +278,8 @@ pub struct AppState {
     open_menu: Option<TopMenu>,
     shortcuts_open: bool,
     renaming_segment: Option<(u64, String)>,
+    renaming_stream: Option<(usize, String)>,
+    demux_busy: bool,
     last_segment_click: Option<(u64, Instant)>,
     editing_cue: Option<(u64, String)>,
     subtitle_search_open: bool,
@@ -416,6 +426,8 @@ impl AppState {
             open_menu: None,
             shortcuts_open: false,
             renaming_segment: None,
+            renaming_stream: None,
+            demux_busy: false,
             last_segment_click: None,
             editing_cue: None,
             subtitle_search_open: false,
@@ -724,6 +736,8 @@ impl AppState {
                         subtitles: sess.subtitles.clone(),
                         metadata: self.export_metadata.clone(),
                         chapters: sess.chapters.clone(),
+                        external_tracks: sess.external_tracks.clone(),
+                        stream_overrides: sess.stream_overrides.clone(),
                     };
                     match project.to_json_pretty() {
                         Ok(json) => match std::fs::write(&dest, json) {
@@ -902,6 +916,9 @@ impl AppState {
                 let mut cut_list = CutList::new(duration);
                 let mut chapters = info.chapters.clone();
                 let mut restored_subtitles: Option<SubtitleTrack> = None;
+                let mut restored_external_tracks: Vec<ExternalTrack> = Vec::new();
+                let mut restored_stream_overrides: BTreeMap<usize, StreamMetadataOverride> =
+                    BTreeMap::new();
                 self.export_metadata = ContainerMetadata::default();
                 self.export_write_chapters = true;
 
@@ -913,6 +930,8 @@ impl AppState {
                     cut_list.sanitize_for_duration(duration);
                     restored_subtitles = proj.subtitles;
                     self.export_metadata = proj.metadata;
+                    restored_external_tracks = proj.external_tracks;
+                    restored_stream_overrides = proj.stream_overrides;
                     if !proj.chapters.is_empty() {
                         chapters = proj.chapters;
                     }
@@ -1023,6 +1042,8 @@ impl AppState {
                 self.export_speed_factor = 1.0;
                 self.export_reverse = false;
                 self.export_embed_cover = false;
+                self.renaming_stream = None;
+                self.demux_busy = false;
                 if self.overlay_mode != ViewportOverlayMode::Guide9x16 {
                     self.overlay_mode = ViewportOverlayMode::Off;
                 }
@@ -1035,6 +1056,8 @@ impl AppState {
                     subtitle_issues,
                     subtitle_issue_ids,
                     selected_streams,
+                    external_tracks: restored_external_tracks,
+                    stream_overrides: restored_stream_overrides,
                     active_audio_stream,
                     playhead: TimestampUs::ZERO,
                     view_start: TimestampUs::ZERO,
@@ -1672,6 +1695,7 @@ impl AppState {
                     {
                         sess.selected_streams.insert(idx);
                     }
+                    self.write_autosave();
                     Task::none()
                 }
                 StreamAction::SetPreviewAudio(idx) => {
@@ -1692,11 +1716,327 @@ impl AppState {
                     ));
                     Task::none()
                 }
+                StreamAction::AdjustDelayMs(idx, delta_ms) => {
+                    if let Some(ref mut sess) = self.session {
+                        let entry = sess.stream_overrides.entry(idx).or_default();
+                        entry.delay_ms =
+                            StreamMetadataOverride::clamp_delay_ms(entry.delay_ms + delta_ms);
+                        let cur = entry.delay_ms;
+                        if entry.is_empty() {
+                            sess.stream_overrides.remove(&idx);
+                        }
+                        self.status_message =
+                            Some(format!("Track #{idx} lossless sync offset: {cur:+} ms"));
+                        self.write_autosave();
+                    }
+                    Task::none()
+                }
+                StreamAction::ResetDelayMs(idx) => {
+                    if let Some(ref mut sess) = self.session
+                        && let Some(entry) = sess.stream_overrides.get_mut(&idx)
+                    {
+                        entry.delay_ms = 0;
+                        if entry.is_empty() {
+                            sess.stream_overrides.remove(&idx);
+                        }
+                        self.status_message =
+                            Some(format!("Track #{idx} sync offset reset to 0 ms"));
+                        self.write_autosave();
+                    }
+                    Task::none()
+                }
+                StreamAction::CycleLanguage(idx) => {
+                    if let Some(ref mut sess) = self.session {
+                        let entry = sess.stream_overrides.entry(idx).or_default();
+                        let next = next_common_language(&entry.language);
+                        let label = if next.is_empty() {
+                            "source default".to_string()
+                        } else {
+                            next.to_ascii_uppercase()
+                        };
+                        entry.language = next;
+                        if entry.is_empty() {
+                            sess.stream_overrides.remove(&idx);
+                        }
+                        self.status_message =
+                            Some(format!("Track #{idx} language tag set to {label}"));
+                        self.write_autosave();
+                    }
+                    Task::none()
+                }
+                StreamAction::ToggleDefaultFlag(idx) => {
+                    if let Some(ref mut sess) = self.session {
+                        let entry = sess.stream_overrides.entry(idx).or_default();
+                        entry.is_default = match entry.is_default {
+                            Some(true) => None,
+                            _ => Some(true),
+                        };
+                        let on = entry.is_default == Some(true);
+                        if entry.is_empty() {
+                            sess.stream_overrides.remove(&idx);
+                        }
+                        self.status_message = Some(format!(
+                            "Track #{idx} default disposition {}",
+                            if on { "ON (+default)" } else { "cleared" }
+                        ));
+                        self.write_autosave();
+                    }
+                    Task::none()
+                }
+                StreamAction::ToggleForcedFlag(idx) => {
+                    if let Some(ref mut sess) = self.session {
+                        let entry = sess.stream_overrides.entry(idx).or_default();
+                        entry.is_forced = match entry.is_forced {
+                            Some(true) => None,
+                            _ => Some(true),
+                        };
+                        let on = entry.is_forced == Some(true);
+                        if entry.is_empty() {
+                            sess.stream_overrides.remove(&idx);
+                        }
+                        self.status_message = Some(format!(
+                            "Track #{idx} forced disposition {}",
+                            if on { "ON (+forced)" } else { "cleared" }
+                        ));
+                        self.write_autosave();
+                    }
+                    Task::none()
+                }
+                StreamAction::BeginRenameTrack(idx) => {
+                    if let Some(ref sess) = self.session {
+                        let existing = sess
+                            .stream_overrides
+                            .get(&idx)
+                            .map(|o| o.title.clone())
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| {
+                                sess.info
+                                    .tracks
+                                    .iter()
+                                    .find(|t| t.index == idx)
+                                    .and_then(|t| t.title.clone())
+                            })
+                            .unwrap_or_default();
+                        self.renaming_stream = Some((idx, existing));
+                    }
+                    Task::none()
+                }
+                StreamAction::RenameTrackInput(val) => {
+                    if let Some((_, ref mut draft)) = self.renaming_stream {
+                        *draft = val;
+                    }
+                    Task::none()
+                }
+                StreamAction::CommitRenameTrack => {
+                    if let Some((idx, draft)) = self.renaming_stream.take()
+                        && let Some(ref mut sess) = self.session
+                    {
+                        let entry = sess.stream_overrides.entry(idx).or_default();
+                        entry.title = draft.trim().to_string();
+                        let shown = entry.title.clone();
+                        if entry.is_empty() {
+                            sess.stream_overrides.remove(&idx);
+                        }
+                        self.status_message = Some(if shown.is_empty() {
+                            format!("Cleared custom title for track #{idx}")
+                        } else {
+                            format!("Track #{idx} title set to \"{shown}\"")
+                        });
+                        self.write_autosave();
+                    }
+                    Task::none()
+                }
+                StreamAction::CancelRenameTrack => {
+                    self.renaming_stream = None;
+                    Task::none()
+                }
+                StreamAction::AddExternalTrack => {
+                    let Some(ref sess) = self.session else {
+                        return Task::none();
+                    };
+                    let sid = self.session_id;
+                    let dir = sess.info.path.parent().map(PathBuf::from);
+                    Task::perform(
+                        async move {
+                            let mut dlg = rfd::AsyncFileDialog::new()
+                                .set_title("Attach External Audio, Subtitle, or Video Track")
+                                .add_filter(
+                                    "Audio / Subtitles / Video",
+                                    &[
+                                        "wav", "mp3", "aac", "m4a", "flac", "opus", "ogg", "ac3",
+                                        "srt", "vtt", "ass", "ssa", "mp4", "mkv", "mov", "webm",
+                                    ],
+                                );
+                            if let Some(d) = dir {
+                                dlg = dlg.set_directory(d);
+                            }
+                            dlg.pick_file().await.map(|h| h.path().to_path_buf())
+                        },
+                        move |opt| Message::ExternalTrackPicked(sid, opt),
+                    )
+                }
+                StreamAction::RemoveExternalTrack(ext_idx) => {
+                    if let Some(ref mut sess) = self.session
+                        && ext_idx < sess.external_tracks.len()
+                    {
+                        let removed = sess.external_tracks.remove(ext_idx);
+                        self.status_message = Some(format!(
+                            "Removed external track: {}",
+                            removed.display_name()
+                        ));
+                        self.write_autosave();
+                    }
+                    Task::none()
+                }
+                StreamAction::AdjustExternalDelayMs(ext_idx, delta_ms) => {
+                    if let Some(ref mut sess) = self.session
+                        && let Some(ext) = sess.external_tracks.get_mut(ext_idx)
+                    {
+                        ext.delay_ms =
+                            StreamMetadataOverride::clamp_delay_ms(ext.delay_ms + delta_ms);
+                        self.status_message = Some(format!(
+                            "External track \"{}\" sync offset: {:+} ms",
+                            ext.display_name(),
+                            ext.delay_ms
+                        ));
+                        self.write_autosave();
+                    }
+                    Task::none()
+                }
+                StreamAction::ResetExternalDelayMs(ext_idx) => {
+                    if let Some(ref mut sess) = self.session
+                        && let Some(ext) = sess.external_tracks.get_mut(ext_idx)
+                    {
+                        ext.delay_ms = 0;
+                        self.status_message = Some(format!(
+                            "External track \"{}\" sync offset reset to 0 ms",
+                            ext.display_name()
+                        ));
+                        self.write_autosave();
+                    }
+                    Task::none()
+                }
+                StreamAction::CycleExternalLanguage(ext_idx) => {
+                    if let Some(ref mut sess) = self.session
+                        && let Some(ext) = sess.external_tracks.get_mut(ext_idx)
+                    {
+                        ext.language = next_common_language(&ext.language);
+                        self.write_autosave();
+                    }
+                    Task::none()
+                }
+                StreamAction::ToggleExternalDefault(ext_idx) => {
+                    if let Some(ref mut sess) = self.session
+                        && let Some(ext) = sess.external_tracks.get_mut(ext_idx)
+                    {
+                        ext.is_default = !ext.is_default;
+                        self.write_autosave();
+                    }
+                    Task::none()
+                }
+                StreamAction::ToggleExternalForced(ext_idx) => {
+                    if let Some(ref mut sess) = self.session
+                        && let Some(ext) = sess.external_tracks.get_mut(ext_idx)
+                    {
+                        ext.is_forced = !ext.is_forced;
+                        self.write_autosave();
+                    }
+                    Task::none()
+                }
+                StreamAction::DemuxAllTracks => {
+                    if self.demux_busy {
+                        return Task::none();
+                    }
+                    let Some(ref sess) = self.session else {
+                        return Task::none();
+                    };
+                    let sid = self.session_id;
+                    let dir = sess.info.path.parent().map(PathBuf::from);
+                    Task::perform(
+                        async move {
+                            let mut dlg = rfd::AsyncFileDialog::new()
+                                .set_title("Choose Folder to Demux All Tracks Losslessly");
+                            if let Some(d) = dir {
+                                dlg = dlg.set_directory(d);
+                            }
+                            dlg.pick_folder().await.map(|h| h.path().to_path_buf())
+                        },
+                        move |opt| Message::DemuxDirPicked(sid, opt),
+                    )
+                }
             },
+
+            Message::ExternalTrackPicked(sid, Some(path)) => {
+                if sid != self.session_id {
+                    return Task::none();
+                }
+                if let Some(ref mut sess) = self.session {
+                    let ext = ExternalTrack::from_path(path);
+                    let name = ext.display_name();
+                    let badge = ext.kind.badge();
+                    sess.external_tracks.push(ext);
+                    self.sidebar_tab = SidebarTab::Streams;
+                    self.status_message = Some(format!(
+                        "Attached {badge} track \"{name}\" — will mux losslessly on export"
+                    ));
+                    self.write_autosave();
+                }
+                Task::none()
+            }
+
+            Message::ExternalTrackPicked(_, None) => Task::none(),
+
+            Message::DemuxDirPicked(sid, Some(out_dir)) => {
+                if sid != self.session_id || self.demux_busy {
+                    return Task::none();
+                }
+                let (Some(tools), Some(sess)) = (self.tools.clone(), self.session.as_ref()) else {
+                    return Task::none();
+                };
+                let info = sess.info.clone();
+                self.demux_busy = true;
+                self.status_message = Some("Demuxing all tracks losslessly…".into());
+                Task::perform(
+                    async move {
+                        let (_tx, mut rx) = watch::channel(false);
+                        demux_all_tracks(&tools, &info, &out_dir, &mut rx)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    move |res| Message::DemuxFinished(sid, res),
+                )
+            }
+
+            Message::DemuxDirPicked(_, None) => Task::none(),
+
+            Message::DemuxFinished(sid, res) => {
+                self.demux_busy = false;
+                if sid != self.session_id {
+                    return Task::none();
+                }
+                match res {
+                    Ok(files) => {
+                        self.status_message = Some(format!(
+                            "Demuxed {} tracks losslessly to {}",
+                            files.len(),
+                            files
+                                .first()
+                                .and_then(|p| p.parent())
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_default()
+                        ));
+                    }
+                    Err(err) => {
+                        self.status_message = Some(format!("Demux failed: {err}"));
+                    }
+                }
+                Task::none()
+            }
 
             Message::SelectSidebarTab(tab) => {
                 self.sidebar_tab = tab;
                 self.renaming_segment = None;
+                self.renaming_stream = None;
                 self.editing_cue = None;
                 Task::none()
             }
@@ -2527,6 +2867,8 @@ impl AppState {
                         cover_frame_pts: self.export_embed_cover.then_some(sess.playhead),
                         metadata: self.export_metadata.clone(),
                         write_chapters: self.export_write_chapters,
+                        external_tracks: sess.external_tracks.clone(),
+                        stream_overrides: sess.stream_overrides.clone(),
                     };
                     let stem = sess
                         .info
@@ -2640,6 +2982,8 @@ impl AppState {
                     speed_factor: snapshot.speed_factor,
                     reverse: snapshot.reverse,
                     cover_frame_pts: snapshot.cover_frame_pts,
+                    external_tracks: snapshot.external_tracks,
+                    stream_overrides: snapshot.stream_overrides,
                 };
 
                 Task::perform(
@@ -3124,6 +3468,12 @@ impl AppState {
                     }
                     MenuCommand::OpenBatchJoin => self.update(Message::OpenJoinModal),
                     MenuCommand::OpenBatchQueue => self.update(Message::OpenBatchModal),
+                    MenuCommand::AddExternalTrack => {
+                        self.update(Message::Stream(StreamAction::AddExternalTrack))
+                    }
+                    MenuCommand::DemuxAllTracks => {
+                        self.update(Message::Stream(StreamAction::DemuxAllTracks))
+                    }
                     MenuCommand::Export => self.update(Message::OpenExportModal),
                     MenuCommand::CloseMedia => self.update(Message::CloseMedia),
                     MenuCommand::Undo => self.update(Message::Undo),
@@ -3278,6 +3628,8 @@ impl AppState {
                 self.loading_path = None;
                 self.pending_project = None;
                 self.renaming_segment = None;
+                self.renaming_stream = None;
+                self.demux_busy = false;
                 self.last_segment_click = None;
                 self.editing_cue = None;
                 self.export_open = false;
@@ -4113,6 +4465,7 @@ impl AppState {
 
     fn is_typing_in_input(&self) -> bool {
         self.renaming_segment.is_some()
+            || self.renaming_stream.is_some()
             || self.editing_cue.is_some()
             || (self.sidebar_tab == SidebarTab::Subtitles && self.subtitle_search_open)
     }
@@ -4159,6 +4512,9 @@ impl AppState {
         // Never hijack typing inside inline text fields!
         if self.is_typing_in_input() {
             if key == Key::Named(Named::Escape) {
+                if self.renaming_stream.is_some() {
+                    return self.update(Message::Stream(StreamAction::CancelRenameTrack));
+                }
                 if self.editing_cue.is_some() {
                     return self.update(Message::Subtitle(SubtitleAction::CancelCueEdit));
                 }
@@ -4542,6 +4898,8 @@ impl AppState {
             subtitles: sess.subtitles.clone(),
             metadata: self.export_metadata.clone(),
             chapters: sess.chapters.clone(),
+            external_tracks: sess.external_tracks.clone(),
+            stream_overrides: sess.stream_overrides.clone(),
         };
         if let Ok(json) = project.to_json_pretty() {
             let path = default_autosave_path();
@@ -5878,10 +6236,13 @@ impl AppState {
                         "Import, edit, lint, or generate offline Whisper AI captions.",
                     ),
                     tab_btn(
-                        format!("Streams ({})", sess.info.tracks.len()),
+                        format!(
+                            "Streams ({})",
+                            sess.info.tracks.len() + sess.external_tracks.len()
+                        ),
                         SidebarTab::Streams,
                         "Streams Selector",
-                        "Choose which video, audio, and subtitle tracks are copied to the output file.",
+                        "Choose streams, attach external tracks, adjust sync delay/language/flags, or demux all tracks.",
                     ),
                 ]
                 .spacing(2),
@@ -5931,6 +6292,12 @@ impl AppState {
                 &sess.selected_streams,
                 sess.active_audio_stream,
                 &self.audio_options.track_gains_db,
+                &sess.stream_overrides,
+                &sess.external_tracks,
+                self.renaming_stream
+                    .as_ref()
+                    .map(|(idx, s)| (*idx, s.as_str())),
+                self.demux_busy,
                 sess.active_audio_stream.map(|_| {
                     sess.latest_waveform
                         .as_ref()
@@ -7090,5 +7457,41 @@ mod tests {
         assert_eq!(app.batch_files, vec![PathBuf::from("b.mp4")]);
         let _ = app.handle_shortcut(Key::Named(Named::Escape), Modifiers::empty());
         assert!(!app.batch_open);
+
+        // External track muxing, per-stream delay/language/title/disposition overrides.
+        let sid = app.session_id;
+        let _ = app.update(Message::ExternalTrackPicked(
+            sid,
+            Some(PathBuf::from("commentary.wav")),
+        ));
+        assert_eq!(app.session.as_ref().unwrap().external_tracks.len(), 1);
+        let _ = app.update(Message::Stream(StreamAction::AdjustExternalDelayMs(0, 150)));
+        let _ = app.update(Message::Stream(StreamAction::CycleExternalLanguage(0)));
+        let _ = app.update(Message::Stream(StreamAction::ToggleExternalDefault(0)));
+        let ext = &app.session.as_ref().unwrap().external_tracks[0];
+        assert_eq!(ext.delay_ms, 150);
+        assert_eq!(ext.language, "eng");
+        assert!(ext.is_default);
+
+        let _ = app.update(Message::Stream(StreamAction::AdjustDelayMs(1, -100)));
+        let _ = app.update(Message::Stream(StreamAction::CycleLanguage(1)));
+        let _ = app.update(Message::Stream(StreamAction::ToggleForcedFlag(1)));
+        let _ = app.update(Message::Stream(StreamAction::BeginRenameTrack(1)));
+        assert!(app.is_typing_in_input());
+        let _ = app.update(Message::Stream(StreamAction::RenameTrackInput(
+            "Main Mic".into(),
+        )));
+        let _ = app.update(Message::Stream(StreamAction::CommitRenameTrack));
+        let ovr = app
+            .session
+            .as_ref()
+            .unwrap()
+            .stream_overrides
+            .get(&1)
+            .unwrap();
+        assert_eq!(ovr.delay_ms, -100);
+        assert_eq!(ovr.language, "eng");
+        assert_eq!(ovr.is_forced, Some(true));
+        assert_eq!(ovr.title, "Main Mic");
     }
 }

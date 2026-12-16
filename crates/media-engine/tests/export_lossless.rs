@@ -1335,3 +1335,144 @@ async fn test_speed_timelapse_reverse_and_attached_cover_thumbnail() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn test_external_tracks_stream_delay_flags_and_demux_all() {
+    let tools = ToolPaths::discover(None).expect("ffmpeg + ffprobe must be installed");
+    let dir = std::env::temp_dir().join("snipmux_ext_tracks_demux_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("base.mkv");
+    let st = Command::new(&tools.ffmpeg)
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=25:duration=4",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=4",
+            "-c:v",
+            "libx264",
+            "-g",
+            "25",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            input.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    // Create an external audio commentary file (AAC M4A) and an external SRT subtitle file.
+    let ext_audio = dir.join("commentary.m4a");
+    let status = Command::new(&tools.ffmpeg)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=660:duration=6",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "96k",
+        ])
+        .arg(&ext_audio)
+        .status()
+        .expect("ffmpeg failed generating external audio");
+    assert!(status.success());
+
+    let ext_sub = dir.join("bonus.srt");
+    std::fs::write(&ext_sub, "1\n00:00:00,200 --> 00:00:02,000\nBonus track!\n").unwrap();
+
+    let info = probe_media(&tools, &input).await.unwrap();
+    let cut = CutList::new(info.duration);
+    let eff = cut.effective_cut_ranges(&info.keyframes, SnapMode::Exact);
+
+    let mut stream_overrides = std::collections::BTreeMap::new();
+    stream_overrides.insert(
+        1usize,
+        media_core::StreamMetadataOverride {
+            title: "Original Stereo".into(),
+            language: "eng".into(),
+            delay_ms: 150,
+            is_default: Some(true),
+            is_forced: None,
+        },
+    );
+
+    let mut ext_aud = media_core::ExternalTrack::from_path(ext_audio);
+    ext_aud.language = "jpn".into();
+    ext_aud.title = "Director Commentary".into();
+    ext_aud.delay_ms = 50;
+
+    let mut ext_srt = media_core::ExternalTrack::from_path(ext_sub);
+    ext_srt.language = "spa".into();
+    ext_srt.title = "Spanish Forced".into();
+    ext_srt.is_forced = true;
+
+    let out_mkv = dir.join("muxed_out.mkv");
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let (_c, crx) = watch::channel(false);
+    run_lossless_export(
+        &tools,
+        ExportRequest {
+            input: input.clone(),
+            output: out_mkv.clone(),
+            segments: eff,
+            smart_cut_hints: SmartCutCodecHints::from_media_info(&info),
+            selected_streams: info.default_selected_streams(),
+            mode: ExportMode::Merge,
+            external_tracks: vec![ext_aud, ext_srt],
+            stream_overrides,
+            ..ExportRequest::default()
+        },
+        tx,
+        crx,
+    )
+    .await
+    .unwrap();
+
+    let out_info = probe_with_ffprobe(&tools, &out_mkv).await.unwrap();
+    assert_eq!(
+        out_info.tracks.len(),
+        4,
+        "expected 1 video + 2 audio + 1 subtitle stream, got: {:?}",
+        out_info.tracks
+    );
+    assert_eq!(out_info.tracks[1].language.as_deref(), Some("eng"));
+    assert_eq!(out_info.tracks[1].title.as_deref(), Some("Original Stereo"));
+    assert_eq!(out_info.tracks[2].kind, media_core::TrackKind::Audio);
+    assert_eq!(out_info.tracks[2].language.as_deref(), Some("jpn"));
+    assert_eq!(
+        out_info.tracks[2].title.as_deref(),
+        Some("Director Commentary")
+    );
+    assert_eq!(out_info.tracks[3].kind, media_core::TrackKind::Subtitle);
+    assert_eq!(out_info.tracks[3].language.as_deref(), Some("spa"));
+
+    // Verify Demux All Tracks extracts all 4 streams cleanly into individual files!
+    let demux_dir = dir.join("demuxed");
+    let (_dc, mut dcrx) = watch::channel(false);
+    let demuxed = media_engine::demux_all_tracks(&tools, &out_info, &demux_dir, &mut dcrx)
+        .await
+        .unwrap();
+    assert_eq!(demuxed.len(), 4);
+    for p in &demuxed {
+        assert!(p.exists(), "missing demuxed track {}", p.display());
+        assert!(std::fs::metadata(p).unwrap().len() > 0);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
