@@ -7,31 +7,63 @@ use media_core::{
 };
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const RULER_HEIGHT: f32 = 28.0;
 const SUBTITLE_LANE_HEIGHT: f32 = 52.0;
 const SUBTITLE_HEADER_HEIGHT: f32 = 16.0;
 const HANDLE_HIT_PX: f32 = 9.0;
 const CUE_HANDLE_HIT_PX: f32 = 7.0;
+const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(450);
+const DOUBLE_CLICK_SLOP_PX: f32 = 10.0;
 
 #[derive(Debug, Clone)]
 pub enum TimelineEvent {
     Scrub(TimestampUs),
+    ClickTrack {
+        time: TimestampUs,
+        segment_id: Option<u64>,
+    },
+    FocusSegment(u64),
     BeginSegmentDrag(u64),
-    MoveSegmentStart { id: u64, time: TimestampUs },
-    MoveSegmentEnd { id: u64, time: TimestampUs },
-    SelectCue { id: u64, jump_to: TimestampUs },
-    BeginCueDrag { id: u64, jump_to: TimestampUs },
-    MoveCueStart { id: u64, time: TimestampUs },
-    MoveCueEnd { id: u64, time: TimestampUs },
-    Zoom { factor: f64, anchor: TimestampUs },
-    Pan { delta_us: i64 },
+    MoveSegmentStart {
+        id: u64,
+        time: TimestampUs,
+    },
+    MoveSegmentEnd {
+        id: u64,
+        time: TimestampUs,
+    },
+    SelectCue {
+        id: u64,
+        jump_to: TimestampUs,
+    },
+    BeginCueDrag {
+        id: u64,
+        jump_to: TimestampUs,
+    },
+    MoveCueStart {
+        id: u64,
+        time: TimestampUs,
+    },
+    MoveCueEnd {
+        id: u64,
+        time: TimestampUs,
+    },
+    Zoom {
+        factor: f64,
+        anchor: TimestampUs,
+    },
+    Pan {
+        delta_us: i64,
+    },
 }
 
 #[derive(Debug, Default)]
 pub struct TimelineInteractionState {
     drag: Option<DragKind>,
     last_pan_x: Option<f32>,
+    last_click: Option<(Instant, Point, Option<u64>)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -205,6 +237,31 @@ impl<'a> TimelineCanvas<'a> {
         }
         None
     }
+
+    fn hit_test_segment(&self, t: TimestampUs) -> Option<u64> {
+        let segments = self.cut_list.segments();
+        // Prefer enabled segments containing `t` (half-open `[start, end)` first so split seams
+        // pick the clip starting at the seam), then inclusive boundary, then disabled segments.
+        segments
+            .iter()
+            .find(|s| s.enabled && t >= s.start && t < s.end)
+            .or_else(|| {
+                segments
+                    .iter()
+                    .find(|s| s.enabled && t >= s.start && t <= s.end)
+            })
+            .or_else(|| {
+                segments
+                    .iter()
+                    .find(|s| !s.enabled && t >= s.start && t < s.end)
+            })
+            .or_else(|| {
+                segments
+                    .iter()
+                    .find(|s| !s.enabled && t >= s.start && t <= s.end)
+            })
+            .map(|s| s.id)
+    }
 }
 
 struct TimelineProgram<'a, Message> {
@@ -225,6 +282,7 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
         if let Event::Window(iced::window::Event::Unfocused) = event {
             state.drag = None;
             state.last_pan_x = None;
+            state.last_click = None;
             return None;
         }
         let Event::Mouse(mouse_event) = event else {
@@ -238,6 +296,7 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
                     self.data
                         .hit_test_cue_handle(pos, bounds.width, bounds.height)
                 {
+                    state.last_click = None;
                     state.drag = Some(cue_drag);
                     let (id, is_end) = match cue_drag {
                         DragKind::CueStart(id) => (id, false),
@@ -262,6 +321,7 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
                     self.data
                         .hit_test_cue_body(pos, bounds.width, bounds.height)
                 {
+                    state.last_click = None;
                     return Some(
                         Action::publish((self.on_event)(TimelineEvent::SelectCue {
                             id: cue_id,
@@ -273,6 +333,7 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
                 if let Some(handle_drag) =
                     self.data.hit_test_handle(pos, bounds.width, bounds.height)
                 {
+                    state.last_click = None;
                     state.drag = Some(handle_drag);
                     let id = match handle_drag {
                         DragKind::SegmentIn(id) | DragKind::SegmentOut(id) => id,
@@ -283,8 +344,39 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
                             .and_capture(),
                     );
                 }
-                state.drag = Some(DragKind::Playhead);
+
                 let t = self.data.x_to_time(pos.x, bounds.width);
+                let in_main_track =
+                    pos.y >= RULER_HEIGHT && pos.y < self.data.subtitle_lane_top(bounds.height);
+                if in_main_track {
+                    let hit_seg = self.data.hit_test_segment(t);
+                    if let Some(seg_id) = hit_seg
+                        && let Some((prev_at, prev_pos, Some(prev_id))) = state.last_click
+                        && prev_id == seg_id
+                        && prev_at.elapsed() <= DOUBLE_CLICK_WINDOW
+                        && (pos.x - prev_pos.x).abs() <= DOUBLE_CLICK_SLOP_PX
+                        && (pos.y - prev_pos.y).abs() <= DOUBLE_CLICK_SLOP_PX
+                    {
+                        state.last_click = None;
+                        state.drag = None;
+                        return Some(
+                            Action::publish((self.on_event)(TimelineEvent::FocusSegment(seg_id)))
+                                .and_capture(),
+                        );
+                    }
+                    state.last_click = Some((Instant::now(), pos, hit_seg));
+                    state.drag = Some(DragKind::Playhead);
+                    return Some(
+                        Action::publish((self.on_event)(TimelineEvent::ClickTrack {
+                            time: t,
+                            segment_id: hit_seg,
+                        }))
+                        .and_capture(),
+                    );
+                }
+
+                state.last_click = None;
+                state.drag = Some(DragKind::Playhead);
                 Some(Action::publish((self.on_event)(TimelineEvent::Scrub(t))).and_capture())
             }
             mouse::Event::ButtonPressed(mouse::Button::Middle) => {
@@ -307,6 +399,12 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
                 let local_x = (pos.x - bounds.x).clamp(0.0, bounds.width);
                 match drag {
                     DragKind::Playhead => {
+                        if let Some((_, prev_pos, _)) = state.last_click
+                            && ((local_x - prev_pos.x).abs() > DOUBLE_CLICK_SLOP_PX
+                                || ((pos.y - bounds.y) - prev_pos.y).abs() > DOUBLE_CLICK_SLOP_PX)
+                        {
+                            state.last_click = None;
+                        }
                         let t = self.data.x_to_time(local_x, bounds.width);
                         Some(
                             Action::publish((self.on_event)(TimelineEvent::Scrub(t))).and_capture(),

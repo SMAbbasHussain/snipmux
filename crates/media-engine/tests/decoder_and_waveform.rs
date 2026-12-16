@@ -177,3 +177,91 @@ async fn test_progressive_waveform_extraction_silence_then_tone() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn test_synchronized_playback_start_delivers_frame_zero_immediately() {
+    let tools = ToolPaths::discover(None).expect("ffmpeg/ffprobe must be available");
+    let dir = std::env::temp_dir().join("snipmux_test_sync_playback");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 4s clip with a single 4s GOP so starting at 1.8s requires mid-GOP decode.
+    let clip = dir.join("sync_start_4s.mp4");
+    let status = Command::new(&tools.ffmpeg)
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=4:size=320x180:rate=30",
+            "-c:v",
+            "libx264",
+            "-g",
+            "120",
+            clip.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let info = probe_media(&tools, &clip).await.unwrap();
+    let clock = MasterClock::new();
+    let decoder = VideoDecoderHandle::spawn(tools, &info, clock.clone());
+    let mut rx = decoder.frame_receiver();
+
+    let start_pts = TimestampUs::from_millis(1_800);
+    let epoch = clock.arm_playback(start_pts, true, true);
+    assert!(!clock.is_playing());
+    assert_eq!(clock.current_pts(), start_pts);
+
+    decoder.start_playback_epoch(start_pts, epoch);
+
+    // Simulate audio preroll completing 60ms after playback is armed.
+    let audio_clock = clock.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        audio_clock.mark_audio_ready(epoch);
+    });
+
+    // The very first delivered playback frame MUST be Frame 0 (`pts == start_pts`), never dropped!
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let first_frame = loop {
+        if let Some(f) = rx.borrow().clone() {
+            break f;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for synchronized playback Frame 0"
+        );
+        let _ = tokio::time::timeout(Duration::from_millis(200), rx.changed()).await;
+    };
+
+    assert_eq!(
+        first_frame.pts, start_pts,
+        "Frame 0 must not be dropped during playback startup"
+    );
+    assert!(clock.is_playing());
+
+    // Confirm subsequent frames keep advancing cleanly after Frame 0.
+    let second_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let second_frame = loop {
+        if let Some(f) = rx.borrow().clone()
+            && f.generation > first_frame.generation
+        {
+            break f;
+        }
+        assert!(
+            tokio::time::Instant::now() < second_deadline,
+            "timed out waiting for Frame 1 after synchronized start"
+        );
+        let _ = tokio::time::timeout(Duration::from_millis(200), rx.changed()).await;
+    };
+    assert!(second_frame.pts > first_frame.pts);
+
+    decoder.pause();
+    drop(decoder);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

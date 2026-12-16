@@ -32,8 +32,15 @@ pub struct Yuv420Frame {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DecoderCommand {
     Idle,
-    Scrub { seq: u64, pts: TimestampUs },
-    Play { seq: u64, from: TimestampUs },
+    Scrub {
+        seq: u64,
+        pts: TimestampUs,
+    },
+    Play {
+        seq: u64,
+        from: TimestampUs,
+        epoch: u64,
+    },
     Shutdown,
 }
 
@@ -127,11 +134,15 @@ impl VideoDecoderHandle {
     }
 
     pub fn start_playback(&self, from: TimestampUs) {
+        self.start_playback_epoch(from, 0);
+    }
+
+    pub fn start_playback_epoch(&self, from: TimestampUs, epoch: u64) {
         let seq = self.seq.fetch_add(1, Ordering::SeqCst);
         let cur_req = self.requested_scrub_seq.load(Ordering::SeqCst);
         self.completed_scrub_seq
             .fetch_max(cur_req, Ordering::SeqCst);
-        let _ = self.cmd_tx.send(DecoderCommand::Play { seq, from });
+        let _ = self.cmd_tx.send(DecoderCommand::Play { seq, from, epoch });
     }
 
     pub fn pause(&self) {
@@ -237,6 +248,10 @@ async fn decoder_actor_loop(
                         "-hide_banner",
                         "-loglevel",
                         "error",
+                        "-probesize",
+                        "524288",
+                        "-analyzeduration",
+                        "500000",
                         "-ss",
                         &seek_pts.format_ffmpeg_secs(),
                         "-i",
@@ -316,7 +331,7 @@ async fn decoder_actor_loop(
                     break 'actor;
                 }
             }
-            DecoderCommand::Play { from, .. } => {
+            DecoderCommand::Play { from, epoch, .. } => {
                 let start_pts = from.clamp(TimestampUs::ZERO, duration);
                 let _guard = WorkerGuard::enter(active_workers.clone(), &peak_active_workers);
 
@@ -326,6 +341,10 @@ async fn decoder_actor_loop(
                         "-hide_banner",
                         "-loglevel",
                         "error",
+                        "-probesize",
+                        "524288",
+                        "-analyzeduration",
+                        "500000",
                         "-ss",
                         &start_pts.format_ffmpeg_secs(),
                         "-i",
@@ -349,6 +368,7 @@ async fn decoder_actor_loop(
                     .stderr(Stdio::null());
 
                 let Ok(mut child) = command.spawn() else {
+                    clock.mark_video_ready(epoch);
                     if !cmd_rx.has_changed().unwrap_or(false) && cmd_rx.changed().await.is_err() {
                         break 'actor;
                     }
@@ -357,10 +377,12 @@ async fn decoder_actor_loop(
                 let Some(mut stdout) = child.stdout.take() else {
                     let _ = child.kill().await;
                     let _ = child.wait().await;
+                    clock.mark_video_ready(epoch);
                     continue 'actor;
                 };
 
                 let mut frame_index: i64 = 0;
+                let mut signaled_ready = false;
 
                 loop {
                     let read_result = tokio::select! {
@@ -377,40 +399,72 @@ async fn decoder_actor_loop(
                     };
 
                     if read_result.is_err() {
+                        if !signaled_ready {
+                            clock.mark_video_ready(epoch);
+                        }
                         let _ = child.wait().await;
                         break;
                     }
 
-                    let offset_us = ((frame_index as f64 * 1_000_000.0) / fps).round() as i64;
-                    let frame_pts = TimestampUs(start_pts.0.saturating_add(offset_us));
-                    frame_index += 1;
-
-                    // Pace video frames against the shared audio master clock without cumulative drift.
-                    loop {
-                        let clock_pts = clock.current_pts();
-                        let ahead_us = frame_pts.0.saturating_sub(clock_pts.0);
-                        if ahead_us <= 2_000 {
-                            break;
-                        }
-                        let wait_dur = Duration::from_micros(ahead_us.min(100_000) as u64);
-                        tokio::select! {
-                            biased;
-                            changed = cmd_rx.changed() => {
+                    // Release the synchronized A/V start gate on Frame 0 so `MasterClock` starts
+                    // at exact `start_pts` with zero dropped startup frames and tight lip-sync.
+                    if !signaled_ready {
+                        signaled_ready = true;
+                        clock.mark_video_ready(epoch);
+                        if epoch != 0 {
+                            let started = tokio::select! {
+                                biased;
+                                changed = cmd_rx.changed() => {
+                                    let _ = child.kill().await;
+                                    let _ = child.wait().await;
+                                    if changed.is_err() {
+                                        return;
+                                    }
+                                    continue 'actor;
+                                }
+                                ok = clock.wait_until_started(epoch, Duration::from_millis(800)) => ok,
+                            };
+                            if !started {
                                 let _ = child.kill().await;
                                 let _ = child.wait().await;
-                                if changed.is_err() {
-                                    return;
-                                }
                                 continue 'actor;
                             }
-                            _ = tokio::time::sleep(wait_dur) => {}
                         }
                     }
 
-                    let clock_pts = clock.current_pts();
-                    if frame_pts.0.saturating_sub(clock_pts.0) < -frame_step_us * 2 {
-                        // Drop late frame to catch up smoothly with audio clock.
-                        continue;
+                    let current_frame_idx = frame_index;
+                    let offset_us = ((current_frame_idx as f64 * 1_000_000.0) / fps).round() as i64;
+                    let frame_pts = TimestampUs(start_pts.0.saturating_add(offset_us));
+                    frame_index += 1;
+
+                    // Always present Frame 0 immediately; pace subsequent frames against MasterClock.
+                    if current_frame_idx > 0 {
+                        loop {
+                            let clock_pts = clock.current_pts();
+                            let ahead_us = frame_pts.0.saturating_sub(clock_pts.0);
+                            if ahead_us <= 2_000 {
+                                break;
+                            }
+                            let wait_dur = Duration::from_micros(ahead_us.min(100_000) as u64);
+                            tokio::select! {
+                                biased;
+                                changed = cmd_rx.changed() => {
+                                    let _ = child.kill().await;
+                                    let _ = child.wait().await;
+                                    if changed.is_err() {
+                                        return;
+                                    }
+                                    continue 'actor;
+                                }
+                                _ = tokio::time::sleep(wait_dur) => {}
+                            }
+                        }
+
+                        let clock_pts = clock.current_pts();
+                        if frame_pts.0.saturating_sub(clock_pts.0) < -frame_step_us * 3 {
+                            // Drop genuinely late frame to catch up smoothly with audio clock.
+                            continue;
+                        }
                     }
 
                     let gen_id = GLOBAL_FRAME_GEN.fetch_add(1, Ordering::Relaxed);

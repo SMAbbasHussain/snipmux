@@ -9,7 +9,6 @@ pub enum SegmentAction {
     Select(u64),
     Toggle(u64),
     Delete(u64),
-    JumpTo(TimestampUs),
     SplitAtPlayhead,
     AddAtPlayhead,
     InvertAll,
@@ -151,7 +150,6 @@ pub fn view<'a, Message: Clone + 'a>(
             && !keyframes.is_empty()
             && !keyframes.is_keyframe(seg.start, media_core::timeline::KEYFRAME_MATCH_TOLERANCE_US);
         let id = seg.id;
-        let seg_start = seg.start;
 
         let is_renaming = renaming.is_some_and(|(rid, _)| rid == id);
 
@@ -179,45 +177,43 @@ pub fn view<'a, Message: Clone + 'a>(
             .into()
         } else {
             let short_label = truncate_label(&seg.label, 19);
-            let mut left_group = row![
-                checkbox(seg.enabled)
-                    .on_toggle(move |_| on_action(SegmentAction::Toggle(id)))
-                    .size(14)
-                    .style(theme::studio_checkbox),
-                button(
-                    text(short_label)
-                        .size(12.5)
-                        .font(if is_active {
-                            theme::FONT_UI_SEMIBOLD
-                        } else {
-                            theme::FONT_UI_MEDIUM
-                        })
-                        .color(if seg.enabled {
-                            theme::TEXT_PRIMARY
-                        } else {
-                            theme::TEXT_MUTED
-                        }),
-                )
-                .padding([1, 4])
-                .style(theme::ghost_button)
-                .on_press(on_action(SegmentAction::Select(id))),
+            let mut title_content = row![
+                text(short_label)
+                    .size(12.5)
+                    .font(if is_active {
+                        theme::FONT_UI_SEMIBOLD
+                    } else {
+                        theme::FONT_UI_MEDIUM
+                    })
+                    .color(if seg.enabled {
+                        theme::TEXT_PRIMARY
+                    } else {
+                        theme::TEXT_MUTED
+                    }),
             ]
             .spacing(6)
             .align_y(Alignment::Center);
 
             if warn_keyframe {
-                left_group = left_group.push(
+                title_content = title_content.push(
                     container(text("MID-GOP").size(9).font(theme::FONT_MONO_SEMIBOLD))
                         .padding([2, 5])
                         .style(theme::micro_badge(theme::ACCENT_AMBER)),
                 );
             } else if smart_edge {
-                left_group = left_group.push(
+                title_content = title_content.push(
                     container(text("SMART").size(9).font(theme::FONT_MONO_SEMIBOLD))
                         .padding([2, 5])
                         .style(theme::micro_badge(theme::ACCENT_ICE)),
                 );
             }
+            title_content = title_content.push(container(text("")).width(Length::Fill));
+
+            let title_btn = button(title_content)
+                .padding([2, 4])
+                .width(Length::Fill)
+                .style(theme::ghost_button)
+                .on_press(on_action(SegmentAction::Select(id)));
 
             let rename_btn = button(icons::icon(icons::EDIT, 12.0, theme::TEXT_MUTED))
                 .padding([4, 5])
@@ -239,13 +235,23 @@ pub fn view<'a, Message: Clone + 'a>(
                 del_btn = del_btn.on_press(on_action(SegmentAction::Delete(id)));
             }
 
-            row![left_group.width(Length::Fill), rename_btn, del_btn,]
-                .spacing(2)
-                .align_y(Alignment::Center)
-                .into()
+            row![
+                checkbox(seg.enabled)
+                    .on_toggle(move |_| on_action(SegmentAction::Toggle(id)))
+                    .size(14)
+                    .style(theme::studio_checkbox),
+                title_btn,
+                rename_btn,
+                del_btn,
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center)
+            .into()
         };
 
-        // Clean borderless clickable timecode footer (proper en-dash, right-aligned duration)
+        // Clean borderless clickable timecode footer (proper en-dash, right-aligned duration).
+        // Routes through `Select(id)` so clicking or double-tapping anywhere on the card
+        // selects the clip, jumps to its start, and focuses/frames its duration on double-tap.
         let tc_color = if seg.enabled {
             theme::TEXT_SECONDARY
         } else {
@@ -273,7 +279,7 @@ pub fn view<'a, Message: Clone + 'a>(
         .padding([2, 4])
         .width(Length::Fill)
         .style(theme::ghost_button)
-        .on_press(on_action(SegmentAction::JumpTo(seg_start)));
+        .on_press(on_action(SegmentAction::Select(id)));
 
         let rail_color = if is_active && seg.enabled {
             theme::ACCENT_TEAL

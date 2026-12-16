@@ -23,10 +23,11 @@ use media_engine::{
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
 const MIN_TIMELINE_VIEW_US: i64 = 500_000; // 0.5s max zoom-in
+const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(450);
 const WHISPER_LANGUAGES: &[&str] = &["en", "auto", "es", "fr", "de", "ja", "zh"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -169,6 +170,7 @@ pub struct AppState {
     silence_cfg: SilenceConfig,
     sidebar_tab: SidebarTab,
     renaming_segment: Option<(u64, String)>,
+    last_segment_click: Option<(u64, Instant)>,
     editing_cue: Option<(u64, String)>,
     session: Option<LoadedSession>,
     export_open: bool,
@@ -230,6 +232,7 @@ impl AppState {
             silence_cfg: SilenceConfig::default(),
             sidebar_tab: SidebarTab::Segments,
             renaming_segment: None,
+            last_segment_click: None,
             editing_cue: None,
             session: None,
             export_open: false,
@@ -549,6 +552,7 @@ impl AppState {
                 // Explicitly drop previous session (audio stream + decoder + waveform worker) BEFORE
                 // opening the new `cpal::Stream` so exclusive audio backends never collide!
                 self.session = None;
+                self.last_segment_click = None;
 
                 let clock = MasterClock::new();
                 let audio = AudioPlayer::new(clock.clone());
@@ -719,11 +723,19 @@ impl AppState {
                         } else {
                             sess.playhead
                         };
+                        let has_video = sess.decoder.is_some();
                         let aud_idx = sess.info.primary_audio_track().map(|a| a.index);
-                        sess.audio
-                            .play_from(tools, sess.info.path.clone(), aud_idx, start);
+                        let has_audio = aud_idx.is_some() && sess.audio.has_output_stream();
+                        let epoch = sess.clock.arm_playback(start, has_video, has_audio);
+                        sess.audio.play_from_epoch(
+                            tools,
+                            sess.info.path.clone(),
+                            aud_idx,
+                            start,
+                            epoch,
+                        );
                         if let Some(ref dec) = sess.decoder {
-                            dec.start_playback(start);
+                            dec.start_playback_epoch(start, epoch);
                         }
                         sess.playing = true;
                         sess.awaiting_scrub_frame = false;
@@ -881,7 +893,24 @@ impl AppState {
 
             Message::Timeline(ev) => {
                 match ev {
-                    TimelineEvent::Scrub(t) => self.seek_to(t),
+                    TimelineEvent::Scrub(t) => {
+                        self.last_segment_click = None;
+                        self.seek_to(t);
+                    }
+                    TimelineEvent::ClickTrack { time, segment_id } => {
+                        self.last_segment_click = None;
+                        if let Some(id) = segment_id
+                            && let Some(ref mut sess) = self.session
+                            && sess.cut_list.set_active_segment(id).is_ok()
+                        {
+                            sess.invalidate_timeline_cache();
+                        }
+                        self.seek_to(time);
+                    }
+                    TimelineEvent::FocusSegment(id) => {
+                        self.last_segment_click = None;
+                        self.focus_segment_duration(id);
+                    }
                     TimelineEvent::BeginSegmentDrag(id) => {
                         if let Some(ref mut sess) = self.session {
                             let _ = sess.cut_list.set_active_segment(id);
@@ -1070,6 +1099,7 @@ impl AppState {
                                     Ok(()) => {
                                         sess.invalidate_timeline_cache();
                                         self.renaming_segment = None;
+                                        self.last_segment_click = None;
                                         self.status_message = Some(format!(
                                             "Auto-cut removed {} silence gap(s) -> {} clip(s)",
                                             silences.len(),
@@ -1084,10 +1114,31 @@ impl AppState {
                         }
                     }
                     SegmentAction::Select(id) => {
-                        if let Some(ref mut sess) = self.session
-                            && sess.cut_list.set_active_segment(id).is_ok()
-                        {
-                            sess.invalidate_timeline_cache();
+                        let is_double_tap =
+                            self.last_segment_click.is_some_and(|(prev_id, prev_at)| {
+                                prev_id == id && prev_at.elapsed() <= DOUBLE_CLICK_WINDOW
+                            });
+                        if is_double_tap {
+                            self.last_segment_click = None;
+                            self.focus_segment_duration(id);
+                        } else {
+                            let target = if let Some(ref mut sess) = self.session
+                                && sess.cut_list.set_active_segment(id).is_ok()
+                            {
+                                sess.invalidate_timeline_cache();
+                                sess.cut_list
+                                    .segments()
+                                    .iter()
+                                    .find(|s| s.id == id)
+                                    .map(|s| s.start)
+                            } else {
+                                None
+                            };
+                            if let Some(seg_start) = target {
+                                self.last_segment_click = Some((id, Instant::now()));
+                                self.seek_to(seg_start);
+                                self.ensure_time_visible(seg_start);
+                            }
                         }
                     }
                     SegmentAction::Toggle(id) => {
@@ -1102,6 +1153,7 @@ impl AppState {
                             match sess.cut_list.delete_segment(id) {
                                 Ok(()) => {
                                     sess.invalidate_timeline_cache();
+                                    self.last_segment_click = None;
                                     if self
                                         .renaming_segment
                                         .as_ref()
@@ -1113,9 +1165,6 @@ impl AppState {
                                 Err(e) => self.status_message = Some(e.to_string()),
                             }
                         }
-                    }
-                    SegmentAction::JumpTo(t) => {
-                        self.seek_to(t);
                     }
                     SegmentAction::SplitAtPlayhead => {
                         if let Some(ref mut sess) = self.session {
@@ -1160,6 +1209,7 @@ impl AppState {
                                 Ok(()) => {
                                     sess.invalidate_timeline_cache();
                                     self.renaming_segment = None;
+                                    self.last_segment_click = None;
                                     self.status_message =
                                         Some(format!("Loaded {count} chapter(s) as segments"));
                                 }
@@ -1172,6 +1222,7 @@ impl AppState {
                             sess.cut_list.reset();
                             sess.invalidate_timeline_cache();
                             self.renaming_segment = None;
+                            self.last_segment_click = None;
                         }
                     }
                 }
@@ -1544,6 +1595,7 @@ impl AppState {
         self.export_open = false;
         self.export_dialog_open = false;
         self.renaming_segment = None;
+        self.last_segment_click = None;
         self.editing_cue = None;
 
         // Pause currently playing audio immediately while probing the new media file.
@@ -2164,6 +2216,61 @@ impl AppState {
                 (sess.view_start.0.saturating_add(delta_us)).clamp(0, (total - span).max(0));
             sess.view_start = TimestampUs(new_start);
             sess.view_end = TimestampUs((new_start + span).min(total));
+            sess.invalidate_timeline_cache();
+        }
+    }
+
+    fn ensure_time_visible(&mut self, t: TimestampUs) {
+        if let Some(ref mut sess) = self.session {
+            let total = sess.info.duration.0.max(1);
+            let span = (sess.view_end.0 - sess.view_start.0).clamp(1, total);
+            if span >= total || (t >= sess.view_start && t <= sess.view_end) {
+                return;
+            }
+            let half = span / 2;
+            let new_start = t.0.saturating_sub(half).clamp(0, (total - span).max(0));
+            sess.view_start = TimestampUs(new_start);
+            sess.view_end = TimestampUs((new_start + span).min(total));
+            sess.invalidate_timeline_cache();
+        }
+    }
+
+    fn focus_segment_duration(&mut self, id: u64) {
+        let seg_range = if let Some(ref mut sess) = self.session
+            && sess.cut_list.set_active_segment(id).is_ok()
+        {
+            sess.cut_list
+                .segments()
+                .iter()
+                .find(|s| s.id == id)
+                .map(|s| (s.start, s.end, sess.playhead, sess.playing))
+        } else {
+            None
+        };
+        let Some((seg_start, seg_end, cur_playhead, was_playing)) = seg_range else {
+            return;
+        };
+
+        // Jump playhead to the clip start; if Tap 1 of a sidebar double-tap already kicked off
+        // a paused seek to this exact timestamp, keep that scrub decode running uninterrupted.
+        if was_playing || cur_playhead != seg_start {
+            self.seek_to(seg_start);
+        }
+
+        if let Some(ref mut sess) = self.session {
+            let total = sess.info.duration.0.max(1);
+            let seg_len = (seg_end.0 - seg_start.0).max(1);
+            let min_span = MIN_TIMELINE_VIEW_US.min(total);
+            let pad = ((seg_len as f64) * 0.06).round() as i64;
+            let desired_span =
+                (seg_len.saturating_add(pad.saturating_mul(2))).clamp(min_span, total);
+            let center = seg_start.0.saturating_add(seg_len / 2);
+            let new_start = center
+                .saturating_sub(desired_span / 2)
+                .clamp(0, (total - desired_span).max(0));
+            let new_end = (new_start.saturating_add(desired_span)).min(total);
+            sess.view_start = TimestampUs(new_start);
+            sess.view_end = TimestampUs(new_end.max(new_start + 1));
             sess.invalidate_timeline_cache();
         }
     }
@@ -3445,5 +3552,99 @@ mod tests {
         assert_eq!(app.tick_interval(), Some(Duration::from_millis(50)));
         app.export_phase = ExportPhase::Ready;
         assert_eq!(app.tick_interval(), None);
+    }
+
+    #[tokio::test]
+    async fn test_app_state_clip_click_and_double_tap_focus_duration() {
+        let (mut app, _) = AppState::boot(None);
+        let _ = app.update(Message::MediaProbed(0, Ok(sample_media_info())));
+
+        // Create 3 clips: [0s..3s], [3s..6s], [6s..10s].
+        let _ = app.update(Message::Seek(TimestampUs::from_millis(3_000)));
+        let _ = app.update(Message::Segment(SegmentAction::SplitAtPlayhead));
+        let _ = app.update(Message::Seek(TimestampUs::from_millis(6_000)));
+        let _ = app.update(Message::Segment(SegmentAction::SplitAtPlayhead));
+
+        let (id1, id2, id3) = {
+            let segs = app.session.as_ref().unwrap().cut_list.segments();
+            assert_eq!(segs.len(), 3);
+            (segs[0].id, segs[1].id, segs[2].id)
+        };
+
+        // Single-clicking each clip in sequence ALWAYS selects it AND jumps playhead to its start.
+        let _ = app.update(Message::Segment(SegmentAction::Select(id2)));
+        {
+            let sess = app.session.as_ref().unwrap();
+            assert_eq!(sess.cut_list.active_segment_id(), Some(id2));
+            assert_eq!(sess.playhead, TimestampUs::from_millis(3_000));
+        }
+
+        let _ = app.update(Message::Segment(SegmentAction::Select(id3)));
+        {
+            let sess = app.session.as_ref().unwrap();
+            assert_eq!(sess.cut_list.active_segment_id(), Some(id3));
+            assert_eq!(sess.playhead, TimestampUs::from_millis(6_000));
+        }
+
+        let _ = app.update(Message::Segment(SegmentAction::Select(id1)));
+        {
+            let sess = app.session.as_ref().unwrap();
+            assert_eq!(sess.cut_list.active_segment_id(), Some(id1));
+            assert_eq!(sess.playhead, TimestampUs::ZERO);
+        }
+
+        // Double-tapping Clip 2 selects it, jumps to 3s, and frames its [3s..6s] duration.
+        let _ = app.update(Message::Segment(SegmentAction::Select(id2)));
+        let _ = app.update(Message::Segment(SegmentAction::Select(id2)));
+        {
+            let sess = app.session.as_ref().unwrap();
+            assert_eq!(sess.cut_list.active_segment_id(), Some(id2));
+            assert_eq!(sess.playhead, TimestampUs::from_millis(3_000));
+            assert!(sess.view_start <= TimestampUs::from_millis(3_000));
+            assert!(sess.view_end >= TimestampUs::from_millis(6_000));
+            assert!(
+                sess.view_end.0 - sess.view_start.0 < 4_000_000,
+                "expected timeline view to zoom tightly around Clip 2 duration, got {}..{}",
+                sess.view_start.0,
+                sess.view_end.0
+            );
+        }
+
+        // Double-tapping Clip 3 right afterward ALSO jumps to 6s and frames [6s..10s]!
+        let _ = app.update(Message::Segment(SegmentAction::Select(id3)));
+        let _ = app.update(Message::Segment(SegmentAction::Select(id3)));
+        {
+            let sess = app.session.as_ref().unwrap();
+            assert_eq!(sess.cut_list.active_segment_id(), Some(id3));
+            assert_eq!(sess.playhead, TimestampUs::from_millis(6_000));
+            assert!(sess.view_start <= TimestampUs::from_millis(6_000));
+            assert_eq!(sess.view_end, TimestampUs::from_millis(10_000));
+            assert!(
+                sess.view_end.0 - sess.view_start.0 < 5_000_000,
+                "expected timeline view to frame Clip 3 duration, got {}..{}",
+                sess.view_start.0,
+                sess.view_end.0
+            );
+        }
+
+        // Timeline click + double-tap FocusSegment on Clip 1 selects, jumps to 0s, and frames [0s..3s].
+        let _ = app.update(Message::Timeline(TimelineEvent::ClickTrack {
+            time: TimestampUs::from_millis(1_500),
+            segment_id: Some(id1),
+        }));
+        {
+            let sess = app.session.as_ref().unwrap();
+            assert_eq!(sess.cut_list.active_segment_id(), Some(id1));
+            assert_eq!(sess.playhead, TimestampUs::from_millis(1_500));
+        }
+        let _ = app.update(Message::Timeline(TimelineEvent::FocusSegment(id1)));
+        {
+            let sess = app.session.as_ref().unwrap();
+            assert_eq!(sess.cut_list.active_segment_id(), Some(id1));
+            assert_eq!(sess.playhead, TimestampUs::ZERO);
+            assert_eq!(sess.view_start, TimestampUs::ZERO);
+            assert!(sess.view_end >= TimestampUs::from_millis(3_000));
+            assert!(sess.view_end < TimestampUs::from_millis(4_000));
+        }
     }
 }

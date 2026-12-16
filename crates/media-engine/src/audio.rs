@@ -4,18 +4,21 @@ use media_core::TimestampUs;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 /// Thread-safe monotonic playback clock shared by audio playback, video pacing, and the UI playhead.
-/// Uses a single mutex-protected state so `seek`, `play_from`, `pause`, and `current_pts` never
-/// observe torn multi-field transitions.
+/// Uses a single mutex-protected state so `seek`, `arm_playback`, `play_from`, `pause`, and
+/// `current_pts` never observe torn multi-field transitions, and holds playback at `from` until
+/// both video frame 0 and initial audio PCM are decoded so startup never drops leading frames.
 #[derive(Debug, Clone)]
 pub struct MasterClock {
     state: Arc<Mutex<ClockState>>,
+    is_running: Arc<AtomicBool>,
+    ready_notify: Arc<Notify>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -23,6 +26,9 @@ struct ClockState {
     base_pts_us: i64,
     playing: bool,
     started_at: Option<Instant>,
+    playback_epoch: u64,
+    waiting_video: bool,
+    waiting_audio: bool,
 }
 
 impl Default for MasterClock {
@@ -38,37 +44,176 @@ impl MasterClock {
                 base_pts_us: 0,
                 playing: false,
                 started_at: None,
+                playback_epoch: 0,
+                waiting_video: false,
+                waiting_audio: false,
             })),
+            is_running: Arc::new(AtomicBool::new(false)),
+            ready_notify: Arc::new(Notify::new()),
         }
+    }
+
+    pub fn running_flag(&self) -> Arc<AtomicBool> {
+        self.is_running.clone()
     }
 
     pub fn seek(&self, pts: TimestampUs) {
         if let Ok(mut guard) = self.state.lock() {
+            guard.playback_epoch = guard.playback_epoch.saturating_add(1);
             guard.base_pts_us = pts.0.max(0);
+            guard.waiting_video = false;
+            guard.waiting_audio = false;
             if guard.playing {
                 guard.started_at = Some(Instant::now());
+            } else {
+                self.is_running.store(false, Ordering::Release);
+            }
+        }
+        self.ready_notify.notify_waiters();
+    }
+
+    /// Arms a synchronized playback start at `pts`. The clock holds at `pts` (does not advance)
+    /// until every awaited media side signals readiness via `mark_video_ready` / `mark_audio_ready`.
+    pub fn arm_playback(&self, pts: TimestampUs, wait_video: bool, wait_audio: bool) -> u64 {
+        let epoch = if let Ok(mut guard) = self.state.lock() {
+            guard.playback_epoch = guard.playback_epoch.saturating_add(1);
+            guard.base_pts_us = pts.0.max(0);
+            if !wait_video && !wait_audio {
+                guard.waiting_video = false;
+                guard.waiting_audio = false;
+                guard.playing = true;
+                guard.started_at = Some(Instant::now());
+                self.is_running.store(true, Ordering::Release);
+            } else {
+                guard.waiting_video = wait_video;
+                guard.waiting_audio = wait_audio;
+                guard.playing = false;
+                guard.started_at = None;
+                self.is_running.store(false, Ordering::Release);
+            }
+            guard.playback_epoch
+        } else {
+            0
+        };
+        self.ready_notify.notify_waiters();
+        epoch
+    }
+
+    pub fn mark_video_ready(&self, epoch: u64) {
+        let mut released = false;
+        if let Ok(mut guard) = self.state.lock()
+            && guard.playback_epoch == epoch
+        {
+            guard.waiting_video = false;
+            if !guard.waiting_audio && !guard.playing {
+                guard.playing = true;
+                guard.started_at = Some(Instant::now());
+                self.is_running.store(true, Ordering::Release);
+                released = true;
+            }
+        }
+        if released {
+            self.ready_notify.notify_waiters();
+        }
+    }
+
+    pub fn mark_audio_ready(&self, epoch: u64) {
+        let mut released = false;
+        if let Ok(mut guard) = self.state.lock()
+            && guard.playback_epoch == epoch
+        {
+            guard.waiting_audio = false;
+            if !guard.waiting_video && !guard.playing {
+                guard.playing = true;
+                guard.started_at = Some(Instant::now());
+                self.is_running.store(true, Ordering::Release);
+                released = true;
+            }
+        }
+        if released {
+            self.ready_notify.notify_waiters();
+        }
+    }
+
+    /// Waits until armed playback `epoch` begins, returning `false` if superseded/paused.
+    /// Forces playback start after `timeout` so a stalled peer stream can never deadlock.
+    pub async fn wait_until_started(&self, epoch: u64, timeout: Duration) -> bool {
+        if epoch == 0 {
+            return true;
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let notified = self.ready_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let Ok(guard) = self.state.lock() else {
+                    return false;
+                };
+                if guard.playback_epoch != epoch {
+                    return false;
+                }
+                if guard.playing {
+                    return true;
+                }
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                let mut released = false;
+                let mut should_continue = false;
+                if let Ok(mut guard) = self.state.lock()
+                    && guard.playback_epoch == epoch
+                {
+                    if !guard.playing {
+                        guard.waiting_video = false;
+                        guard.waiting_audio = false;
+                        guard.playing = true;
+                        guard.started_at = Some(Instant::now());
+                        self.is_running.store(true, Ordering::Release);
+                        released = true;
+                    }
+                    should_continue = true;
+                }
+                if released {
+                    self.ready_notify.notify_waiters();
+                }
+                return should_continue;
+            };
+            tokio::select! {
+                _ = notified => {}
+                _ = tokio::time::sleep(remaining) => {}
             }
         }
     }
 
     pub fn play_from(&self, pts: TimestampUs) {
         if let Ok(mut guard) = self.state.lock() {
+            guard.playback_epoch = guard.playback_epoch.saturating_add(1);
             guard.base_pts_us = pts.0.max(0);
             guard.started_at = Some(Instant::now());
+            guard.waiting_video = false;
+            guard.waiting_audio = false;
             guard.playing = true;
+            self.is_running.store(true, Ordering::Release);
         }
+        self.ready_notify.notify_waiters();
     }
 
     pub fn pause(&self) -> TimestampUs {
-        if let Ok(mut guard) = self.state.lock() {
+        let now_pts = if let Ok(mut guard) = self.state.lock() {
             let now_pts = Self::compute_pts(&guard);
+            guard.playback_epoch = guard.playback_epoch.saturating_add(1);
             guard.playing = false;
+            guard.waiting_video = false;
+            guard.waiting_audio = false;
             guard.base_pts_us = now_pts.0;
             guard.started_at = None;
+            self.is_running.store(false, Ordering::Release);
             now_pts
         } else {
             TimestampUs::ZERO
-        }
+        };
+        self.ready_notify.notify_waiters();
+        now_pts
     }
 
     pub fn is_playing(&self) -> bool {
@@ -113,7 +258,7 @@ impl AudioPlayer {
             Arc::new(Mutex::new(VecDeque::with_capacity(65_536)));
         let volume_bits = Arc::new(AtomicU32::new(1.0f32.to_bits()));
         let (stream, sample_rate, feed_channels) =
-            init_cpal_output(buffer.clone(), volume_bits.clone());
+            init_cpal_output(buffer.clone(), volume_bits.clone(), clock.running_flag());
 
         Self {
             clock,
@@ -131,6 +276,10 @@ impl AudioPlayer {
         &self.clock
     }
 
+    pub fn has_output_stream(&self) -> bool {
+        self.stream.is_some()
+    }
+
     pub fn set_volume(&self, volume: f32) {
         self.volume_bits
             .store(volume.clamp(0.0, 1.5).to_bits(), Ordering::Relaxed);
@@ -143,17 +292,35 @@ impl AudioPlayer {
         audio_stream_idx: Option<usize>,
         from: TimestampUs,
     ) {
+        let epoch = self.clock.arm_playback(
+            from,
+            false,
+            audio_stream_idx.is_some() && self.stream.is_some(),
+        );
+        self.play_from_epoch(tools, path, audio_stream_idx, from, epoch);
+    }
+
+    pub fn play_from_epoch(
+        &mut self,
+        tools: ToolPaths,
+        path: PathBuf,
+        audio_stream_idx: Option<usize>,
+        from: TimestampUs,
+        epoch: u64,
+    ) {
         self.stop_feeder();
         let my_gen = self.playback_gen.fetch_add(1, Ordering::SeqCst) + 1;
         self.clear_buffer();
-        self.clock.play_from(from);
 
         let Some(stream_idx) = audio_stream_idx else {
+            self.clock.mark_audio_ready(epoch);
             return;
         };
         if let Some(ref s) = self.stream {
+            // Stream callback stays silent & preserves prerolled PCM until `MasterClock` releases.
             let _ = s.play();
         } else {
+            self.clock.mark_audio_ready(epoch);
             return;
         }
 
@@ -162,17 +329,23 @@ impl AudioPlayer {
 
         let buffer = self.buffer.clone();
         let playback_gen = self.playback_gen.clone();
+        let clock = self.clock.clone();
         let sample_rate = self.sample_rate;
         let channels = self.feed_channels;
         // Cap ring buffer to ~0.75 seconds of audio to prevent unbounded RAM usage.
         let max_samples = (sample_rate as usize) * (channels as usize) * 3 / 4;
 
         tokio::spawn(async move {
+            let mut signaled_ready = false;
             let mut cmd = configure_command(&tools.ffmpeg);
             cmd.args([
                 "-hide_banner",
                 "-loglevel",
                 "error",
+                "-probesize",
+                "524288",
+                "-analyzeduration",
+                "500000",
                 "-ss",
                 &from.format_ffmpeg_secs(),
                 "-i",
@@ -197,11 +370,13 @@ impl AudioPlayer {
 
             let Ok(mut child) = cmd.spawn() else {
                 tracing::warn!("failed to spawn ffmpeg audio feeder");
+                clock.mark_audio_ready(epoch);
                 return;
             };
             let Some(mut stdout) = child.stdout.take() else {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
+                clock.mark_audio_ready(epoch);
                 return;
             };
 
@@ -266,11 +441,19 @@ impl AudioPlayer {
                                     && playback_gen.load(Ordering::SeqCst) == my_gen
                                 {
                                     guard.extend(samples.iter().copied());
+                                    if !signaled_ready && !samples.is_empty() {
+                                        signaled_ready = true;
+                                        drop(guard);
+                                        clock.mark_audio_ready(epoch);
+                                    }
                                 }
                             }
                         }
                     }
                 }
+            }
+            if !signaled_ready {
+                clock.mark_audio_ready(epoch);
             }
             let _ = child.wait().await;
         });
@@ -325,6 +508,7 @@ fn build_stream_for_config(
     feed_channels: usize,
     buffer: Arc<Mutex<VecDeque<f32>>>,
     volume_bits: Arc<AtomicU32>,
+    clock_running: Arc<AtomicBool>,
 ) -> Option<cpal::Stream> {
     let out_channels = (config.channels as usize).max(1);
     let err_fn = |err| tracing::warn!("cpal output stream error: {err}");
@@ -334,6 +518,10 @@ fn build_stream_for_config(
             .build_output_stream(
                 config,
                 move |data: &mut [f32], _| {
+                    if !clock_running.load(Ordering::Acquire) {
+                        data.fill(0.0);
+                        return;
+                    }
                     let vol = f32::from_bits(volume_bits.load(Ordering::Relaxed));
                     if let Ok(mut guard) = buffer.try_lock() {
                         for frame in data.chunks_mut(out_channels) {
@@ -354,6 +542,10 @@ fn build_stream_for_config(
             .build_output_stream(
                 config,
                 move |data: &mut [i16], _| {
+                    if !clock_running.load(Ordering::Acquire) {
+                        data.fill(0);
+                        return;
+                    }
                     let vol = f32::from_bits(volume_bits.load(Ordering::Relaxed));
                     if let Ok(mut guard) = buffer.try_lock() {
                         for frame in data.chunks_mut(out_channels) {
@@ -375,6 +567,10 @@ fn build_stream_for_config(
             .build_output_stream(
                 config,
                 move |data: &mut [i32], _| {
+                    if !clock_running.load(Ordering::Acquire) {
+                        data.fill(0);
+                        return;
+                    }
                     let vol = f32::from_bits(volume_bits.load(Ordering::Relaxed));
                     if let Ok(mut guard) = buffer.try_lock() {
                         for frame in data.chunks_mut(out_channels) {
@@ -396,6 +592,10 @@ fn build_stream_for_config(
             .build_output_stream(
                 config,
                 move |data: &mut [u16], _| {
+                    if !clock_running.load(Ordering::Acquire) {
+                        data.fill(u16::MAX / 2);
+                        return;
+                    }
                     let vol = f32::from_bits(volume_bits.load(Ordering::Relaxed));
                     if let Ok(mut guard) = buffer.try_lock() {
                         for frame in data.chunks_mut(out_channels) {
@@ -417,6 +617,10 @@ fn build_stream_for_config(
             .build_output_stream(
                 config,
                 move |data: &mut [f64], _| {
+                    if !clock_running.load(Ordering::Acquire) {
+                        data.fill(0.0);
+                        return;
+                    }
                     let vol = f32::from_bits(volume_bits.load(Ordering::Relaxed)) as f64;
                     if let Ok(mut guard) = buffer.try_lock() {
                         for frame in data.chunks_mut(out_channels) {
@@ -440,6 +644,7 @@ fn build_stream_for_config(
 fn init_cpal_output(
     buffer: Arc<Mutex<VecDeque<f32>>>,
     volume_bits: Arc<AtomicU32>,
+    clock_running: Arc<AtomicBool>,
 ) -> (Option<cpal::Stream>, u32, u16) {
     let host = cpal::default_host();
     let Some(device) = host.default_output_device() else {
@@ -465,6 +670,7 @@ fn init_cpal_output(
         feed_channels as usize,
         buffer.clone(),
         volume_bits.clone(),
+        clock_running.clone(),
     )
     .or_else(|| {
         let native_cfg = default_cfg.config();
@@ -475,6 +681,7 @@ fn init_cpal_output(
             feed_channels as usize,
             buffer,
             volume_bits,
+            clock_running,
         )
     });
 
@@ -483,4 +690,36 @@ fn init_cpal_output(
         let _ = s.pause();
     }
     (stream, sample_rate, feed_channels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_master_clock_prerolled_sync_gate_holds_until_both_ready() {
+        let clock = MasterClock::new();
+        let start = TimestampUs::from_millis(5_000);
+        let epoch = clock.arm_playback(start, true, true);
+
+        // Clock must hold at exact `start` while awaiting FFmpeg preroll.
+        assert!(!clock.is_playing());
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(clock.current_pts(), start);
+
+        // Audio ready alone does not start clock until video frame 0 is also ready.
+        clock.mark_audio_ready(epoch);
+        assert!(!clock.is_playing());
+        assert_eq!(clock.current_pts(), start);
+
+        // Once video is also ready, clock releases immediately at `start`!
+        clock.mark_video_ready(epoch);
+        assert!(clock.is_playing());
+        assert!(
+            clock
+                .wait_until_started(epoch, Duration::from_millis(50))
+                .await
+        );
+        assert!(clock.current_pts() >= start);
+    }
 }
