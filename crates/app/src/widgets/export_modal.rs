@@ -46,6 +46,8 @@ pub enum ExportModalAction {
     SetWatermarkCorner(WatermarkCorner),
     AdjustWatermarkScale(i16),
     AdjustWatermarkOpacity(f32),
+    ToggleFfmpegCommandDrawer,
+    CopyFfmpegCommand(String),
     StartExport,
     CancelExport,
     Close,
@@ -90,6 +92,8 @@ pub fn view<'a, Message: Clone + 'a>(
     reverse: bool,
     embed_cover_frame: bool,
     watermark: Option<&'a WatermarkConfig>,
+    ffmpeg_cmd_open: bool,
+    ffmpeg_cmd_preview: Option<String>,
     phase: &'a ExportPhase,
     on_action: impl Fn(ExportModalAction) -> Message + Copy + 'a,
 ) -> Element<'a, Message> {
@@ -1026,6 +1030,63 @@ pub fn view<'a, Message: Clone + 'a>(
             );
         }
     }
+
+    let cmd_toggle_row = row![
+        button(
+            text(if ffmpeg_cmd_open {
+                "▾ Hide FFmpeg Command"
+            } else {
+                "▸ Inspect FFmpeg Command"
+            })
+            .size(10.5)
+            .font(theme::FONT_MONO_SEMIBOLD)
+            .color(theme::TEXT_SECONDARY),
+        )
+        .padding([4, 8])
+        .style(theme::ghost_button)
+        .on_press(on_action(ExportModalAction::ToggleFfmpegCommandDrawer)),
+        container(text("")).width(Length::Fill),
+    ]
+    .align_y(Alignment::Center);
+
+    let cmd_section: Element<'a, Message> =
+        if ffmpeg_cmd_open && let Some(cmd_text) = ffmpeg_cmd_preview {
+            let copy_str = cmd_text.clone();
+            column![
+                row![
+                    cmd_toggle_row,
+                    button(
+                        text("Copy Command")
+                            .size(10.5)
+                            .font(theme::FONT_UI_SEMIBOLD)
+                    )
+                    .padding([4, 10])
+                    .style(theme::tonal_toggle(true))
+                    .on_press(on_action(ExportModalAction::CopyFfmpegCommand(copy_str))),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                container(
+                    scrollable(
+                        text(cmd_text)
+                            .size(10.5)
+                            .font(Font::MONOSPACE)
+                            .color(theme::TEXT_PRIMARY),
+                    )
+                    .height(Length::Shrink)
+                    .style(theme::studio_scrollable),
+                )
+                .max_height(110)
+                .padding([8, 10])
+                .width(Length::Fill)
+                .style(theme::surface_card),
+            ]
+            .spacing(6)
+            .into()
+        } else {
+            cmd_toggle_row.into()
+        };
+    body = body.push(cmd_section);
 
     let footer = match phase {
         ExportPhase::Running(_) => row![

@@ -32,11 +32,12 @@ use media_engine::{
     DetectedHwEncoders, ExportMode, ExportProgress, ExportRequest, HwAccelMode, MasterClock,
     ModelDownloadProgress, SmartCutCodecHints, SubtitleExportMode, ThumbnailStrip, ToolPaths,
     TranscribeProgress, TranscribeRequest, VideoDecoderHandle, WhisperModelPreset, Yuv420Frame,
-    capture_frame_snapshot, default_snapshot_filename, demux_all_tracks, detect_black_frames,
-    detect_hw_encoders, detect_scene_changes, discover_local_models, discover_whisper_cli,
-    download_whisper_preset, extract_embedded_subtitle, install_whisper_cli, probe_media,
-    ranges_from_split_points, run_batch_join, run_batch_queue, run_lossless_export,
-    run_whisper_transcription, spawn_thumbnail_extraction, spawn_waveform_extraction,
+    build_ffmpeg_command_preview, capture_frame_snapshot, default_snapshot_filename,
+    demux_all_tracks, detect_black_frames, detect_hw_encoders, detect_scene_changes,
+    discover_local_models, discover_whisper_cli, download_whisper_preset,
+    extract_embedded_subtitle, install_whisper_cli, probe_media, ranges_from_split_points,
+    run_batch_join, run_batch_queue, run_lossless_export, run_whisper_transcription,
+    spawn_thumbnail_extraction, spawn_waveform_extraction,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
@@ -272,6 +273,7 @@ pub struct AppState {
     preview_cuts_only: bool,
     hw_accel: HwAccelMode,
     hw_encode: bool,
+    detected_hw_encoders: DetectedHwEncoders,
     detected_hw_badge: Option<String>,
     show_timeline_thumbnails: bool,
     show_vertical_guide: bool,
@@ -314,6 +316,7 @@ pub struct AppState {
     caption_style: CaptionStylePreset,
     custom_caption_style: CustomCaptionStyle,
     watermark: Option<WatermarkConfig>,
+    ffmpeg_cmd_open: bool,
     export_phase: ExportPhase,
     export_progress_rx: Option<mpsc::UnboundedReceiver<ExportProgress>>,
     export_cancel_tx: Option<watch::Sender<bool>>,
@@ -428,6 +431,7 @@ impl AppState {
                 HwAccelMode::Off
             },
             hw_encode: prefs.hw_encode,
+            detected_hw_encoders: DetectedHwEncoders::default(),
             detected_hw_badge: cfg!(test).then(|| "CPU".to_string()),
             show_timeline_thumbnails: prefs.show_timeline_thumbnails,
             show_vertical_guide: false,
@@ -470,6 +474,7 @@ impl AppState {
             caption_style: prefs.caption_style,
             custom_caption_style: CustomCaptionStyle::default(),
             watermark: None,
+            ffmpeg_cmd_open: false,
             export_phase: ExportPhase::Ready,
             export_progress_rx: None,
             export_cancel_tx: None,
@@ -1117,6 +1122,7 @@ impl AppState {
             }
 
             Message::HwEncodersDetected(detected) => {
+                self.detected_hw_encoders = detected;
                 self.detected_hw_badge = Some(detected.summary_badge());
                 Task::none()
             }
@@ -2362,6 +2368,60 @@ impl AppState {
                             move |res| Message::BlackDetectFinished(job_id, res),
                         );
                     }
+                    SegmentAction::SplitByDurationSecs(secs) => {
+                        if let Some(ref mut sess) = self.session {
+                            let chunk =
+                                TimestampUs::from_millis((secs as i64).saturating_mul(1_000));
+                            match sess.cut_list.split_by_fixed_duration(chunk) {
+                                Ok(n) => {
+                                    self.renaming_segment = None;
+                                    sess.invalidate_timeline_cache();
+                                    self.write_autosave();
+                                    self.status_message = Some(format!(
+                                        "Split timeline into {n} chunk(s) of {secs}s (Ctrl+Z to undo)"
+                                    ));
+                                }
+                                Err(e) => {
+                                    self.status_message = Some(e.to_string());
+                                }
+                            }
+                        }
+                    }
+                    SegmentAction::SplitIntoNParts(count) => {
+                        if let Some(ref mut sess) = self.session {
+                            match sess.cut_list.split_into_n_parts(count) {
+                                Ok(n) => {
+                                    self.renaming_segment = None;
+                                    sess.invalidate_timeline_cache();
+                                    self.write_autosave();
+                                    self.status_message = Some(format!(
+                                        "Split timeline into {n} equal part(s) (Ctrl+Z to undo)"
+                                    ));
+                                }
+                                Err(e) => {
+                                    self.status_message = Some(e.to_string());
+                                }
+                            }
+                        }
+                    }
+                    SegmentAction::SplitByMaxSizeMb(max_mb) => {
+                        if let Some(ref mut sess) = self.session {
+                            let bytes = sess.info.file_size_bytes;
+                            match sess.cut_list.split_by_max_size_mb(bytes, max_mb) {
+                                Ok(n) => {
+                                    self.renaming_segment = None;
+                                    sess.invalidate_timeline_cache();
+                                    self.write_autosave();
+                                    self.status_message = Some(format!(
+                                        "Split timeline into {n} part(s) targeting <{max_mb} MB each (Ctrl+Z to undo)"
+                                    ));
+                                }
+                                Err(e) => {
+                                    self.status_message = Some(e.to_string());
+                                }
+                            }
+                        }
+                    }
                     SegmentAction::Select(id) => {
                         let is_double_tap =
                             self.last_segment_click.is_some_and(|(prev_id, prev_at)| {
@@ -2947,6 +3007,14 @@ impl AppState {
                         wm.opacity = (wm.opacity + delta).clamp(0.15, 1.0);
                     }
                     Task::none()
+                }
+                ExportModalAction::ToggleFfmpegCommandDrawer => {
+                    self.ffmpeg_cmd_open = !self.ffmpeg_cmd_open;
+                    Task::none()
+                }
+                ExportModalAction::CopyFfmpegCommand(cmd_text) => {
+                    self.status_message = Some("Copied FFmpeg command to clipboard".into());
+                    iced::clipboard::write(cmd_text)
                 }
                 ExportModalAction::Close => {
                     if !matches!(
@@ -3656,6 +3724,15 @@ impl AppState {
                     }
                     MenuCommand::TrimBlackFrames => {
                         self.update(Message::Segment(SegmentAction::TrimBlackFrames))
+                    }
+                    MenuCommand::SplitByDurationSecs(secs) => {
+                        self.update(Message::Segment(SegmentAction::SplitByDurationSecs(secs)))
+                    }
+                    MenuCommand::SplitIntoNParts(n) => {
+                        self.update(Message::Segment(SegmentAction::SplitIntoNParts(n)))
+                    }
+                    MenuCommand::SplitByMaxSizeMb(mb) => {
+                        self.update(Message::Segment(SegmentAction::SplitByMaxSizeMb(mb)))
                     }
                     MenuCommand::LoadChapters => {
                         self.update(Message::Segment(SegmentAction::LoadChapters))
@@ -5439,6 +5516,57 @@ impl AppState {
                 .iter()
                 .filter(|t| t.kind == TrackKind::Audio && sess.selected_streams.contains(&t.index))
                 .count();
+            let ffmpeg_preview = self.ffmpeg_cmd_open.then(|| {
+                let ext = self
+                    .export_preset
+                    .fixed_extension()
+                    .unwrap_or(self.export_container.as_str());
+                let preview_out = sess
+                    .info
+                    .path
+                    .with_file_name(format!("{source_stem}_snipmux.{ext}"));
+                let preview_smart = (self.cut_mode == CutMode::SmartCut)
+                    .then(|| sess.cut_list.smart_cut_plans(&sess.info.keyframes));
+                let preview_req = ExportRequest {
+                    input: sess.info.path.clone(),
+                    output: preview_out,
+                    segments: eff.clone(),
+                    smart_cut_plans: preview_smart,
+                    smart_cut_hints: SmartCutCodecHints::from_media_info(&sess.info),
+                    selected_streams: sess.selected_streams.iter().copied().collect(),
+                    mode: self.export_mode,
+                    subtitles: has_subtitles.then(|| sess.subtitles.clone()).flatten(),
+                    subtitle_export: if has_subtitles {
+                        self.subtitle_export
+                    } else {
+                        SubtitleExportMode::None
+                    },
+                    caption_style: self.caption_style,
+                    export_preset: self.export_preset,
+                    metadata: self.export_metadata.clone(),
+                    chapters: if self.export_write_chapters {
+                        sess.chapters.clone()
+                    } else {
+                        Vec::new()
+                    },
+                    filename_template: self.filename_template.clone(),
+                    shorts_crop_x: self.shorts_crop_x,
+                    video_effects: self.video_effects.clone(),
+                    audio_options: self.audio_options.clone(),
+                    use_hw_encode: self.hw_encode,
+                    speed_factor: self.export_speed_factor,
+                    reverse: self.export_reverse,
+                    cover_frame_pts: self.export_embed_cover.then_some(sess.playhead),
+                    external_tracks: sess.external_tracks.clone(),
+                    stream_overrides: sess.stream_overrides.clone(),
+                    transcode: self.transcode_options.clone(),
+                    custom_caption_style: (self.caption_style == CaptionStylePreset::Custom)
+                        .then(|| self.custom_caption_style.clone()),
+                    watermark: self.watermark.clone(),
+                };
+                build_ffmpeg_command_preview(&preview_req, self.detected_hw_encoders)
+            });
+
             let modal = export_modal::view(
                 &eff,
                 self.cut_mode,
@@ -5467,6 +5595,8 @@ impl AppState {
                 self.export_reverse,
                 self.export_embed_cover,
                 self.watermark.as_ref(),
+                self.ffmpeg_cmd_open,
+                ffmpeg_preview,
                 &self.export_phase,
                 Message::ExportModal,
             );
@@ -8102,5 +8232,15 @@ mod tests {
         assert_eq!(wm.scale_pct, 20);
         let _ = app.update(Message::ExportModal(ExportModalAction::ClearWatermark));
         assert!(app.watermark.is_none());
+
+        // Auto-split chunks & FFmpeg command inspector drawer.
+        let _ = app.update(Message::Segment(SegmentAction::SplitIntoNParts(4)));
+        assert_eq!(app.session.as_ref().unwrap().cut_list.segments().len(), 4);
+        let _ = app.update(Message::Segment(SegmentAction::SplitByDurationSecs(5)));
+        assert_eq!(app.session.as_ref().unwrap().cut_list.segments().len(), 2);
+        let _ = app.update(Message::ExportModal(
+            ExportModalAction::ToggleFfmpegCommandDrawer,
+        ));
+        assert!(app.ffmpeg_cmd_open);
     }
 }

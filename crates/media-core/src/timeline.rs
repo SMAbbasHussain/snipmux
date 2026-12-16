@@ -625,6 +625,142 @@ impl CutList {
         Ok(())
     }
 
+    /// Splits the full timeline `[0, duration]` into contiguous fixed-duration chunks
+    /// (clamped to `>= 1s` and at most `200` parts) in a single undoable edit.
+    pub fn split_by_fixed_duration(
+        &mut self,
+        chunk_us: TimestampUs,
+    ) -> Result<usize, TimelineError> {
+        if self.duration <= TimestampUs::ZERO {
+            return Err(TimelineError::InvalidBounds {
+                start: TimestampUs::ZERO,
+                end: self.duration,
+            });
+        }
+        let step = chunk_us.0.max(1_000_000);
+        let mut ranges: Vec<(TimeRange, String)> = Vec::new();
+        let mut cursor = 0i64;
+        let mut idx = 1usize;
+        while cursor < self.duration.0 && idx <= 200 {
+            let next = if idx == 200 {
+                self.duration.0
+            } else {
+                cursor.saturating_add(step).min(self.duration.0)
+            };
+            if let Some(r) = TimeRange::new(TimestampUs(cursor), TimestampUs(next)) {
+                ranges.push((r, format!("Part {idx}")));
+            }
+            cursor = next;
+            idx += 1;
+        }
+        let count = ranges.len();
+        self.replace_with_ranges_labeled(&ranges, "Split by Duration")?;
+        Ok(count)
+    }
+
+    /// Splits the full timeline `[0, duration]` into `count` equal contiguous clips (`2..=100`)
+    /// in a single undoable edit.
+    pub fn split_into_n_parts(&mut self, count: usize) -> Result<usize, TimelineError> {
+        let n = count.clamp(2, 100);
+        if self.duration.0 < n as i64 {
+            return Err(TimelineError::InvalidBounds {
+                start: TimestampUs::ZERO,
+                end: self.duration,
+            });
+        }
+        let mut ranges: Vec<(TimeRange, String)> = Vec::with_capacity(n);
+        for i in 0..n {
+            let s = (self.duration.0 as i128 * i as i128 / n as i128) as i64;
+            let e = if i + 1 == n {
+                self.duration.0
+            } else {
+                (self.duration.0 as i128 * (i + 1) as i128 / n as i128) as i64
+            };
+            if let Some(r) = TimeRange::new(TimestampUs(s), TimestampUs(e)) {
+                ranges.push((r, format!("Part {}", i + 1)));
+            }
+        }
+        let produced = ranges.len();
+        self.replace_with_ranges_labeled(&ranges, "Split Into Equal Parts")?;
+        Ok(produced)
+    }
+
+    /// Splits the full timeline into roughly equal parts estimated to each stay under `max_mb` MB
+    /// (with a 5% container muxing safety margin) in a single undoable edit.
+    pub fn split_by_max_size_mb(
+        &mut self,
+        file_size_bytes: u64,
+        max_mb: u64,
+    ) -> Result<usize, TimelineError> {
+        if self.duration <= TimestampUs::ZERO {
+            return Err(TimelineError::InvalidBounds {
+                start: TimestampUs::ZERO,
+                end: self.duration,
+            });
+        }
+        let target_bytes = (max_mb.max(1) * 1024 * 1024 * 95) / 100;
+        let parts = if file_size_bytes <= target_bytes || target_bytes == 0 {
+            1usize
+        } else {
+            file_size_bytes.div_ceil(target_bytes).clamp(2, 100) as usize
+        };
+        if parts <= 1 {
+            let full = TimeRange::new(TimestampUs::ZERO, self.duration).ok_or(
+                TimelineError::InvalidBounds {
+                    start: TimestampUs::ZERO,
+                    end: self.duration,
+                },
+            )?;
+            self.replace_with_ranges_labeled(&[(full, "Part 1".into())], "Split by Size")?;
+            return Ok(1);
+        }
+        let count = self.split_into_n_parts(parts)?;
+        Ok(count)
+    }
+
+    fn replace_with_ranges_labeled(
+        &mut self,
+        ranges: &[(TimeRange, String)],
+        undo_label: &'static str,
+    ) -> Result<(), TimelineError> {
+        let mut valid: Vec<(TimeRange, String)> = ranges
+            .iter()
+            .filter_map(|(r, label)| {
+                let s = r.start.clamp(TimestampUs::ZERO, self.duration);
+                let e = r.end.clamp(TimestampUs::ZERO, self.duration);
+                TimeRange::new(s, e).map(|nr| (nr, label.clone()))
+            })
+            .collect();
+        if valid.is_empty() {
+            return Err(TimelineError::InvalidBounds {
+                start: TimestampUs::ZERO,
+                end: TimestampUs::ZERO,
+            });
+        }
+        valid.sort_by_key(|(r, _)| (r.start, r.end));
+        self.push_undo_labeled(undo_label);
+        let mut new_segs = Vec::with_capacity(valid.len());
+        for (i, (range, raw_label)) in valid.into_iter().enumerate() {
+            let id = self.next_id;
+            self.next_id += 1;
+            let label = if raw_label.trim().is_empty() {
+                format!("Segment {}", i + 1)
+            } else {
+                raw_label
+            };
+            new_segs.push(Segment {
+                id,
+                start: range.start,
+                end: range.end,
+                label,
+                enabled: true,
+            });
+        }
+        self.active_segment_id = new_segs.first().map(|s| s.id);
+        self.segments = new_segs;
+        Ok(())
+    }
+
     /// Replaces segments with media chapters as a single undoable action.
     /// Infers end timestamps for point/unbounded chapters (`end <= start`) from the next chapter or total duration.
     pub fn load_from_chapters(&mut self, chapters: &[Chapter]) -> Result<(), TimelineError> {
@@ -1451,5 +1587,34 @@ mod tests {
         assert_eq!(custom, "03-Boss_Fight_01m05s_to_02m05s.mp4");
         assert!(!custom.contains('/'));
         assert!(!custom.contains(".."));
+    }
+
+    #[test]
+    fn test_auto_split_by_duration_n_parts_and_max_size_mb() {
+        let dur = TimestampUs::from_millis(120_000); // 2 minutes
+        let mut cuts = CutList::new(dur);
+
+        // Fixed 45s chunks => 45s, 45s, 30s (3 parts, gapless).
+        let n = cuts
+            .split_by_fixed_duration(TimestampUs::from_millis(45_000))
+            .unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(cuts.segments()[0].start, TimestampUs::ZERO);
+        assert_eq!(cuts.segments()[0].end, TimestampUs::from_millis(45_000));
+        assert_eq!(cuts.segments()[2].start, TimestampUs::from_millis(90_000));
+        assert_eq!(cuts.segments()[2].end, dur);
+        assert_eq!(cuts.undo_label(), Some("Split by Duration"));
+
+        // Split into 4 equal parts (30s each).
+        assert_eq!(cuts.split_into_n_parts(4).unwrap(), 4);
+        assert_eq!(cuts.segments()[1].start, TimestampUs::from_millis(30_000));
+        assert_eq!(cuts.segments()[1].end, TimestampUs::from_millis(60_000));
+        assert_eq!(cuts.segments()[3].end, dur);
+
+        // Split 28 MB file into <10 MB chunks (~9.5 MB effective target -> 3 parts).
+        assert_eq!(cuts.split_by_max_size_mb(28 * 1024 * 1024, 10).unwrap(), 3);
+        assert_eq!(cuts.segments().len(), 3);
+        assert!(cuts.undo());
+        assert_eq!(cuts.segments().len(), 4);
     }
 }

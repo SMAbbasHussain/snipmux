@@ -25,6 +25,9 @@ pub enum SegmentAction {
     AutoSplitSilence,
     DetectScenes,
     TrimBlackFrames,
+    SplitByDurationSecs(u64),
+    SplitIntoNParts(usize),
+    SplitByMaxSizeMb(u64),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -207,6 +210,79 @@ pub fn view<'a, Message: Clone + 'a>(
         ),
     ]
     .spacing(5)
+    .align_y(Alignment::Center);
+
+    let chunk_split_bar = row![
+        text("Split:")
+            .size(10)
+            .font(theme::FONT_MONO_SEMIBOLD)
+            .color(theme::TEXT_MUTED),
+        hint::tip_bottom(
+            button(text("30s").size(9.5).font(Font::MONOSPACE))
+                .padding([2, 5])
+                .style(theme::secondary_button)
+                .on_press(on_action(SegmentAction::SplitByDurationSecs(30))),
+            "Split Every 30 Seconds",
+            "Divide the timeline into contiguous 30-second parts (ideal for status/story clips).",
+            None,
+        ),
+        hint::tip_bottom(
+            button(text("60s").size(9.5).font(Font::MONOSPACE))
+                .padding([2, 5])
+                .style(theme::secondary_button)
+                .on_press(on_action(SegmentAction::SplitByDurationSecs(60))),
+            "Split Every 60 Seconds",
+            "Divide the timeline into contiguous 1-minute parts (ideal for Shorts/Reels).",
+            None,
+        ),
+        hint::tip_bottom(
+            button(text("5m").size(9.5).font(Font::MONOSPACE))
+                .padding([2, 5])
+                .style(theme::secondary_button)
+                .on_press(on_action(SegmentAction::SplitByDurationSecs(300))),
+            "Split Every 5 Minutes",
+            "Divide long recordings into contiguous 5-minute chunks.",
+            None,
+        ),
+        hint::tip_bottom(
+            button(text("2×").size(9.5).font(Font::MONOSPACE))
+                .padding([2, 5])
+                .style(theme::secondary_button)
+                .on_press(on_action(SegmentAction::SplitIntoNParts(2))),
+            "Split Into 2 Equal Parts",
+            "Cut the video cleanly into 2 equal-duration halves.",
+            None,
+        ),
+        hint::tip_bottom(
+            button(text("4×").size(9.5).font(Font::MONOSPACE))
+                .padding([2, 5])
+                .style(theme::secondary_button)
+                .on_press(on_action(SegmentAction::SplitIntoNParts(4))),
+            "Split Into 4 Equal Parts",
+            "Cut the video cleanly into 4 equal-duration quarters.",
+            None,
+        ),
+        container(text("")).width(Length::Fill),
+        hint::tip_left(
+            button(text("<10M").size(9.5).font(Font::MONOSPACE))
+                .padding([2, 5])
+                .style(theme::secondary_button)
+                .on_press(on_action(SegmentAction::SplitByMaxSizeMb(10))),
+            "Split Under 10 MB Chunks",
+            "Auto-split into equal parts estimated to stay under 10 MB each (Discord/Slack free tier).",
+            None,
+        ),
+        hint::tip_left(
+            button(text("<50M").size(9.5).font(Font::MONOSPACE))
+                .padding([2, 5])
+                .style(theme::secondary_button)
+                .on_press(on_action(SegmentAction::SplitByMaxSizeMb(50))),
+            "Split Under 50 MB Chunks",
+            "Auto-split into equal parts estimated to stay under 50 MB each.",
+            None,
+        ),
+    ]
+    .spacing(3)
     .align_y(Alignment::Center);
 
     let mut list = column![].spacing(6);
@@ -448,6 +524,7 @@ pub fn view<'a, Message: Clone + 'a>(
             rule::horizontal(1).style(theme::hairline_rule),
             silence_bar,
             visual_detect_bar,
+            chunk_split_bar,
             rule::horizontal(1).style(theme::hairline_rule),
             scrollable(list)
                 .height(Length::Fill)

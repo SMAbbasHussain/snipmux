@@ -3350,6 +3350,305 @@ fn build_segment_output_path(
     parent.join(filename)
 }
 
+fn quote_cli_arg(arg: &str) -> String {
+    if arg.is_empty()
+        || arg.chars().any(|c| {
+            c.is_whitespace() || matches!(c, '"' | '\'' | ';' | '&' | '|' | '$' | '[' | ']')
+        })
+    {
+        format!("\"{}\"", arg.replace('"', r#"\""#))
+    } else {
+        arg.to_string()
+    }
+}
+
+fn format_cli_line(args: &[String]) -> String {
+    let mut out = String::from("ffmpeg");
+    for a in args {
+        out.push(' ');
+        out.push_str(&quote_cli_arg(a));
+    }
+    out
+}
+
+/// Builds a human-readable, copy-pasteable FFmpeg command preview reflecting the exact pipeline
+/// steps SnipMux will execute for `req` (lossless stream copy / Smart Cut, FX, watermark,
+/// subtitles, delivery preset / custom transcode, audio mix/denoise/loudnorm, external tracks,
+/// metadata/rotation, and cover thumbnail).
+pub fn build_ffmpeg_command_preview(req: &ExportRequest, hw_enc: DetectedHwEncoders) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let input_str = req.input.to_string_lossy().to_string();
+    let output_str = req.output.to_string_lossy().to_string();
+    let cut_ranges = extract_export_ranges(req);
+    let total_dur = TimestampUs(cut_ranges.iter().map(|r| r.duration().0).sum());
+    let has_video = req
+        .smart_cut_hints
+        .has_selected_video(&req.selected_streams)
+        || req.smart_cut_hints.stream_kinds.is_empty();
+    let selected_audio: Vec<usize> = req
+        .selected_streams
+        .iter()
+        .copied()
+        .filter(|idx| req.smart_cut_hints.stream_kinds.get(idx) == Some(&TrackKind::Audio))
+        .collect();
+
+    // Step 1: Primary lossless cut / Smart Cut summary
+    if let Some(ref plans) = req.smart_cut_plans {
+        let reencode_edges = plans
+            .iter()
+            .filter(|p| p.leading_reencode.is_some())
+            .count();
+        lines.push(format!(
+            "# Step 1: Smart Cut ({} segment(s), {reencode_edges} partial-GOP edge re-encode(s))",
+            plans.len()
+        ));
+    } else {
+        lines.push(format!(
+            "# Step 1: Lossless Stream Copy ({} segment(s), {:?})",
+            req.segments.len(),
+            req.mode
+        ));
+    }
+    if let Some(first) = cut_ranges.first() {
+        let mut args = vec![
+            "-y".into(),
+            "-ss".into(),
+            format!("{:.6}", first.start.as_secs_f64()),
+            "-i".into(),
+            input_str.clone(),
+            "-t".into(),
+            format!("{:.6}", first.duration().as_secs_f64()),
+        ];
+        for s in &req.selected_streams {
+            args.push("-map".into());
+            args.push(format!("0:{s}"));
+        }
+        args.extend(["-c".into(), "copy".into()]);
+        if is_mp4_family(&req.output) {
+            args.extend(["-movflags".into(), "+faststart".into()]);
+        }
+        args.push(output_str.clone());
+        lines.push(format_cli_line(&args));
+        if cut_ranges.len() > 1 {
+            lines.push(format!(
+                "# (+ {} additional segment(s){})",
+                cut_ranges.len() - 1,
+                if req.mode == ExportMode::Merge {
+                    " concatenated via `-f concat -safe 0 -c copy`"
+                } else {
+                    " written in parallel using filename template"
+                }
+            ));
+        }
+    }
+
+    // Step 2: Optional crop / privacy blur
+    if !req.video_effects.is_empty() && has_video && !req.export_preset.is_audio_only() {
+        let w = req.smart_cut_hints.video_width.unwrap_or(1920);
+        let h = req.smart_cut_hints.video_height.unwrap_or(1080);
+        if let Some(fg) = build_video_fx_filter_complex(w, h, &req.video_effects) {
+            lines.push("# Step: Freeform Crop / Privacy Blur".into());
+            let mut args = vec![
+                "-y".into(),
+                "-i".into(),
+                output_str.clone(),
+                "-filter_complex".into(),
+                fg,
+                "-map".into(),
+                "[vfx]".into(),
+                "-map".into(),
+                "0:a?".into(),
+            ];
+            args.extend(build_h264_encode_args(
+                if req.use_hw_encode {
+                    hw_enc.h264
+                } else {
+                    HwEncodeBackend::Cpu
+                },
+                18,
+                None,
+            ));
+            args.extend(["-c:a".into(), "copy".into(), output_str.clone()]);
+            lines.push(format_cli_line(&args));
+        }
+    }
+
+    // Step 3: Speed / Reverse
+    let speed = if req.speed_factor.is_finite() {
+        req.speed_factor.clamp(0.25, 8.0)
+    } else {
+        1.0
+    };
+    if ((speed - 1.0).abs() > 0.01 || req.reverse) && !req.export_preset.is_audio_only() {
+        let (vf, af) =
+            build_speed_reverse_filters(speed, req.reverse, has_video, !selected_audio.is_empty());
+        lines.push("# Step: Speed / Timelapse / Reverse".into());
+        let mut args = vec!["-y".into(), "-i".into(), output_str.clone()];
+        if let Some(v) = vf {
+            args.extend(["-vf".into(), v]);
+        }
+        if let Some(a) = af {
+            args.extend(["-af".into(), a]);
+        }
+        args.push(output_str.clone());
+        lines.push(format_cli_line(&args));
+    }
+
+    // Step 4: Watermark overlay
+    if let Some(ref wm) = req.watermark
+        && has_video
+        && !req.export_preset.is_audio_only()
+    {
+        lines.push("# Step: PNG Watermark Overlay".into());
+        let args = vec![
+            "-y".into(),
+            "-i".into(),
+            output_str.clone(),
+            "-i".into(),
+            wm.image_path.to_string_lossy().to_string(),
+            "-filter_complex".into(),
+            build_watermark_filter_complex(wm),
+            "-map".into(),
+            "[vout]".into(),
+            "-map".into(),
+            "0:a?".into(),
+            "-c:a".into(),
+            "copy".into(),
+            output_str.clone(),
+        ];
+        lines.push(format_cli_line(&args));
+    }
+
+    // Step 5: Subtitles
+    if req.subtitles.as_ref().is_some_and(|s| !s.is_empty())
+        && req.subtitle_export != SubtitleExportMode::None
+    {
+        lines.push(format!(
+            "# Step: Subtitles ({:?}, style={})",
+            req.subtitle_export,
+            req.caption_style.label()
+        ));
+    }
+
+    // Step 6: Delivery preset / Custom transcode / HDR->SDR / Fades
+    let eff_hw = if req.use_hw_encode {
+        hw_enc
+    } else {
+        DetectedHwEncoders {
+            cpu_av1: hw_enc.cpu_av1,
+            ..DetectedHwEncoders::default()
+        }
+    };
+    if req.export_preset == ExportPreset::CustomTranscode
+        || (req.export_preset == ExportPreset::LosslessCopy
+            && req.transcode.has_video_post_filters())
+    {
+        lines.push(format!(
+            "# Step: {} ({}, CRF {}, scale={})",
+            if req.export_preset == ExportPreset::CustomTranscode {
+                "Custom Transcode"
+            } else {
+                "HDR->SDR / Fades"
+            },
+            req.transcode.codec.label(),
+            req.transcode.crf,
+            req.transcode.resolution.label()
+        ));
+        let mut args = vec!["-y".into(), "-i".into(), output_str.clone()];
+        if let Some(vf) = build_video_transcode_filter(
+            &req.transcode,
+            req.export_preset == ExportPreset::CustomTranscode,
+            total_dur,
+        ) {
+            args.extend(["-vf".into(), vf]);
+        }
+        let kbps = req.transcode.target_bitrate_kbps();
+        match req.transcode.codec {
+            VideoCodecChoice::H264 => {
+                args.extend(build_h264_encode_args(eff_hw.h264, req.transcode.crf, kbps))
+            }
+            VideoCodecChoice::Hevc => {
+                args.extend(build_hevc_encode_args(eff_hw.hevc, req.transcode.crf))
+            }
+            VideoCodecChoice::Av1 => args.extend(build_av1_encode_args(
+                eff_hw.av1,
+                eff_hw.cpu_av1,
+                req.transcode.crf,
+                kbps,
+            )),
+            VideoCodecChoice::ProRes422 => args.extend(build_prores_encode_args()),
+        }
+        if let Some(af) = build_audio_fade_filter(
+            req.transcode.fade_in_ms,
+            req.transcode.fade_out_ms,
+            total_dur,
+        ) {
+            args.extend(["-af".into(), af, "-c:a".into(), "aac".into()]);
+        } else {
+            args.extend(["-c:a".into(), "copy".into()]);
+        }
+        args.push(output_str.clone());
+        lines.push(format_cli_line(&args));
+    } else if req.export_preset != ExportPreset::LosslessCopy {
+        lines.push(format!(
+            "# Step: Preset {} ({})",
+            req.export_preset.short_label(),
+            req.export_preset.description()
+        ));
+    }
+
+    // Step 7: Audio mixdown / voice denoise / -14 LUFS
+    if let Some(plan) = build_audio_filter_plan(&selected_audio, &req.audio_options) {
+        lines.push("# Step: Audio Processing (Mixdown / Denoise / -14 LUFS)".into());
+        let args = vec![
+            "-y".into(),
+            "-i".into(),
+            output_str.clone(),
+            "-filter_complex".into(),
+            plan.filter_complex,
+            "-c:v".into(),
+            "copy".into(),
+            output_str.clone(),
+        ];
+        lines.push(format_cli_line(&args));
+    }
+
+    // Step 8: External tracks, per-stream sync delay & language/disposition flags
+    if !req.external_tracks.is_empty() || req.stream_overrides.values().any(|o| !o.is_empty()) {
+        lines.push(format!(
+            "# Step: Lossless Stream Overrides ({} override(s), {} external track(s))",
+            req.stream_overrides.len(),
+            req.external_tracks.len()
+        ));
+        let mut args = vec!["-y".into(), "-i".into(), output_str.clone()];
+        for ext in &req.external_tracks {
+            if ext.delay_ms != 0 {
+                args.extend([
+                    "-itsoffset".into(),
+                    format!("{:.3}", ext.delay_ms as f64 / 1000.0),
+                ]);
+            }
+            args.extend(["-i".into(), ext.path.to_string_lossy().to_string()]);
+        }
+        args.extend(["-c".into(), "copy".into(), output_str.clone()]);
+        lines.push(format_cli_line(&args));
+    }
+
+    // Step 9: Metadata, rotation, chapters & cover art
+    if req.metadata.has_overrides() || !req.chapters.is_empty() {
+        lines.push(format!(
+            "# Step: Lossless Container Tags / Rotation ({}) / {} Chapter(s)",
+            req.metadata.rotation.label(),
+            req.chapters.len()
+        ));
+    }
+    if req.cover_frame_pts.is_some() {
+        lines.push("# Step: Embed Lossless Cover Thumbnail (`attached_pic`)".into());
+    }
+
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3376,5 +3675,50 @@ mod tests {
         let (vf_rev, af_rev) = build_speed_reverse_filters(0.5, true, true, true);
         assert_eq!(vf_rev.as_deref(), Some("setpts=PTS/0.5000,reverse"));
         assert_eq!(af_rev.as_deref(), Some("atempo=0.5000,areverse"));
+    }
+
+    #[test]
+    fn test_ffmpeg_command_preview_reflects_pipeline_options() {
+        let req = ExportRequest {
+            input: PathBuf::from("my clip.mp4"),
+            output: PathBuf::from("out.mp4"),
+            segments: vec![EffectiveSegment {
+                source_id: 1,
+                label: "Intro".into(),
+                requested_start: TimestampUs::from_millis(1_000),
+                requested_end: TimestampUs::from_millis(5_000),
+                effective_start: TimestampUs::from_millis(1_000),
+                effective_end: TimestampUs::from_millis(5_000),
+                snapped_delta_us: 0,
+                requires_keyframe_warning: false,
+            }],
+            selected_streams: vec![0, 1],
+            export_preset: ExportPreset::CustomTranscode,
+            transcode: media_core::TranscodeOptions {
+                codec: media_core::VideoCodecChoice::H264,
+                crf: 22,
+                resolution: media_core::ResolutionScale::P720,
+                hdr_to_sdr: true,
+                fade_in_ms: 500,
+                fade_out_ms: 500,
+                ..Default::default()
+            },
+            external_tracks: vec![media_core::ExternalTrack {
+                path: PathBuf::from("voiceover.m4a"),
+                kind: media_core::ExternalTrackKind::Audio,
+                title: "VO".into(),
+                language: "eng".into(),
+                delay_ms: 150,
+                is_default: true,
+                is_forced: false,
+            }],
+            ..ExportRequest::default()
+        };
+        let preview = build_ffmpeg_command_preview(&req, DetectedHwEncoders::default());
+        assert!(preview.contains("\"my clip.mp4\""));
+        assert!(preview.contains("-c copy"));
+        assert!(preview.contains("tonemap=hable"));
+        assert!(preview.contains("scale=-2:'min(720,ih)'"));
+        assert!(preview.contains("-itsoffset 0.150"));
     }
 }
