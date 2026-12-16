@@ -15,9 +15,9 @@ use iced::widget::{button, canvas, column, container, image, row, rule, slider, 
 use iced::{Alignment, Color, Element, Event, Font, Length, Padding, Subscription, Task, window};
 use media_core::{
     CaptionStylePreset, Chapter, ContainerMetadata, CutList, CutListExportFormat, CutMode,
-    ExportPreset, JoinItem, MediaInfo, PeakPyramid, ProbeSource, ProjectFile, SilenceConfig,
-    SnapMode, SubtitleFormat, SubtitleIssue, SubtitleLintConfig, SubtitleTrack, TimeRange,
-    TimestampUs, TrackKind, add_chapter_marker, chapters_from_segments,
+    ExportPreset, JoinItem, MediaInfo, PeakPyramid, PreviewCutsAction, ProbeSource, ProjectFile,
+    SilenceConfig, SnapMode, SubtitleFormat, SubtitleIssue, SubtitleLintConfig, SubtitleTrack,
+    TimeRange, TimestampUs, TrackKind, add_chapter_marker, chapters_from_segments,
     detect_silences_from_pyramid, export_cut_list, non_silent_ranges, strip_markup_tags,
 };
 use media_engine::{
@@ -77,6 +77,7 @@ pub enum Message {
     MediaProbed(u64, Result<MediaInfo, String>),
     Tick,
     TogglePlayPause,
+    TogglePreviewCutsOnly,
     ToggleMute,
     ToggleHwAccel,
     SetVolume(f32),
@@ -225,6 +226,7 @@ pub struct AppState {
     volume: f32,
     muted: bool,
     playback_rate: f64,
+    preview_cuts_only: bool,
     hw_accel: HwAccelMode,
     show_timeline_thumbnails: bool,
     show_vertical_guide: bool,
@@ -321,6 +323,7 @@ impl AppState {
             volume: 1.0,
             muted: false,
             playback_rate: 1.0,
+            preview_cuts_only: false,
             hw_accel: HwAccelMode::Off,
             show_timeline_thumbnails: true,
             show_vertical_guide: false,
@@ -1013,6 +1016,7 @@ impl AppState {
                             }
                         }
                     }
+                    let mut preview_jump_to: Option<TimestampUs> = None;
                     if sess.playing {
                         let now_pts = sess.clock.current_pts();
                         if now_pts >= sess.info.duration {
@@ -1023,9 +1027,31 @@ impl AppState {
                             sess.playing = false;
                             sess.awaiting_scrub_frame = false;
                             sess.playhead = sess.info.duration;
+                        } else if self.preview_cuts_only {
+                            match sess.cut_list.preview_kept_target(now_pts) {
+                                PreviewCutsAction::KeepPlaying => {
+                                    sess.playhead = now_pts;
+                                }
+                                PreviewCutsAction::JumpTo(target) => {
+                                    sess.playhead = target;
+                                    preview_jump_to = Some(target);
+                                }
+                                PreviewCutsAction::StopAtEnd(end_pts) => {
+                                    sess.audio.pause();
+                                    if let Some(ref dec) = sess.decoder {
+                                        dec.pause();
+                                    }
+                                    sess.playing = false;
+                                    sess.awaiting_scrub_frame = false;
+                                    sess.playhead = end_pts;
+                                }
+                            }
                         } else {
                             sess.playhead = now_pts;
                         }
+                    }
+                    if let Some(jump_target) = preview_jump_to {
+                        self.start_playback_from(jump_target);
                     }
                 }
                 if let Some(ref mut rx) = self.export_progress_rx {
@@ -1066,14 +1092,35 @@ impl AppState {
                 if self.session.as_ref().is_some_and(|s| s.playing) {
                     self.pause_playback();
                 } else if let Some(start) = self.session.as_ref().map(|s| {
-                    if s.playhead >= s.info.duration {
+                    let candidate = if s.playhead >= s.info.duration {
                         TimestampUs::ZERO
                     } else {
                         s.playhead
+                    };
+                    if self.preview_cuts_only {
+                        match s.cut_list.preview_kept_target(candidate) {
+                            PreviewCutsAction::KeepPlaying => candidate,
+                            PreviewCutsAction::JumpTo(next) => next,
+                            PreviewCutsAction::StopAtEnd(_) => {
+                                s.cut_list.first_kept_start().unwrap_or(TimestampUs::ZERO)
+                            }
+                        }
+                    } else {
+                        candidate
                     }
                 }) {
                     self.start_playback_from(start);
                 }
+                Task::none()
+            }
+
+            Message::TogglePreviewCutsOnly => {
+                self.preview_cuts_only = !self.preview_cuts_only;
+                self.status_message = Some(if self.preview_cuts_only {
+                    "Preview Cuts Only ON — playback skips cut-out segments automatically".into()
+                } else {
+                    "Preview Cuts Only OFF — normal full-timeline playback".into()
+                });
                 Task::none()
             }
 
@@ -1264,13 +1311,23 @@ impl AppState {
                     if self.sidebar_tab == SidebarTab::Subtitles
                         && let Some(ref mut sub) = sess.subtitles
                     {
-                        sub.undo();
-                        sess.refresh_subtitle_issues();
-                        self.editing_cue = None;
+                        let label = sub.undo_label();
+                        if sub.undo() {
+                            sess.refresh_subtitle_issues();
+                            self.editing_cue = None;
+                            if let Some(l) = label {
+                                self.status_message = Some(format!("Undid: {l}"));
+                            }
+                        }
                     } else {
-                        sess.cut_list.undo();
-                        sess.invalidate_timeline_cache();
-                        self.renaming_segment = None;
+                        let label = sess.cut_list.undo_label();
+                        if sess.cut_list.undo() {
+                            sess.invalidate_timeline_cache();
+                            self.renaming_segment = None;
+                            if let Some(l) = label {
+                                self.status_message = Some(format!("Undid: {l}"));
+                            }
+                        }
                     }
                 }
                 Task::none()
@@ -1281,13 +1338,23 @@ impl AppState {
                     if self.sidebar_tab == SidebarTab::Subtitles
                         && let Some(ref mut sub) = sess.subtitles
                     {
-                        sub.redo();
-                        sess.refresh_subtitle_issues();
-                        self.editing_cue = None;
+                        let label = sub.redo_label();
+                        if sub.redo() {
+                            sess.refresh_subtitle_issues();
+                            self.editing_cue = None;
+                            if let Some(l) = label {
+                                self.status_message = Some(format!("Redid: {l}"));
+                            }
+                        }
                     } else {
-                        sess.cut_list.redo();
-                        sess.invalidate_timeline_cache();
-                        self.renaming_segment = None;
+                        let label = sess.cut_list.redo_label();
+                        if sess.cut_list.redo() {
+                            sess.invalidate_timeline_cache();
+                            self.renaming_segment = None;
+                            if let Some(l) = label {
+                                self.status_message = Some(format!("Redid: {l}"));
+                            }
+                        }
                     }
                 }
                 Task::none()
@@ -2560,6 +2627,9 @@ impl AppState {
                     MenuCommand::SetCutMode(mode) => self.update(Message::SetCutMode(mode)),
                     MenuCommand::CycleCutMode => self.update(Message::CycleCutMode),
                     MenuCommand::TogglePlayPause => self.update(Message::TogglePlayPause),
+                    MenuCommand::TogglePreviewCutsOnly => {
+                        self.update(Message::TogglePreviewCutsOnly)
+                    }
                     MenuCommand::ToggleMute => self.update(Message::ToggleMute),
                     MenuCommand::ToggleHwAccel => self.update(Message::ToggleHwAccel),
                     MenuCommand::SetPlaybackRate(r) => self.update(Message::SetPlaybackRate(r)),
@@ -3443,6 +3513,37 @@ impl AppState {
                     self.update(Message::StepFrames(1))
                 }
             }
+            Key::Named(Named::Tab) => {
+                let target = if let Some(ref mut sess) = self.session {
+                    let delta = if modifiers.shift() { -1 } else { 1 };
+                    let start = sess.cut_list.step_active_segment(delta);
+                    if start.is_some() {
+                        sess.invalidate_timeline_cache();
+                    }
+                    start
+                } else {
+                    None
+                };
+                if let Some(t) = target {
+                    self.seek_to(t);
+                }
+                Task::none()
+            }
+            Key::Named(Named::Delete | Named::Backspace) => {
+                if let Some(aid) = self
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.cut_list.active_segment_id())
+                {
+                    if modifiers.shift() {
+                        self.update(Message::Segment(SegmentAction::Delete(aid)))
+                    } else {
+                        self.update(Message::Segment(SegmentAction::Toggle(aid)))
+                    }
+                } else {
+                    Task::none()
+                }
+            }
             Key::Character(ref c) => match c.to_ascii_lowercase().as_str() {
                 "o" if ctrl && modifiers.shift() => self.update(Message::LoadProjectDialog),
                 "o" if ctrl => self.update(Message::OpenFileDialog),
@@ -3456,6 +3557,7 @@ impl AppState {
                 "o" if !ctrl => self.update(Message::SetOutAtPlayhead),
                 "s" if !ctrl => self.update(Message::Segment(SegmentAction::SplitAtPlayhead)),
                 "m" if !ctrl => self.update(Message::CycleCutMode),
+                "p" if !ctrl => self.update(Message::TogglePreviewCutsOnly),
                 "j" if !ctrl => self.update(Message::ShuttleReverse),
                 "k" if !ctrl => self.update(Message::TogglePlayPause),
                 "l" if !ctrl => self.update(Message::ShuttleForward),
@@ -3686,16 +3788,16 @@ impl AppState {
         }
     }
 
-    fn undo_redo_availability(&self) -> (bool, bool) {
+    fn undo_redo_labels(&self) -> (Option<&'static str>, Option<&'static str>) {
         let is_sub_undo = self.sidebar_tab == SidebarTab::Subtitles
             && self.session.as_ref().is_some_and(|s| s.subtitles.is_some());
         match self.session.as_ref() {
             Some(s) if is_sub_undo => {
                 let sub = s.subtitles.as_ref().expect("checked is_some");
-                (sub.can_undo(), sub.can_redo())
+                (sub.undo_label(), sub.redo_label())
             }
-            Some(s) => (s.cut_list.can_undo(), s.cut_list.can_redo()),
-            None => (false, false),
+            Some(s) => (s.cut_list.undo_label(), s.cut_list.redo_label()),
+            None => (None, None),
         }
     }
 
@@ -3732,7 +3834,7 @@ impl AppState {
         let mut layers: Vec<Element<'_, Message>> = vec![base.into()];
 
         if self.open_menu.is_some() {
-            let (can_undo, can_redo) = self.undo_redo_availability();
+            let (undo_label, redo_label) = self.undo_redo_labels();
             let menu_ctx = MenuContext {
                 has_session: self.session.is_some(),
                 has_video: self
@@ -3750,9 +3852,12 @@ impl AppState {
                     .is_some_and(|s| s.subtitles.as_ref().is_some_and(|t| !t.is_empty())),
                 embedded_sub_stream: self.session.as_ref().and_then(|s| s.text_subtitle_stream()),
                 subtitle_issue_count: self.session.as_ref().map_or(0, |s| s.subtitle_issues.len()),
-                can_undo,
-                can_redo,
+                can_undo: undo_label.is_some(),
+                can_redo: redo_label.is_some(),
+                undo_label,
+                redo_label,
                 playing: self.session.as_ref().is_some_and(|s| s.playing),
+                preview_cuts_only: self.preview_cuts_only,
                 muted: self.muted,
                 hw_accel_enabled: self.hw_accel == HwAccelMode::Auto,
                 playback_rate: self.playback_rate,
@@ -4059,7 +4164,9 @@ impl AppState {
         }
         let mode_switcher = container(mode_row).padding(2).style(theme::segmented_track);
 
-        let (can_undo, can_redo) = self.undo_redo_availability();
+        let (undo_label, redo_label) = self.undo_redo_labels();
+        let can_undo = undo_label.is_some();
+        let can_redo = redo_label.is_some();
 
         let undo_btn = hint::tip_bottom(
             button(icons::icon(
@@ -4074,7 +4181,9 @@ impl AppState {
             .padding([6, 7])
             .style(theme::ghost_button)
             .on_press_maybe(can_undo.then_some(Message::Undo)),
-            "Undo",
+            undo_label
+                .map(|l| format!("Undo: {l}"))
+                .unwrap_or_else(|| "Undo".to_string()),
             "Revert the last clip or subtitle edit.",
             Some("Ctrl+Z"),
         );
@@ -4092,7 +4201,9 @@ impl AppState {
             .padding([6, 7])
             .style(theme::ghost_button)
             .on_press_maybe(can_redo.then_some(Message::Redo)),
-            "Redo",
+            redo_label
+                .map(|l| format!("Redo: {l}"))
+                .unwrap_or_else(|| "Redo".to_string()),
             "Re-apply the last undone edit.",
             Some("Ctrl+Y"),
         );
@@ -4674,17 +4785,27 @@ impl AppState {
         .width(Length::Fill)
         .style(theme::transport_deck);
 
-        // Tier 2: Timeline Edit, Snapshot, 9:16 Guide & Zoom Sub-Bar (zero clipping at any DPI!)
+        // Tier 2: Timeline Edit, Snapshot, Preview Cuts, 9:16 Guide & Zoom Sub-Bar (zero clipping at any DPI!)
+        let preview_cuts_btn = hint::tip_top(
+            button(text("Preview Cuts").size(10.5).font(theme::FONT_UI_MEDIUM))
+                .padding([3, 7])
+                .style(theme::tonal_toggle(self.preview_cuts_only))
+                .on_press(Message::TogglePreviewCutsOnly),
+            "Preview Kept Clips Only",
+            "Automatically jump over disabled/cut-out segments during live playback to preview your final edit.",
+            Some("P"),
+        );
         let sub_sep = container(rule::vertical(1).style(theme::inset_rule)).height(16);
         let timeline_toolbar = container(
             row![
                 edit_cluster,
                 container(text("")).width(Length::Fill),
+                preview_cuts_btn,
                 guide_9x16_btn,
                 sub_sep,
                 zoom_cluster,
             ]
-            .spacing(8)
+            .spacing(6)
             .align_y(Alignment::Center),
         )
         .padding([4, 12])
@@ -5677,5 +5798,33 @@ mod tests {
         let _ = app.handle_shortcut(Key::Character("3".into()), Modifiers::empty());
         assert_eq!(app.sidebar_tab, SidebarTab::Segments);
         app.editing_cue = None;
+
+        // 5. Preview Cuts Only (`P`), `Tab`, `Delete`, and named Undo/Redo labels.
+        assert!(!app.preview_cuts_only);
+        let _ = app.handle_shortcut(Key::Character("p".into()), Modifiers::empty());
+        assert!(app.preview_cuts_only);
+        let _ = app.handle_shortcut(Key::Named(Named::Tab), Modifiers::empty());
+        let active_before = app
+            .session
+            .as_ref()
+            .unwrap()
+            .cut_list
+            .active_segment_id()
+            .unwrap();
+        let _ = app.handle_shortcut(Key::Named(Named::Delete), Modifiers::empty());
+        assert!(
+            !app.session
+                .as_ref()
+                .unwrap()
+                .cut_list
+                .segments()
+                .iter()
+                .find(|s| s.id == active_before)
+                .unwrap()
+                .enabled
+        );
+        assert_eq!(app.undo_redo_labels().0, Some("Toggle Clip"));
+        let _ = app.update(Message::Undo);
+        assert_eq!(app.undo_redo_labels().1, Some("Toggle Clip"));
     }
 }

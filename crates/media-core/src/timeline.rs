@@ -106,11 +106,22 @@ impl EffectiveSegment {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewCutsAction {
+    /// Playhead is inside an enabled segment; keep playing normally.
+    KeepPlaying,
+    /// Playhead is in a cut-out gap; jump smoothly to the start of the next kept segment.
+    JumpTo(TimestampUs),
+    /// Playhead reached or passed the end of the final kept segment; pause here.
+    StopAtEnd(TimestampUs),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CutListSnapshot {
     segments: Vec<Segment>,
     active_segment_id: Option<u64>,
     next_id: u64,
+    action_label: &'static str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,25 +182,97 @@ impl CutList {
         }
     }
 
-    fn snapshot(&self) -> CutListSnapshot {
+    fn snapshot(&self, action_label: &'static str) -> CutListSnapshot {
         CutListSnapshot {
             segments: self.segments.clone(),
             active_segment_id: self.active_segment_id,
             next_id: self.next_id,
+            action_label,
         }
     }
 
-    fn push_undo(&mut self) {
+    fn push_undo_labeled(&mut self, label: &'static str) {
         if self.undo_stack.len() >= MAX_UNDO_HISTORY {
             self.undo_stack.remove(0);
         }
-        self.undo_stack.push(self.snapshot());
+        self.undo_stack.push(self.snapshot(label));
         self.redo_stack.clear();
     }
 
     /// Saves a single explicit undo checkpoint (used before starting a continuous timeline handle drag).
     pub fn push_undo_checkpoint(&mut self) {
-        self.push_undo();
+        self.push_undo_labeled("Drag Clip Edge");
+    }
+
+    pub fn undo_label(&self) -> Option<&'static str> {
+        self.undo_stack.last().map(|s| s.action_label)
+    }
+
+    pub fn redo_label(&self) -> Option<&'static str> {
+        self.redo_stack.last().map(|s| s.action_label)
+    }
+
+    /// Cycles the active segment forward (`delta > 0`) or backward (`delta < 0`) and returns
+    /// its start timestamp so callers can seek directly to it.
+    pub fn step_active_segment(&mut self, delta: isize) -> Option<TimestampUs> {
+        if self.segments.is_empty() {
+            return None;
+        }
+        let len = self.segments.len() as isize;
+        let cur = self
+            .active_segment_id
+            .and_then(|aid| self.segments.iter().position(|s| s.id == aid))
+            .map(|i| i as isize)
+            .unwrap_or(0);
+        let next = (cur + delta).rem_euclid(len) as usize;
+        let seg = &self.segments[next];
+        self.active_segment_id = Some(seg.id);
+        Some(seg.start)
+    }
+
+    /// Evaluates whether playback at `playhead` should keep playing, jump over a disabled gap
+    /// to the next kept segment, or pause at the end of the final kept segment.
+    pub fn preview_kept_target(&self, playhead: TimestampUs) -> PreviewCutsAction {
+        let mut ranges: Vec<(TimestampUs, TimestampUs)> = self
+            .segments
+            .iter()
+            .filter(|s| s.enabled && s.end > s.start)
+            .map(|s| (s.start, s.end))
+            .collect();
+        if ranges.is_empty() {
+            return PreviewCutsAction::StopAtEnd(playhead);
+        }
+        ranges.sort_by_key(|&(s, e)| (s, e));
+        let mut merged: Vec<(TimestampUs, TimestampUs)> = Vec::with_capacity(ranges.len());
+        for (s, e) in ranges {
+            if let Some(last) = merged.last_mut()
+                && s <= last.1
+            {
+                if e > last.1 {
+                    last.1 = e;
+                }
+            } else {
+                merged.push((s, e));
+            }
+        }
+        for &(s, e) in &merged {
+            if playhead >= s && playhead < e {
+                return PreviewCutsAction::KeepPlaying;
+            }
+            if playhead < s {
+                return PreviewCutsAction::JumpTo(s);
+            }
+        }
+        PreviewCutsAction::StopAtEnd(merged.last().map_or(playhead, |&(_, e)| e))
+    }
+
+    /// Returns the earliest start timestamp among enabled segments (for restarting Preview Cuts from EOF).
+    pub fn first_kept_start(&self) -> Option<TimestampUs> {
+        self.segments
+            .iter()
+            .filter(|s| s.enabled && s.end > s.start)
+            .map(|s| s.start)
+            .min()
     }
 
     fn restore(&mut self, snap: CutListSnapshot) {
@@ -266,7 +349,7 @@ impl CutList {
             return Ok(());
         }
         if record_undo {
-            self.push_undo();
+            self.push_undo_labeled("Set In Point");
         }
         self.segments[idx].start = clamped;
         Ok(())
@@ -308,7 +391,7 @@ impl CutList {
             return Ok(());
         }
         if record_undo {
-            self.push_undo();
+            self.push_undo_labeled("Set Out Point");
         }
         self.segments[idx].end = clamped;
         Ok(())
@@ -326,7 +409,7 @@ impl CutList {
             .or_else(|| self.segments.iter().position(|s| s.start < t && t < s.end))
             .ok_or(TimelineError::SplitPointNotInsideSegment(t))?;
 
-        self.push_undo();
+        self.push_undo_labeled("Split Clip");
         let right_id = self.next_id;
         self.next_id += 1;
 
@@ -357,7 +440,7 @@ impl CutList {
         if s >= e {
             return Err(TimelineError::InvalidBounds { start: s, end: e });
         }
-        self.push_undo();
+        self.push_undo_labeled("Add Clip");
         let id = self.next_id;
         self.next_id += 1;
         let label_str = label.into();
@@ -384,7 +467,7 @@ impl CutList {
             .iter()
             .position(|s| s.id == segment_id)
             .ok_or(TimelineError::SegmentNotFound(segment_id))?;
-        self.push_undo();
+        self.push_undo_labeled("Toggle Clip");
         self.segments[idx].enabled = !self.segments[idx].enabled;
         Ok(self.segments[idx].enabled)
     }
@@ -403,7 +486,7 @@ impl CutList {
         if self.segments[idx].label == new_label {
             return Ok(());
         }
-        self.push_undo();
+        self.push_undo_labeled("Rename Clip");
         self.segments[idx].label = new_label;
         Ok(())
     }
@@ -417,7 +500,7 @@ impl CutList {
             .iter()
             .position(|s| s.id == segment_id)
             .ok_or(TimelineError::SegmentNotFound(segment_id))?;
-        self.push_undo();
+        self.push_undo_labeled("Delete Clip");
         self.segments.remove(idx);
         if self.active_segment_id == Some(segment_id) {
             self.active_segment_id = self
@@ -437,7 +520,7 @@ impl CutList {
         {
             return;
         }
-        self.push_undo();
+        self.push_undo_labeled("Reset Clips");
         self.segments = vec![Segment {
             id: 1,
             start: TimestampUs::ZERO,
@@ -451,7 +534,7 @@ impl CutList {
 
     /// Inverts enabled/disabled state on every segment (e.g., turn "cut out" marks into "keep").
     pub fn invert_enabled(&mut self) {
-        self.push_undo();
+        self.push_undo_labeled("Invert Clips");
         for seg in &mut self.segments {
             seg.enabled = !seg.enabled;
         }
@@ -479,7 +562,7 @@ impl CutList {
         }
         valid.sort_by_key(|(r, _)| (r.start, r.end));
 
-        self.push_undo();
+        self.push_undo_labeled("Auto-Cut Clips");
         let mut new_segs = Vec::with_capacity(valid.len());
         for (i, (range, raw_label)) in valid.into_iter().enumerate() {
             let id = self.next_id;
@@ -621,7 +704,7 @@ impl CutList {
         if changes == 0 || new_segs.is_empty() {
             return 0;
         }
-        self.push_undo();
+        self.push_undo_labeled("Cut Transcript Range");
         self.next_id = next_id;
         self.segments = new_segs;
         if self
@@ -635,7 +718,8 @@ impl CutList {
 
     pub fn undo(&mut self) -> bool {
         if let Some(prev) = self.undo_stack.pop() {
-            let current = self.snapshot();
+            let label = prev.action_label;
+            let current = self.snapshot(label);
             self.redo_stack.push(current);
             self.restore(prev);
             true
@@ -646,7 +730,8 @@ impl CutList {
 
     pub fn redo(&mut self) -> bool {
         if let Some(next) = self.redo_stack.pop() {
-            let current = self.snapshot();
+            let label = next.action_label;
+            let current = self.snapshot(label);
             self.undo_stack.push(current);
             self.restore(next);
             true
@@ -1118,8 +1203,48 @@ mod tests {
         assert_eq!(cuts.segments().len(), 2);
 
         // Undo restores the original 0..10s segment.
+        assert_eq!(cuts.undo_label(), Some("Cut Transcript Range"));
         assert!(cuts.undo());
+        assert_eq!(cuts.redo_label(), Some("Cut Transcript Range"));
         assert_eq!(cuts.segments().len(), 1);
         assert_eq!(cuts.segments()[0].end, TimestampUs::from_millis(10_000));
+    }
+
+    #[test]
+    fn test_preview_kept_target_and_step_active_segment() {
+        let mut cuts = CutList::new(TimestampUs::from_millis(10_000));
+        let seg2 = cuts.split_at(TimestampUs::from_millis(3_000)).unwrap();
+        let seg3 = cuts.split_at(TimestampUs::from_millis(6_000)).unwrap();
+        // Disable middle segment [3s..6s] so kept clips are [0..3s] and [6..10s].
+        cuts.toggle_segment(seg2).unwrap();
+
+        assert_eq!(
+            cuts.preview_kept_target(TimestampUs::from_millis(1_500)),
+            PreviewCutsAction::KeepPlaying
+        );
+        assert_eq!(
+            cuts.preview_kept_target(TimestampUs::from_millis(3_000)),
+            PreviewCutsAction::JumpTo(TimestampUs::from_millis(6_000))
+        );
+        assert_eq!(
+            cuts.preview_kept_target(TimestampUs::from_millis(4_500)),
+            PreviewCutsAction::JumpTo(TimestampUs::from_millis(6_000))
+        );
+        assert_eq!(
+            cuts.preview_kept_target(TimestampUs::from_millis(7_500)),
+            PreviewCutsAction::KeepPlaying
+        );
+        assert_eq!(
+            cuts.preview_kept_target(TimestampUs::from_millis(10_000)),
+            PreviewCutsAction::StopAtEnd(TimestampUs::from_millis(10_000))
+        );
+
+        // Step active segment forward & backward wraps cleanly.
+        assert_eq!(cuts.active_segment_id(), Some(seg3));
+        assert_eq!(cuts.step_active_segment(1), Some(TimestampUs::ZERO));
+        assert_eq!(
+            cuts.step_active_segment(-1),
+            Some(TimestampUs::from_millis(6_000))
+        );
     }
 }

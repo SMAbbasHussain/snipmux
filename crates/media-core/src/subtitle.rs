@@ -194,6 +194,7 @@ struct SubtitleSnapshot {
     cues: Vec<SubtitleCue>,
     active_cue_id: Option<u64>,
     next_id: u64,
+    action_label: &'static str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -286,25 +287,34 @@ impl SubtitleTrack {
             .collect()
     }
 
-    fn snapshot(&self) -> SubtitleSnapshot {
+    fn snapshot(&self, action_label: &'static str) -> SubtitleSnapshot {
         SubtitleSnapshot {
             cues: self.cues.clone(),
             active_cue_id: self.active_cue_id,
             next_id: self.next_id,
+            action_label,
         }
     }
 
-    fn push_undo(&mut self) {
+    fn push_undo_labeled(&mut self, label: &'static str) {
         if self.undo_stack.len() >= MAX_SUBTITLE_UNDO {
             self.undo_stack.remove(0);
         }
-        self.undo_stack.push(self.snapshot());
+        self.undo_stack.push(self.snapshot(label));
         self.redo_stack.clear();
     }
 
     /// Saves a single explicit undo checkpoint (used before starting a continuous timeline cue drag).
     pub fn push_undo_checkpoint(&mut self) {
-        self.push_undo();
+        self.push_undo_labeled("Drag Cue Timing");
+    }
+
+    pub fn undo_label(&self) -> Option<&'static str> {
+        self.undo_stack.last().map(|s| s.action_label)
+    }
+
+    pub fn redo_label(&self) -> Option<&'static str> {
+        self.redo_stack.last().map(|s| s.action_label)
     }
 
     /// Undoably clears all cues from this track.
@@ -312,7 +322,7 @@ impl SubtitleTrack {
         if self.cues.is_empty() {
             return;
         }
-        self.push_undo();
+        self.push_undo_labeled("Clear Subtitles");
         self.cues.clear();
         self.active_cue_id = None;
         self.max_cue_duration_us = 0;
@@ -350,7 +360,8 @@ impl SubtitleTrack {
 
     pub fn undo(&mut self) -> bool {
         if let Some(prev) = self.undo_stack.pop() {
-            let cur = self.snapshot();
+            let label = prev.action_label;
+            let cur = self.snapshot(label);
             self.redo_stack.push(cur);
             self.restore(prev);
             true
@@ -361,7 +372,8 @@ impl SubtitleTrack {
 
     pub fn redo(&mut self) -> bool {
         if let Some(next) = self.redo_stack.pop() {
-            let cur = self.snapshot();
+            let label = next.action_label;
+            let cur = self.snapshot(label);
             self.undo_stack.push(cur);
             self.restore(next);
             true
@@ -394,7 +406,7 @@ impl SubtitleTrack {
         if e <= s {
             return Err(SubtitleError::InvalidTiming { start: s, end: e });
         }
-        self.push_undo();
+        self.push_undo_labeled("Add Cue");
         let id = self.next_id;
         self.next_id += 1;
         self.cues.push(SubtitleCue {
@@ -423,7 +435,7 @@ impl SubtitleTrack {
         if self.cues[idx].text == new_text {
             return Ok(());
         }
-        self.push_undo();
+        self.push_undo_labeled("Edit Cue Text");
         self.cues[idx].text = new_text;
         Ok(())
     }
@@ -468,7 +480,7 @@ impl SubtitleTrack {
             return Ok(());
         }
         if record_undo {
-            self.push_undo();
+            self.push_undo_labeled("Edit Cue Timing");
         }
         self.cues[idx].start = s;
         self.cues[idx].end = e;
@@ -482,7 +494,7 @@ impl SubtitleTrack {
             .iter()
             .position(|c| c.id == cue_id)
             .ok_or(SubtitleError::CueNotFound(cue_id))?;
-        self.push_undo();
+        self.push_undo_labeled("Delete Cue");
         let removed = self.cues.remove(idx);
         if removed.duration().0 >= self.max_cue_duration_us {
             self.recompute_max_duration();
@@ -516,7 +528,7 @@ impl SubtitleTrack {
         let orig_end = cue.end;
         let orig_style = cue.style.clone();
 
-        self.push_undo();
+        self.push_undo_labeled("Split Cue");
         let new_id = self.next_id;
         self.next_id += 1;
 
@@ -547,7 +559,7 @@ impl SubtitleTrack {
         if idx + 1 >= self.cues.len() {
             return Err(SubtitleError::NoNextCueToMerge(cue_id));
         }
-        self.push_undo();
+        self.push_undo_labeled("Merge Cues");
         let next = self.cues.remove(idx + 1);
         let cur = &mut self.cues[idx];
         cur.end = cur.end.max(next.end);
@@ -570,7 +582,7 @@ impl SubtitleTrack {
         if delta_us == 0 || self.cues.is_empty() {
             return;
         }
-        self.push_undo();
+        self.push_undo_labeled("Shift All Cues");
         for cue in &mut self.cues {
             let dur = cue.duration().0.max(1_000);
             let max_start = i64::MAX.saturating_sub(dur);
@@ -611,7 +623,7 @@ impl SubtitleTrack {
             }
         }
         if fixed > 0 {
-            self.push_undo();
+            self.push_undo_labeled("Fix Overlaps");
             sorted.sort_by_key(|c| (c.start, c.end, c.id));
             self.cues = sorted;
             self.recompute_max_duration();
@@ -629,7 +641,7 @@ impl SubtitleTrack {
         if !any_match {
             return 0;
         }
-        self.push_undo();
+        self.push_undo_labeled("Delete Cues");
         self.cues.retain(|c| !ids.contains(&c.id));
         if self
             .active_cue_id

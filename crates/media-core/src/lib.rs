@@ -32,7 +32,7 @@ pub use subtitle::{
 };
 pub use time::{TimeParseError, TimeRange, TimestampUs, US_PER_MS, US_PER_SEC};
 pub use timeline::{
-    CutList, CutMode, EffectiveSegment, ProjectFile, Segment, SmartCutPlan, SnapMode,
-    TimelineError, plan_smart_cut_segment,
+    CutList, CutMode, EffectiveSegment, PreviewCutsAction, ProjectFile, Segment, SmartCutPlan,
+    SnapMode, TimelineError, plan_smart_cut_segment,
 };
 pub use waveform::{PeakBucket, PeakPyramid, PeakStats, WAVEFORM_SAMPLE_RATE};

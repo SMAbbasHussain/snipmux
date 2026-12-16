@@ -98,6 +98,7 @@ pub enum MenuCommand {
     SetCutMode(CutMode),
     CycleCutMode,
     TogglePlayPause,
+    TogglePreviewCutsOnly,
     ToggleMute,
     ToggleHwAccel,
     SetPlaybackRate(f64),
@@ -134,7 +135,10 @@ pub struct MenuContext {
     pub subtitle_issue_count: usize,
     pub can_undo: bool,
     pub can_redo: bool,
+    pub undo_label: Option<&'static str>,
+    pub redo_label: Option<&'static str>,
     pub playing: bool,
+    pub preview_cuts_only: bool,
     pub muted: bool,
     pub hw_accel_enabled: bool,
     pub playback_rate: f64,
@@ -317,14 +321,18 @@ pub fn view_dropdown_overlay<'a, Message: Clone + 'a>(
             262.0,
             vec![
                 menu_item(
-                    "Undo",
+                    ctx.undo_label
+                        .map(|l| format!("Undo: {l}"))
+                        .unwrap_or_else(|| "Undo".to_string()),
                     Some("Ctrl+Z"),
                     ctx.can_undo,
                     false,
                     on_command(MenuCommand::Undo),
                 ),
                 menu_item(
-                    "Redo",
+                    ctx.redo_label
+                        .map(|l| format!("Redo: {l}"))
+                        .unwrap_or_else(|| "Redo".to_string()),
                     Some("Ctrl+Y"),
                     ctx.can_redo,
                     false,
@@ -484,6 +492,13 @@ pub fn view_dropdown_overlay<'a, Message: Clone + 'a>(
                     ctx.has_session,
                     false,
                     on_command(MenuCommand::TogglePlayPause),
+                ),
+                menu_item(
+                    "Preview Kept Clips Only (Skip Cuts)",
+                    Some("P"),
+                    ctx.has_session,
+                    ctx.preview_cuts_only,
+                    on_command(MenuCommand::TogglePreviewCutsOnly),
                 ),
                 menu_item(
                     if ctx.muted {
@@ -819,17 +834,17 @@ pub fn view_shortcuts_modal<'a, Message: Clone + 'a>(on_close: Message) -> Eleme
             .font(theme::FONT_MONO_SEMIBOLD)
             .color(theme::TEXT_MUTED),
         shortcut_row("Space", "Play / Pause"),
+        shortcut_row("P", "Preview Kept Clips Only (skip disabled cuts)"),
         shortcut_row("J / K / L", "Shuttle slower/back · Pause · Faster (2×)"),
         shortcut_row("← / →", "Step 1 frame backward / forward"),
         shortcut_row("Shift+← / →", "Jump to previous / next keyframe"),
-        shortcut_row("Home / End", "Jump to start / end of media"),
-        shortcut_row("I / O", "Set active clip In / Out point"),
-        shortcut_row("S", "Split clip at playhead"),
-        shortcut_row("M", "Cycle cut mode (KF / Exact / Smart)"),
-        shortcut_row("G", "Toggle 9:16 Shorts safe-zone guide"),
+        shortcut_row("Tab / Shift+Tab", "Select next / previous clip"),
+        shortcut_row("Del / Shift+Del", "Toggle keep/cut · Delete active clip"),
+        shortcut_row("I / O / S", "Set In · Set Out · Split clip at playhead"),
+        shortcut_row("M / G", "Cycle cut mode · Toggle 9:16 guide"),
         shortcut_row("1 / 2 / 3", "Switch Segments / Subtitles / Streams tab"),
         shortcut_row("+ / - / 0", "Zoom timeline in / out / fit"),
-        shortcut_row("Ctrl+Z / Ctrl+Y", "Undo / Redo"),
+        shortcut_row("Ctrl+Z / Ctrl+Y", "Context-aware Undo / Redo"),
         shortcut_row("Ctrl+O / Ctrl+S", "Open media / Save project"),
         shortcut_row("Ctrl+Shift+S", "Save full-resolution frame snapshot"),
         shortcut_row("Ctrl+E", "Open export dialog"),
@@ -946,7 +961,7 @@ pub fn view_shortcuts_modal<'a, Message: Clone + 'a>(on_close: Message) -> Eleme
 }
 
 fn menu_item<'a, Message: Clone + 'a>(
-    label: &'static str,
+    label: impl Into<String>,
     shortcut: Option<&'static str>,
     enabled: bool,
     checked: bool,
@@ -960,7 +975,7 @@ fn menu_item<'a, Message: Clone + 'a>(
 
     let mut content = row![
         check_col,
-        text(label)
+        text(label.into())
             .size(11.5)
             .font(if checked {
                 theme::FONT_UI_SEMIBOLD
