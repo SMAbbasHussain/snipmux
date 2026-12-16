@@ -63,7 +63,18 @@ pub async fn detect_scene_changes(
         .args(["-hide_banner", "-loglevel", "info", "-i"])
         .arg(input)
         .args([
-            "-map", &map_spec, "-an", "-sn", "-dn", "-vf", &vf, "-vsync", "vfr", "-f", "null", "-",
+            "-map",
+            &map_spec,
+            "-an",
+            "-sn",
+            "-dn",
+            "-vf",
+            &vf,
+            "-fps_mode",
+            "vfr",
+            "-f",
+            "null",
+            "-",
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())

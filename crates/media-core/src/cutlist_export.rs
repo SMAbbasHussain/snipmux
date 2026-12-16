@@ -84,22 +84,22 @@ pub fn export_cut_list(
     }
 }
 
-fn source_title(info: &MediaInfo) -> String {
-    info.path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("SnipMux")
+fn source_filename(info: &MediaInfo) -> String {
+    let raw = info.path.to_string_lossy();
+    raw.rsplit(['/', '\\'])
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("media.mp4")
         .to_string()
 }
 
-fn source_filename(info: &MediaInfo) -> String {
-    info.path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("media.mp4")
-        .to_string()
+fn source_title(info: &MediaInfo) -> String {
+    let fname = source_filename(info);
+    match fname.rsplit_once('.') {
+        Some((stem, _)) if !stem.trim().is_empty() => stem.to_string(),
+        _ => fname,
+    }
 }
 
 /// Generates a CMX 3600 Edit Decision List (`.edl`) compatible with DaVinci Resolve,
