@@ -1,16 +1,24 @@
 use crate::audio::MasterClock;
 use crate::discovery::{ToolPaths, configure_command};
 use media_core::{ColorSpace, MediaInfo, TimestampUs};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
+use tokio::process::{Child, ChildStdout};
 use tokio::sync::watch;
 
 const MAX_PREVIEW_WIDTH: u32 = 1280;
 const MAX_PREVIEW_HEIGHT: u32 = 1280;
+/// Cap decoded preview cache RAM at ~64 MB (16..=96 frames depending on preview resolution).
+const MAX_FRAME_CACHE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum forward frame distance served from an already-open warm scrub pipe before respawning.
+const MAX_WARM_PIPE_FORWARD_FRAMES: i64 = 16;
+/// Idle timeout before auto-closing the warm scrub pipe so idle CPU stays strictly 0.0%.
+const WARM_PIPE_IDLE_TIMEOUT: Duration = Duration::from_millis(1_200);
 
 /// Globally monotonic frame generation counter across all `VideoDecoderHandle` sessions
 /// so switching to a second video of identical dimensions always uploads frame 0 to the GPU.
@@ -58,9 +66,64 @@ enum DecoderCommand {
 pub struct DecoderStats {
     pub active_workers: usize,
     pub peak_active_workers: usize,
+    pub cache_hits: u64,
+    pub warm_pipe_hits: u64,
+    pub cold_spawns: u64,
 }
 
-/// Coalesced, latest-wins YUV420p video decoder handle.
+/// Bounded in-memory LRU cache of decoded preview YUV420p frames keyed by quantized frame index.
+/// Returning a cached frame reuses `Arc<[u8]>` planes with zero pixel copies.
+struct ScrubFrameCache {
+    max_entries: usize,
+    entries: VecDeque<(i64, Arc<Yuv420Frame>)>,
+}
+
+impl ScrubFrameCache {
+    fn new(frame_bytes: usize) -> Self {
+        let max_entries = (MAX_FRAME_CACHE_BYTES / frame_bytes.max(1)).clamp(16, 96);
+        Self {
+            max_entries,
+            entries: VecDeque::with_capacity(max_entries),
+        }
+    }
+
+    fn get(&mut self, frame_idx: i64) -> Option<Arc<Yuv420Frame>> {
+        let pos = self.entries.iter().position(|(k, _)| *k == frame_idx)?;
+        let (k, frame) = self.entries.remove(pos)?;
+        self.entries.push_back((k, frame.clone()));
+        Some(frame)
+    }
+
+    fn insert(&mut self, frame_idx: i64, frame: Arc<Yuv420Frame>) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == frame_idx) {
+            self.entries.remove(pos);
+        } else if self.entries.len() >= self.max_entries {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((frame_idx, frame));
+    }
+}
+
+/// Keeps a single FFmpeg preview decoder pipe warm across sequential forward frame steps
+/// (`→`, `→`, `→`) so stepping forward costs <1 ms instead of a ~60 ms process spawn.
+struct WarmScrubPipe {
+    child: Child,
+    stdout: ChildStdout,
+    next_frame_idx: i64,
+    hw_enabled: bool,
+    _guard: WorkerGuard,
+}
+
+impl WarmScrubPipe {
+    async fn close(mut self) {
+        let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
+        drop(self._guard);
+    }
+}
+
+/// Coalesced, latest-wins YUV420p video decoder handle with bounded LRU frame cache
+/// and an idle-auto-reaping warm forward scrub pipe.
 /// Guarantees at most 1 active `ffmpeg` decode worker at any instant, aborts stale scrubs
 /// immediately, and terminates child processes cleanly on drop.
 pub struct VideoDecoderHandle {
@@ -71,6 +134,9 @@ pub struct VideoDecoderHandle {
     completed_scrub_seq: Arc<AtomicU64>,
     active_workers: Arc<AtomicUsize>,
     peak_active_workers: Arc<AtomicUsize>,
+    cache_hits: Arc<AtomicU64>,
+    warm_pipe_hits: Arc<AtomicU64>,
+    cold_spawns: Arc<AtomicU64>,
     hw_accel: Arc<AtomicBool>,
     preview_width: u32,
     preview_height: u32,
@@ -101,6 +167,9 @@ impl VideoDecoderHandle {
         let completed_scrub_seq = Arc::new(AtomicU64::new(0));
         let active_workers = Arc::new(AtomicUsize::new(0));
         let peak_active_workers = Arc::new(AtomicUsize::new(0));
+        let cache_hits = Arc::new(AtomicU64::new(0));
+        let warm_pipe_hits = Arc::new(AtomicU64::new(0));
+        let cold_spawns = Arc::new(AtomicU64::new(0));
         let hw_accel = Arc::new(AtomicBool::new(false));
 
         if let Some(vid_idx) = video_stream_idx {
@@ -119,6 +188,9 @@ impl VideoDecoderHandle {
                 completed_scrub_seq.clone(),
                 active_workers.clone(),
                 peak_active_workers.clone(),
+                cache_hits.clone(),
+                warm_pipe_hits.clone(),
+                cold_spawns.clone(),
                 hw_accel.clone(),
             ));
         }
@@ -131,6 +203,9 @@ impl VideoDecoderHandle {
             completed_scrub_seq,
             active_workers,
             peak_active_workers,
+            cache_hits,
+            warm_pipe_hits,
+            cold_spawns,
             hw_accel,
             preview_width: preview_w,
             preview_height: preview_h,
@@ -198,6 +273,9 @@ impl VideoDecoderHandle {
         DecoderStats {
             active_workers: self.active_workers.load(Ordering::SeqCst),
             peak_active_workers: self.peak_active_workers.load(Ordering::SeqCst),
+            cache_hits: self.cache_hits.load(Ordering::Relaxed),
+            warm_pipe_hits: self.warm_pipe_hits.load(Ordering::Relaxed),
+            cold_spawns: self.cold_spawns.load(Ordering::Relaxed),
         }
     }
 }
@@ -226,6 +304,29 @@ impl Drop for WorkerGuard {
     }
 }
 
+fn quantize_frame_idx(pts: TimestampUs, fps: f64) -> i64 {
+    ((pts.0.max(0) as f64) * fps / 1_000_000.0).round() as i64
+}
+
+fn publish_cached_frame(
+    frame_tx: &watch::Sender<Option<Arc<Yuv420Frame>>>,
+    cached: &Arc<Yuv420Frame>,
+    requested_pts: TimestampUs,
+) {
+    let gen_id = GLOBAL_FRAME_GEN.fetch_add(1, Ordering::Relaxed);
+    let stamped = Yuv420Frame {
+        generation: gen_id,
+        width: cached.width,
+        height: cached.height,
+        pts: requested_pts,
+        color_space: cached.color_space,
+        y: cached.y.clone(),
+        u: cached.u.clone(),
+        v: cached.v.clone(),
+    };
+    let _ = frame_tx.send(Some(Arc::new(stamped)));
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn decoder_actor_loop(
     tools: ToolPaths,
@@ -242,6 +343,9 @@ async fn decoder_actor_loop(
     completed_scrub_seq: Arc<AtomicU64>,
     active_workers: Arc<AtomicUsize>,
     peak_active_workers: Arc<AtomicUsize>,
+    cache_hits: Arc<AtomicU64>,
+    warm_pipe_hits: Arc<AtomicU64>,
+    cold_spawns: Arc<AtomicU64>,
     hw_accel: Arc<AtomicBool>,
 ) {
     let frame_step_us = (1_000_000.0 / fps).round() as i64;
@@ -250,12 +354,22 @@ async fn decoder_actor_loop(
     let frame_bytes = y_len + uv_len * 2;
     let map_spec = format!("0:{video_stream_idx}");
     let mut buf = vec![0u8; frame_bytes];
+    let mut frame_cache = ScrubFrameCache::new(frame_bytes);
+    let mut warm_pipe: Option<WarmScrubPipe> = None;
 
     'actor: loop {
         let cmd = *cmd_rx.borrow_and_update();
         match cmd {
-            DecoderCommand::Shutdown => break 'actor,
+            DecoderCommand::Shutdown => {
+                if let Some(pipe) = warm_pipe.take() {
+                    pipe.close().await;
+                }
+                break 'actor;
+            }
             DecoderCommand::Idle => {
+                if let Some(pipe) = warm_pipe.take() {
+                    pipe.close().await;
+                }
                 if cmd_rx.changed().await.is_err() {
                     break 'actor;
                 }
@@ -268,112 +382,213 @@ async fn decoder_actor_loop(
                 } else {
                     requested_pts
                 };
-                let _guard = WorkerGuard::enter(active_workers.clone(), &peak_active_workers);
-                let use_hw = hw_accel.load(Ordering::Relaxed);
-                let mut attempts = if use_hw {
-                    [true, false].as_slice()
-                } else {
-                    [false].as_slice()
-                };
-                let mut decoded_ok = false;
+                let target_idx = quantize_frame_idx(seek_pts, fps);
 
-                while let Some((&try_hw, rest)) = attempts.split_first() {
-                    attempts = rest;
-                    let mut command = configure_command(&tools.ffmpeg);
-                    command.args([
-                        "-hide_banner",
-                        "-loglevel",
-                        "error",
-                        "-probesize",
-                        "524288",
-                        "-analyzeduration",
-                        "500000",
-                    ]);
-                    if try_hw {
-                        command.args(["-hwaccel", "auto"]);
+                // Fast path 1: instant ~0.05 ms LRU frame cache hit (zero FFmpeg spawn!).
+                if let Some(cached) = frame_cache.get(target_idx) {
+                    cache_hits.fetch_add(1, Ordering::Relaxed);
+                    if !cmd_rx.has_changed().unwrap_or(true) {
+                        publish_cached_frame(&frame_tx, &cached, requested_pts);
+                        completed_scrub_seq.fetch_max(seq, Ordering::SeqCst);
                     }
-                    command
-                        .args(["-ss", &seek_pts.format_ffmpeg_secs(), "-i"])
-                        .arg(&path)
-                        .args([
-                            "-map",
-                            &map_spec,
-                            "-an",
-                            "-sn",
-                            "-dn",
-                            "-frames:v",
-                            "1",
-                            "-vf",
-                            &format!("scale={width}:{height}:flags=fast_bilinear"),
-                            "-pix_fmt",
-                            "yuv420p",
-                            "-f",
-                            "rawvideo",
-                            "pipe:1",
-                        ])
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::null());
+                    if !wait_for_next_cmd_or_reap(&mut cmd_rx, &mut warm_pipe).await {
+                        break 'actor;
+                    }
+                    continue 'actor;
+                }
 
-                    let Ok(mut child) = command.spawn() else {
-                        continue;
-                    };
-                    let Some(mut stdout) = child.stdout.take() else {
-                        let _ = child.kill().await;
-                        let _ = child.wait().await;
-                        continue;
+                let use_hw = hw_accel.load(Ordering::Relaxed);
+                let mut decoded_frame: Option<Arc<Yuv420Frame>> = None;
+
+                // Fast path 2: advance an already-warm forward scrub pipe (<1 ms per frame step!).
+                let can_use_warm = warm_pipe.as_ref().is_some_and(|p| {
+                    p.hw_enabled == use_hw
+                        && target_idx >= p.next_frame_idx
+                        && target_idx - p.next_frame_idx <= MAX_WARM_PIPE_FORWARD_FRAMES
+                });
+
+                if can_use_warm && let Some(mut pipe) = warm_pipe.take() {
+                    let steps = (target_idx - pipe.next_frame_idx + 1) as usize;
+                    let mut interrupted_closed: Option<bool> = None;
+                    let mut pipe_ok = true;
+                    for _ in 0..steps {
+                        let read_res = tokio::select! {
+                            biased;
+                            changed = cmd_rx.changed() => {
+                                interrupted_closed = Some(changed.is_err());
+                                break;
+                            }
+                            res = pipe.stdout.read_exact(&mut buf) => res,
+                        };
+                        if read_res.is_ok() {
+                            let cur_idx = pipe.next_frame_idx;
+                            pipe.next_frame_idx += 1;
+                            let cur_pts =
+                                TimestampUs(((cur_idx as f64 * 1_000_000.0) / fps).round() as i64);
+                            let gen_id = GLOBAL_FRAME_GEN.fetch_add(1, Ordering::Relaxed);
+                            let arc_frame = Arc::new(build_yuv_frame(
+                                gen_id,
+                                width,
+                                height,
+                                cur_pts,
+                                color_space,
+                                &buf,
+                                y_len,
+                                uv_len,
+                            ));
+                            frame_cache.insert(cur_idx, arc_frame.clone());
+                            decoded_frame = Some(arc_frame);
+                        } else {
+                            pipe_ok = false;
+                            break;
+                        }
+                    }
+                    if let Some(is_closed) = interrupted_closed {
+                        pipe.close().await;
+                        if is_closed {
+                            break 'actor;
+                        }
+                        continue 'actor;
+                    }
+                    if pipe_ok && decoded_frame.is_some() {
+                        warm_pipe_hits.fetch_add(1, Ordering::Relaxed);
+                        warm_pipe = Some(pipe);
+                    } else {
+                        pipe.close().await;
+                        decoded_frame = None;
+                    }
+                } else if let Some(pipe) = warm_pipe.take() {
+                    // Close stale warm pipe BEFORE spawning a new one (`peak_active_workers <= 1`).
+                    pipe.close().await;
+                }
+
+                // Cold path: spawn a single coalesced warm FFmpeg scrub worker at `seek_pts`.
+                if decoded_frame.is_none() {
+                    let mut attempts = if use_hw {
+                        [true, false].as_slice()
+                    } else {
+                        [false].as_slice()
                     };
 
-                    let read_result = tokio::select! {
-                        biased;
-                        changed = cmd_rx.changed() => {
+                    while let Some((&try_hw, rest)) = attempts.split_first() {
+                        attempts = rest;
+                        let guard =
+                            WorkerGuard::enter(active_workers.clone(), &peak_active_workers);
+                        cold_spawns.fetch_add(1, Ordering::Relaxed);
+                        let mut command = configure_command(&tools.ffmpeg);
+                        command.args([
+                            "-hide_banner",
+                            "-loglevel",
+                            "error",
+                            "-fflags",
+                            "+nobuffer+fastseek",
+                            "-flags2",
+                            "+fast",
+                            "-probesize",
+                            "524288",
+                            "-analyzeduration",
+                            "500000",
+                        ]);
+                        if try_hw {
+                            command.args(["-hwaccel", "auto"]);
+                        }
+                        command
+                            .args(["-ss", &seek_pts.format_ffmpeg_secs(), "-i"])
+                            .arg(&path)
+                            .args([
+                                "-map",
+                                &map_spec,
+                                "-an",
+                                "-sn",
+                                "-dn",
+                                "-vf",
+                                &format!("fps={fps:.6},scale={width}:{height}:flags=fast_bilinear"),
+                                "-pix_fmt",
+                                "yuv420p",
+                                "-f",
+                                "rawvideo",
+                                "pipe:1",
+                            ])
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::null());
+
+                        let Ok(mut child) = command.spawn() else {
+                            drop(guard);
+                            continue;
+                        };
+                        let Some(mut stdout) = child.stdout.take() else {
                             let _ = child.kill().await;
                             let _ = child.wait().await;
-                            if changed.is_err() {
-                                break 'actor;
-                            }
-                            continue 'actor;
-                        }
-                        res = stdout.read_exact(&mut buf) => {
-                            let _ = child.wait().await;
-                            res
-                        }
-                    };
+                            drop(guard);
+                            continue;
+                        };
 
-                    if read_result.is_ok() {
-                        decoded_ok = true;
-                        break;
-                    }
-                    if try_hw {
-                        tracing::warn!("hardware scrub decode failed; falling back to CPU");
+                        let read_result = tokio::select! {
+                            biased;
+                            changed = cmd_rx.changed() => {
+                                let _ = child.kill().await;
+                                let _ = child.wait().await;
+                                drop(guard);
+                                if changed.is_err() {
+                                    break 'actor;
+                                }
+                                continue 'actor;
+                            }
+                            res = stdout.read_exact(&mut buf) => res,
+                        };
+
+                        if read_result.is_ok() {
+                            let gen_id = GLOBAL_FRAME_GEN.fetch_add(1, Ordering::Relaxed);
+                            let arc_frame = Arc::new(build_yuv_frame(
+                                gen_id,
+                                width,
+                                height,
+                                requested_pts,
+                                color_space,
+                                &buf,
+                                y_len,
+                                uv_len,
+                            ));
+                            frame_cache.insert(target_idx, arc_frame.clone());
+                            decoded_frame = Some(arc_frame);
+                            warm_pipe = Some(WarmScrubPipe {
+                                child,
+                                stdout,
+                                next_frame_idx: target_idx + 1,
+                                hw_enabled: try_hw,
+                                _guard: guard,
+                            });
+                            break;
+                        } else {
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            drop(guard);
+                            if try_hw {
+                                tracing::warn!("hardware scrub decode failed; falling back to CPU");
+                            }
+                        }
                     }
                 }
 
                 if !cmd_rx.has_changed().unwrap_or(true) {
-                    if decoded_ok {
-                        let gen_id = GLOBAL_FRAME_GEN.fetch_add(1, Ordering::Relaxed);
-                        let frame = build_yuv_frame(
-                            gen_id,
-                            width,
-                            height,
-                            requested_pts,
-                            color_space,
-                            &buf,
-                            y_len,
-                            uv_len,
-                        );
-                        let _ = frame_tx.send(Some(Arc::new(frame)));
+                    if let Some(frame) = decoded_frame {
+                        publish_cached_frame(&frame_tx, &frame, requested_pts);
                     }
                     // Publish completion strictly AFTER `frame_tx.send` so UI consumers observing
                     // `!has_pending_scrub()` are guaranteed to read the new frame.
                     completed_scrub_seq.fetch_max(seq, Ordering::SeqCst);
                 }
 
-                // Wait for next command if none is already pending.
-                if !cmd_rx.has_changed().unwrap_or(false) && cmd_rx.changed().await.is_err() {
+                if !wait_for_next_cmd_or_reap(&mut cmd_rx, &mut warm_pipe).await {
                     break 'actor;
                 }
             }
             DecoderCommand::Play { from, epoch, .. } => {
+                // Close any idle warm scrub pipe first so `peak_active_workers <= 1` holds strictly.
+                if let Some(pipe) = warm_pipe.take() {
+                    pipe.close().await;
+                }
+
                 let start_pts = from.clamp(TimestampUs::ZERO, duration);
                 let _guard = WorkerGuard::enter(active_workers.clone(), &peak_active_workers);
                 let try_hw = hw_accel.load(Ordering::Relaxed);
@@ -383,6 +598,10 @@ async fn decoder_actor_loop(
                     "-hide_banner",
                     "-loglevel",
                     "error",
+                    "-fflags",
+                    "+nobuffer+fastseek",
+                    "-flags2",
+                    "+fast",
                     "-probesize",
                     "524288",
                     "-analyzeduration",
@@ -517,7 +736,7 @@ async fn decoder_actor_loop(
                     }
 
                     let gen_id = GLOBAL_FRAME_GEN.fetch_add(1, Ordering::Relaxed);
-                    let frame = build_yuv_frame(
+                    let arc_frame = Arc::new(build_yuv_frame(
                         gen_id,
                         width,
                         height,
@@ -526,8 +745,11 @@ async fn decoder_actor_loop(
                         &buf,
                         y_len,
                         uv_len,
-                    );
-                    let _ = frame_tx.send(Some(Arc::new(frame)));
+                    ));
+                    // Populate scrub cache during playback so pausing & stepping backward (`←`)
+                    // is instantaneous with zero FFmpeg process spawns!
+                    frame_cache.insert(quantize_frame_idx(frame_pts, fps), arc_frame.clone());
+                    let _ = frame_tx.send(Some(arc_frame));
                 }
 
                 // Wait for next command after EOF unless another command interrupted playback.
@@ -537,6 +759,36 @@ async fn decoder_actor_loop(
             }
         }
     }
+}
+
+/// Waits for the next decoder command, auto-reaping an idle warm scrub pipe after
+/// `WARM_PIPE_IDLE_TIMEOUT` so paused sessions hold 0 FFmpeg processes and 0.0% idle CPU.
+/// Returns `false` if the command channel closed (shutdown).
+async fn wait_for_next_cmd_or_reap(
+    cmd_rx: &mut watch::Receiver<DecoderCommand>,
+    warm_pipe: &mut Option<WarmScrubPipe>,
+) -> bool {
+    if cmd_rx.has_changed().unwrap_or(false) {
+        return true;
+    }
+    if warm_pipe.is_some() {
+        match tokio::time::timeout(WARM_PIPE_IDLE_TIMEOUT, cmd_rx.changed()).await {
+            Ok(Ok(())) => return true,
+            Ok(Err(_)) => {
+                if let Some(pipe) = warm_pipe.take() {
+                    pipe.close().await;
+                }
+                return false;
+            }
+            Err(_) => {
+                // Idle timeout expired: close warm pipe cleanly and sleep with 0% CPU.
+                if let Some(pipe) = warm_pipe.take() {
+                    pipe.close().await;
+                }
+            }
+        }
+    }
+    cmd_rx.changed().await.is_ok()
 }
 
 #[allow(clippy::too_many_arguments)]

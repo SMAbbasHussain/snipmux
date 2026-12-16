@@ -464,3 +464,105 @@ async fn test_detect_black_frames_and_scene_changes() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn test_warm_pipe_forward_step_and_lru_cache_backward_hit() {
+    let tools = ToolPaths::discover(None).expect("ffmpeg/ffprobe must be available");
+    let dir = std::env::temp_dir().join("snipmux_test_warm_decoder");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let clip = dir.join("step_3s.mp4");
+    let status = Command::new(&tools.ffmpeg)
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=duration=3:size=320x180:rate=30",
+            "-c:v",
+            "libx264",
+            "-g",
+            "30",
+            "-pix_fmt",
+            "yuv420p",
+            clip.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let info = probe_media(&tools, &clip).await.unwrap();
+    let clock = MasterClock::new();
+    let decoder = VideoDecoderHandle::spawn(tools, &info, clock);
+    let mut rx = decoder.frame_receiver();
+
+    async fn seek_and_wait(
+        dec: &VideoDecoderHandle,
+        rx: &mut watch::Receiver<Option<std::sync::Arc<media_engine::Yuv420Frame>>>,
+        pts: TimestampUs,
+    ) {
+        dec.request_scrub_frame(pts);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if !dec.has_pending_scrub()
+                && let Some(f) = rx.borrow().clone()
+                && f.pts == pts
+            {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for frame at {pts}"
+            );
+            let _ = tokio::time::timeout(Duration::from_millis(50), rx.changed()).await;
+        }
+    }
+
+    // 1. Cold seek to 1.000s (frame 30) -> 1 cold spawn.
+    let step_us = (1_000_000.0_f64 / 30.0).round() as i64;
+    let base = TimestampUs::from_millis(1_000);
+    seek_and_wait(&decoder, &mut rx, base).await;
+    assert_eq!(decoder.stats().cold_spawns, 1);
+
+    // 2. Step forward 5 consecutive frames -> served straight from the warm FFmpeg pipe (0 new spawns!).
+    let t_fwd = std::time::Instant::now();
+    for i in 1..=5 {
+        seek_and_wait(&decoder, &mut rx, TimestampUs(base.0 + i * step_us)).await;
+    }
+    let fwd_ms = t_fwd.elapsed().as_secs_f64() * 1000.0;
+    let stats_fwd = decoder.stats();
+    assert_eq!(
+        stats_fwd.cold_spawns, 1,
+        "forward frame steps must reuse warm pipe without respawning"
+    );
+    assert_eq!(stats_fwd.warm_pipe_hits, 5);
+    assert!(stats_fwd.peak_active_workers <= 1);
+
+    // 3. Step backward across those 5 frames -> served instantaneously from LRU cache (0 new spawns!).
+    let t_back = std::time::Instant::now();
+    for i in (0..=4).rev() {
+        seek_and_wait(&decoder, &mut rx, TimestampUs(base.0 + i * step_us)).await;
+    }
+    let back_ms = t_back.elapsed().as_secs_f64() * 1000.0;
+    let stats_back = decoder.stats();
+    assert_eq!(stats_back.cold_spawns, 1);
+    assert_eq!(stats_back.cache_hits, 5);
+    assert!(
+        back_ms < 150.0,
+        "5 cached backward steps should complete nearly instantaneously, took {back_ms:.2}ms (fwd={fwd_ms:.2}ms)"
+    );
+
+    // 4. After idle timeout (>1.2s), warm pipe auto-reaps to 0 active workers (0% idle CPU).
+    tokio::time::sleep(Duration::from_millis(1_450)).await;
+    assert_eq!(
+        decoder.stats().active_workers,
+        0,
+        "warm scrub pipe must auto-close after idle timeout"
+    );
+
+    drop(decoder);
+    let _ = std::fs::remove_dir_all(&dir);
+}
