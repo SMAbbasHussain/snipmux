@@ -14,11 +14,12 @@ use iced::keyboard::{self, Key, Modifiers, key::Named};
 use iced::widget::{button, canvas, column, container, image, row, rule, slider, stack, text};
 use iced::{Alignment, Color, Element, Event, Font, Length, Padding, Subscription, Task, window};
 use media_core::{
-    CaptionStylePreset, Chapter, ContainerMetadata, CutList, CutListExportFormat, CutMode,
-    ExportPreset, JoinItem, MediaInfo, PeakPyramid, PreviewCutsAction, ProbeSource, ProjectFile,
-    SilenceConfig, SnapMode, SubtitleFormat, SubtitleIssue, SubtitleLintConfig, SubtitleTrack,
-    TimeRange, TimestampUs, TrackKind, add_chapter_marker, chapters_from_segments,
-    detect_silences_from_pyramid, export_cut_list, non_silent_ranges, strip_markup_tags,
+    AppPreferences, CaptionStylePreset, Chapter, ContainerMetadata, CutList, CutListExportFormat,
+    CutMode, ExportPreset, JoinItem, MAX_RECENT_FILES, MediaInfo, PeakPyramid, PreviewCutsAction,
+    ProbeSource, ProjectFile, SilenceConfig, SnapMode, SubtitleFormat, SubtitleIssue,
+    SubtitleLintConfig, SubtitleTrack, TimeRange, TimestampUs, TrackKind, add_chapter_marker,
+    chapters_from_segments, default_autosave_path, detect_silences_from_pyramid, export_cut_list,
+    non_silent_ranges, strip_markup_tags,
 };
 use media_engine::{
     AudioPlayer, ExportMode, ExportProgress, ExportRequest, HwAccelMode, MasterClock,
@@ -65,6 +66,9 @@ pub struct ExportSnapshot {
 pub enum Message {
     OpenFileDialog,
     OpenPath(PathBuf),
+    ClearRecentFiles,
+    RecoverAutosave,
+    DiscardAutosave,
     SaveProjectDialog,
     SaveProjectTo(u64, Option<PathBuf>),
     SaveSnapshotDialog,
@@ -241,6 +245,9 @@ pub struct AppState {
     export_mode: ExportMode,
     export_preset: ExportPreset,
     export_container: String,
+    filename_template: String,
+    recent_files: Vec<PathBuf>,
+    recoverable_autosave: Option<(PathBuf, PathBuf)>,
     export_metadata: ContainerMetadata,
     export_write_chapters: bool,
     subtitle_export: SubtitleExportMode,
@@ -303,6 +310,22 @@ impl AppState {
             Err(e) => (None, Some(e.to_string())),
         };
 
+        let prefs = if cfg!(test) {
+            AppPreferences::default()
+        } else {
+            AppPreferences::load_default()
+        };
+        let recoverable_autosave = if cfg!(test) {
+            None
+        } else {
+            let auto_path = default_autosave_path();
+            std::fs::read_to_string(&auto_path)
+                .ok()
+                .and_then(|raw| ProjectFile::from_json(&raw).ok())
+                .filter(|proj| proj.media_path.exists())
+                .map(|proj| (auto_path, proj.media_path))
+        };
+
         let default_preset = WhisperModelPreset::default();
         let mut state = Self {
             tools,
@@ -318,14 +341,18 @@ impl AppState {
             loading_path: None,
             pending_project: None,
             status_message: None,
-            cut_mode: CutMode::default(),
+            cut_mode: prefs.cut_mode,
             silence_cfg: SilenceConfig::default(),
-            volume: 1.0,
-            muted: false,
+            volume: prefs.volume,
+            muted: prefs.muted,
             playback_rate: 1.0,
-            preview_cuts_only: false,
-            hw_accel: HwAccelMode::Off,
-            show_timeline_thumbnails: true,
+            preview_cuts_only: prefs.preview_cuts_only,
+            hw_accel: if prefs.hw_decode {
+                HwAccelMode::Auto
+            } else {
+                HwAccelMode::Off
+            },
+            show_timeline_thumbnails: prefs.show_timeline_thumbnails,
             show_vertical_guide: false,
             sidebar_tab: SidebarTab::Segments,
             open_menu: None,
@@ -337,11 +364,14 @@ impl AppState {
             export_open: false,
             export_mode: ExportMode::Merge,
             export_preset: ExportPreset::LosslessCopy,
-            export_container: "mp4".to_string(),
+            export_container: prefs.export_container,
+            filename_template: prefs.filename_template,
+            recent_files: prefs.recent_files,
+            recoverable_autosave,
             export_metadata: ContainerMetadata::default(),
             export_write_chapters: true,
             subtitle_export: SubtitleExportMode::None,
-            caption_style: CaptionStylePreset::BroadcastClean,
+            caption_style: prefs.caption_style,
             export_phase: ExportPhase::Ready,
             export_progress_rx: None,
             export_cancel_tx: None,
@@ -357,8 +387,8 @@ impl AppState {
             join_cancel_tx: None,
             whisper_expanded: true,
             whisper_preset: default_preset,
-            whisper_language: "en".to_string(),
-            whisper_use_gpu: true,
+            whisper_language: prefs.whisper_language,
+            whisper_use_gpu: prefs.whisper_use_gpu,
             whisper_model_path: find_local_model_for_preset(default_preset),
             model_download_job_id: 0,
             model_download_phase: ModelDownloadPhase::Idle,
@@ -604,6 +634,7 @@ impl AppState {
                     match project.to_json_pretty() {
                         Ok(json) => match std::fs::write(&dest, json) {
                             Ok(()) => {
+                                self.clear_autosave_file();
                                 self.status_message =
                                     Some(format!("Saved project: {}", dest.display()));
                             }
@@ -705,6 +736,27 @@ impl AppState {
             },
 
             Message::OpenPath(path) => self.open_path_internal(path, None),
+
+            Message::ClearRecentFiles => {
+                self.recent_files.clear();
+                self.persist_prefs();
+                self.status_message = Some("Cleared recent files list".into());
+                Task::none()
+            }
+
+            Message::RecoverAutosave => {
+                if let Some((autosave_path, _)) = self.recoverable_autosave.take() {
+                    self.update(Message::LoadProjectFrom(Some(autosave_path)))
+                } else {
+                    Task::none()
+                }
+            }
+
+            Message::DiscardAutosave => {
+                self.clear_autosave_file();
+                self.status_message = Some("Discarded previous unsaved session".into());
+                Task::none()
+            }
 
             Message::MediaProbed(seq, Ok(info)) => {
                 if seq != self.open_seq {
@@ -870,6 +922,8 @@ impl AppState {
                     (None, None)
                 };
 
+                self.recoverable_autosave = None;
+                let opened_path = info.path.clone();
                 self.session = Some(LoadedSession {
                     info,
                     cut_list,
@@ -896,6 +950,7 @@ impl AppState {
                     thumbnails: Vec::new(),
                     timeline_cache: canvas::Cache::new(),
                 });
+                self.record_recent_file(opened_path);
                 Task::none()
             }
 
@@ -1116,6 +1171,7 @@ impl AppState {
 
             Message::TogglePreviewCutsOnly => {
                 self.preview_cuts_only = !self.preview_cuts_only;
+                self.persist_prefs();
                 self.status_message = Some(if self.preview_cuts_only {
                     "Preview Cuts Only ON — playback skips cut-out segments automatically".into()
                 } else {
@@ -1129,6 +1185,7 @@ impl AppState {
                 if let Some(ref mut sess) = self.session {
                     sess.audio.set_muted(self.muted);
                 }
+                self.persist_prefs();
                 Task::none()
             }
 
@@ -1142,6 +1199,7 @@ impl AppState {
                 {
                     dec.set_hw_accel(self.hw_accel);
                 }
+                self.persist_prefs();
                 self.status_message = Some(match self.hw_accel {
                     HwAccelMode::Auto => {
                         "Hardware decode enabled (D3D11VA / VAAPI / VideoToolbox for 4K HEVC/AV1)."
@@ -1163,6 +1221,7 @@ impl AppState {
                     sess.audio.set_volume(self.volume);
                     sess.audio.set_muted(self.muted);
                 }
+                self.persist_prefs();
                 Task::none()
             }
 
@@ -1260,7 +1319,10 @@ impl AppState {
                     && let Some(id) = sess.cut_list.active_segment_id()
                 {
                     match sess.cut_list.set_in_point(id, sess.playhead) {
-                        Ok(()) => sess.invalidate_timeline_cache(),
+                        Ok(()) => {
+                            sess.invalidate_timeline_cache();
+                            self.write_autosave();
+                        }
                         Err(e) => self.status_message = Some(e.to_string()),
                     }
                 }
@@ -1272,7 +1334,10 @@ impl AppState {
                     && let Some(id) = sess.cut_list.active_segment_id()
                 {
                     match sess.cut_list.set_out_point(id, sess.playhead) {
-                        Ok(()) => sess.invalidate_timeline_cache(),
+                        Ok(()) => {
+                            sess.invalidate_timeline_cache();
+                            self.write_autosave();
+                        }
                         Err(e) => self.status_message = Some(e.to_string()),
                     }
                 }
@@ -1293,6 +1358,7 @@ impl AppState {
                 if let Some(ref sess) = self.session {
                     sess.invalidate_timeline_cache();
                 }
+                self.persist_prefs();
                 Task::none()
             }
 
@@ -1302,6 +1368,7 @@ impl AppState {
                     if let Some(ref sess) = self.session {
                         sess.invalidate_timeline_cache();
                     }
+                    self.persist_prefs();
                 }
                 Task::none()
             }
@@ -1329,6 +1396,7 @@ impl AppState {
                             }
                         }
                     }
+                    self.write_autosave();
                 }
                 Task::none()
             }
@@ -1356,6 +1424,7 @@ impl AppState {
                             }
                         }
                     }
+                    self.write_autosave();
                 }
                 Task::none()
             }
@@ -1382,6 +1451,7 @@ impl AppState {
                 if let Some(ref sess) = self.session {
                     sess.invalidate_timeline_cache();
                 }
+                self.persist_prefs();
                 Task::none()
             }
 
@@ -1808,6 +1878,7 @@ impl AppState {
                         }
                     }
                 }
+                self.write_autosave();
                 Task::none()
             }
 
@@ -2033,6 +2104,7 @@ impl AppState {
                         }
                         self.status_message =
                             Some(format!("Whisper generated {count} subtitle cue(s)"));
+                        self.write_autosave();
                     }
                     Err(err) => {
                         self.transcribe_phase = TranscribePhase::Error(err.clone());
@@ -2088,6 +2160,7 @@ impl AppState {
                 }
                 ExportModalAction::SetContainer(ext) => {
                     self.export_container = ext;
+                    self.persist_prefs();
                     Task::none()
                 }
                 ExportModalAction::SetSubtitleExport(sub_mode) => {
@@ -2096,6 +2169,7 @@ impl AppState {
                 }
                 ExportModalAction::SetCaptionStyle(style) => {
                     self.caption_style = style;
+                    self.persist_prefs();
                     Task::none()
                 }
                 ExportModalAction::SetRotation(rot) => {
@@ -2535,6 +2609,8 @@ impl AppState {
                 self.open_menu = None;
                 match cmd {
                     MenuCommand::OpenMedia => self.update(Message::OpenFileDialog),
+                    MenuCommand::OpenRecent(path) => self.update(Message::OpenPath(path)),
+                    MenuCommand::ClearRecent => self.update(Message::ClearRecentFiles),
                     MenuCommand::LoadProject => self.update(Message::LoadProjectDialog),
                     MenuCommand::SaveProject => self.update(Message::SaveProjectDialog),
                     MenuCommand::SaveSnapshot => self.update(Message::SaveSnapshotDialog),
@@ -2716,6 +2792,7 @@ impl AppState {
                 self.detect_job_id = self.detect_job_id.saturating_add(1);
                 self.detect_busy = false;
                 self.session = None;
+                self.clear_autosave_file();
                 self.status_message = Some("Closed media — drop or open a new file.".into());
                 Task::none()
             }
@@ -3320,10 +3397,12 @@ impl AppState {
                     .unwrap_or(0);
                 self.whisper_language =
                     WHISPER_LANGUAGES[(idx + 1) % WHISPER_LANGUAGES.len()].to_string();
+                self.persist_prefs();
                 Task::none()
             }
             SubtitleAction::ToggleWhisperGpu => {
                 self.whisper_use_gpu = !self.whisper_use_gpu;
+                self.persist_prefs();
                 Task::none()
             }
             SubtitleAction::PickWhisperModelFile => Task::perform(
@@ -3788,6 +3867,91 @@ impl AppState {
         }
     }
 
+    fn persist_prefs(&self) {
+        if cfg!(test) {
+            return;
+        }
+        let prefs = AppPreferences {
+            volume: self.volume,
+            muted: self.muted,
+            cut_mode: self.cut_mode,
+            preview_cuts_only: self.preview_cuts_only,
+            hw_decode: self.hw_accel == HwAccelMode::Auto,
+            hw_encode: false,
+            show_timeline_thumbnails: self.show_timeline_thumbnails,
+            export_container: self.export_container.clone(),
+            caption_style: self.caption_style,
+            whisper_language: self.whisper_language.clone(),
+            whisper_use_gpu: self.whisper_use_gpu,
+            filename_template: self.filename_template.clone(),
+            recent_files: self.recent_files.clone(),
+        };
+        let _ = prefs.save_default();
+    }
+
+    fn record_recent_file(&mut self, path: PathBuf) {
+        if path.as_os_str().is_empty() {
+            return;
+        }
+        self.recent_files.retain(|existing| {
+            #[cfg(windows)]
+            {
+                !existing
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&path.to_string_lossy())
+            }
+            #[cfg(not(windows))]
+            {
+                existing != &path
+            }
+        });
+        self.recent_files.insert(0, path);
+        self.recent_files.truncate(MAX_RECENT_FILES);
+        self.persist_prefs();
+    }
+
+    fn write_autosave(&self) {
+        if cfg!(test) {
+            return;
+        }
+        let Some(ref sess) = self.session else {
+            return;
+        };
+        let project = ProjectFile {
+            version: ProjectFile::CURRENT_VERSION,
+            media_path: sess.info.path.clone(),
+            snap_mode: self.effective_snap_mode(),
+            cut_mode: self.cut_mode,
+            export_container: Some(self.export_container.clone()),
+            selected_streams: sess.selected_streams.iter().copied().collect(),
+            cut_list: sess.cut_list.clone(),
+            subtitles: sess.subtitles.clone(),
+            metadata: self.export_metadata.clone(),
+            chapters: sess.chapters.clone(),
+        };
+        if let Ok(json) = project.to_json_pretty() {
+            let path = default_autosave_path();
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, json.as_bytes()).is_ok()
+                && std::fs::rename(&tmp, &path).is_err()
+            {
+                let _ = std::fs::remove_file(&path);
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    }
+
+    fn clear_autosave_file(&mut self) {
+        self.recoverable_autosave = None;
+        if cfg!(test) {
+            return;
+        }
+        let _ = std::fs::remove_file(default_autosave_path());
+    }
+
     fn undo_redo_labels(&self) -> (Option<&'static str>, Option<&'static str>) {
         let is_sub_undo = self.sidebar_tab == SidebarTab::Subtitles
             && self.session.as_ref().is_some_and(|s| s.subtitles.is_some());
@@ -3865,6 +4029,7 @@ impl AppState {
                 sidebar_tab: self.sidebar_tab,
                 show_thumbnails: self.show_timeline_thumbnails,
                 show_vertical_guide: self.show_vertical_guide,
+                recent_files: &self.recent_files,
                 open_menu: self.open_menu,
             };
             if let Some(dropdown) =
@@ -4341,7 +4506,7 @@ impl AppState {
         .spacing(20)
         .width(Length::Fill);
 
-        let hero = column![
+        let mut hero = column![
             column![
                 row![
                     icons::icon(icons::BRAND_MARK, 28.0, theme::ACCENT_TEAL),
@@ -4358,16 +4523,95 @@ impl AppState {
             ]
             .spacing(8)
             .align_x(Alignment::Center),
-            container(drop_content)
-                .padding([32, 36])
-                .width(Length::Fill)
-                .style(theme::welcome_drop_zone),
-            rule::horizontal(1).style(theme::hairline_rule),
-            specs_strip,
         ]
-        .spacing(22)
+        .spacing(18)
         .max_width(640)
         .align_x(Alignment::Center);
+
+        if let Some((_, ref media_path)) = self.recoverable_autosave {
+            let fname = media_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("previous project");
+            let recovery_banner = container(
+                row![
+                    column![
+                        text("Unsaved session found")
+                            .size(12)
+                            .font(theme::FONT_UI_SEMIBOLD)
+                            .color(theme::ACCENT_AMBER),
+                        text(format!("Restore edits for {fname}"))
+                            .size(11)
+                            .color(theme::TEXT_SECONDARY),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                    button(text("Recover").size(11.5).font(theme::FONT_UI_SEMIBOLD))
+                        .padding([6, 12])
+                        .style(theme::primary_button)
+                        .on_press(Message::RecoverAutosave),
+                    button(text("Discard").size(11.5).font(theme::FONT_UI_MEDIUM))
+                        .padding([6, 10])
+                        .style(theme::ghost_button)
+                        .on_press(Message::DiscardAutosave),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding([10, 14])
+            .width(Length::Fill)
+            .style(theme::callout_banner(theme::ACCENT_AMBER));
+            hero = hero.push(recovery_banner);
+        }
+
+        hero = hero.push(
+            container(drop_content)
+                .padding([30, 34])
+                .width(Length::Fill)
+                .style(theme::welcome_drop_zone),
+        );
+
+        if !self.recent_files.is_empty() {
+            let mut recent_row = row![
+                text("RECENT")
+                    .size(10)
+                    .font(theme::FONT_MONO_SEMIBOLD)
+                    .color(theme::TEXT_MUTED),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+
+            for path in self.recent_files.iter().take(4) {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("media");
+                let short = if name.chars().count() > 22 {
+                    format!("{}…", name.chars().take(21).collect::<String>())
+                } else {
+                    name.to_string()
+                };
+                recent_row = recent_row.push(hint::tip_bottom(
+                    button(text(short).size(11).font(Font::MONOSPACE))
+                        .padding([4, 9])
+                        .style(theme::secondary_button)
+                        .on_press(Message::OpenPath(path.clone())),
+                    name,
+                    path.display().to_string(),
+                    None,
+                ));
+            }
+            recent_row = recent_row
+                .push(container(text("")).width(Length::Fill))
+                .push(
+                    button(text("Clear").size(10.5))
+                        .padding([3, 7])
+                        .style(theme::ghost_button)
+                        .on_press(Message::ClearRecentFiles),
+                );
+            hero = hero.push(recent_row.width(Length::Fill));
+        }
+
+        hero = hero
+            .push(rule::horizontal(1).style(theme::hairline_rule))
+            .push(specs_strip);
 
         container(hero)
             .padding(32)
@@ -5826,5 +6070,43 @@ mod tests {
         assert_eq!(app.undo_redo_labels().0, Some("Toggle Clip"));
         let _ = app.update(Message::Undo);
         assert_eq!(app.undo_redo_labels().1, Some("Toggle Clip"));
+    }
+
+    #[tokio::test]
+    async fn test_app_state_recent_files_and_autosave_banner() {
+        let (mut app, _) = AppState::boot(None);
+        app.recoverable_autosave = Some((
+            PathBuf::from("autosave.snipmux.json"),
+            PathBuf::from("crash_clip.mp4"),
+        ));
+        assert!(app.recoverable_autosave.is_some());
+
+        // Discarding clears recovery banner.
+        let _ = app.update(Message::DiscardAutosave);
+        assert!(app.recoverable_autosave.is_none());
+
+        // Probing two media files populates recent_files in MRU order and deduplicates repeats.
+        let mut info_a = sample_media_info();
+        info_a.path = PathBuf::from("clip_a.mp4");
+        let _ = app.update(Message::MediaProbed(0, Ok(info_a.clone())));
+        assert_eq!(app.recent_files, vec![PathBuf::from("clip_a.mp4")]);
+
+        let mut info_b = sample_media_info();
+        info_b.path = PathBuf::from("clip_b.mp4");
+        let _ = app.update(Message::MediaProbed(0, Ok(info_b)));
+        assert_eq!(
+            app.recent_files,
+            vec![PathBuf::from("clip_b.mp4"), PathBuf::from("clip_a.mp4")]
+        );
+
+        let _ = app.update(Message::MediaProbed(0, Ok(info_a)));
+        assert_eq!(
+            app.recent_files,
+            vec![PathBuf::from("clip_a.mp4"), PathBuf::from("clip_b.mp4")]
+        );
+
+        // Clear Recent Files empties the MRU list.
+        let _ = app.update(Message::MenuExec(MenuCommand::ClearRecent));
+        assert!(app.recent_files.is_empty());
     }
 }

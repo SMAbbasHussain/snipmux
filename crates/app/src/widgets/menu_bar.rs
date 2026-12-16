@@ -6,6 +6,7 @@ use iced::widget::{
 };
 use iced::{Alignment, Element, Font, Length, Padding};
 use media_core::{CutListExportFormat, CutMode, SnapMode, SubtitleFormat};
+use std::path::PathBuf;
 
 pub const MENU_BAR_HEIGHT: f32 = 28.0;
 const BAR_LEFT_PAD: f32 = 10.0;
@@ -72,6 +73,8 @@ impl TopMenu {
 #[derive(Debug, Clone)]
 pub enum MenuCommand {
     OpenMedia,
+    OpenRecent(PathBuf),
+    ClearRecent,
     LoadProject,
     SaveProject,
     SaveSnapshot,
@@ -125,7 +128,7 @@ pub enum MenuCommand {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct MenuContext {
+pub struct MenuContext<'a> {
     pub has_session: bool,
     pub has_video: bool,
     pub has_waveform: bool,
@@ -146,6 +149,7 @@ pub struct MenuContext {
     pub sidebar_tab: SidebarTab,
     pub show_thumbnails: bool,
     pub show_vertical_guide: bool,
+    pub recent_files: &'a [PathBuf],
     pub open_menu: Option<TopMenu>,
 }
 
@@ -223,15 +227,14 @@ pub fn view_bar<'a, Message: Clone + 'a>(
 /// Anchored dropdown overlay rendered below the 28px menu strip so sibling menu headers stay
 /// hover-switchable while clicking anywhere outside dismisses the dropdown.
 pub fn view_dropdown_overlay<'a, Message: Clone + 'a>(
-    ctx: MenuContext,
+    ctx: MenuContext<'a>,
     on_command: impl Fn(MenuCommand) -> Message + Copy + 'a,
     on_close: Message,
 ) -> Option<Element<'a, Message>> {
     let menu = ctx.open_menu?;
     let (width, list): (f32, Vec<Element<'a, Message>>) = match menu {
-        TopMenu::File => (
-            258.0,
-            vec![
+        TopMenu::File => {
+            let mut items = vec![
                 menu_item(
                     "Open Media…",
                     Some("Ctrl+O"),
@@ -260,6 +263,36 @@ pub fn view_dropdown_overlay<'a, Message: Clone + 'a>(
                     false,
                     on_command(MenuCommand::SaveSnapshot),
                 ),
+            ];
+            if !ctx.recent_files.is_empty() {
+                items.push(menu_sep());
+                for path in ctx.recent_files.iter().take(5) {
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("Recent Media");
+                    let short = if name.chars().count() > 26 {
+                        format!("Recent: {}…", name.chars().take(25).collect::<String>())
+                    } else {
+                        format!("Recent: {name}")
+                    };
+                    items.push(menu_item(
+                        short,
+                        None,
+                        true,
+                        false,
+                        on_command(MenuCommand::OpenRecent(path.clone())),
+                    ));
+                }
+                items.push(menu_item(
+                    "Clear Recent Files",
+                    None,
+                    true,
+                    false,
+                    on_command(MenuCommand::ClearRecent),
+                ));
+            }
+            items.extend([
                 menu_sep(),
                 menu_item(
                     "Export YouTube Chapters (.txt)…",
@@ -315,8 +348,9 @@ pub fn view_dropdown_overlay<'a, Message: Clone + 'a>(
                     false,
                     on_command(MenuCommand::CloseMedia),
                 ),
-            ],
-        ),
+            ]);
+            (268.0, items)
+        }
         TopMenu::Edit => (
             262.0,
             vec![

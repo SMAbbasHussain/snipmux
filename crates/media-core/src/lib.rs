@@ -6,6 +6,7 @@ pub mod cutlist_export;
 pub mod export_preset;
 pub mod joiner;
 pub mod metadata;
+pub mod prefs;
 pub mod probe;
 pub mod silence;
 pub mod subtitle;
@@ -23,6 +24,9 @@ pub use joiner::{JoinCompatibility, JoinItem, validate_join_compatibility};
 pub use metadata::{
     ContainerMetadata, Rotation, add_chapter_marker, chapters_from_segments,
     escape_ffmetadata_value, remap_chapters_for_merged_ranges, serialize_ffmetadata,
+};
+pub use prefs::{
+    AppPreferences, MAX_RECENT_FILES, default_autosave_path, default_config_dir, default_prefs_path,
 };
 pub use probe::{Chapter, ColorSpace, KeyframeIndex, MediaInfo, ProbeSource, TrackInfo, TrackKind};
 pub use silence::{SilenceConfig, detect_silences_from_pyramid, non_silent_ranges};
