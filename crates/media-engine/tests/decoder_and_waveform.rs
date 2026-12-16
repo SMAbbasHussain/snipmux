@@ -265,3 +265,71 @@ async fn test_synchronized_playback_start_delivers_frame_zero_immediately() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn test_capture_frame_snapshot_png_and_jpg_native_resolution() {
+    let tools = ToolPaths::discover(None).expect("ffmpeg/ffprobe must be available");
+    let dir = std::env::temp_dir().join("snipmux_test_snapshot");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let clip = dir.join("snap_source.mp4");
+    let status = Command::new(&tools.ffmpeg)
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=duration=3:size=640x360:rate=30",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            clip.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let info = probe_media(&tools, &clip).await.unwrap();
+    let vid_idx = info.primary_video_track().unwrap().index;
+
+    let png_out = dir.join("frame.png");
+    let saved_png = media_engine::capture_frame_snapshot(
+        &tools,
+        &clip,
+        vid_idx,
+        TimestampUs::from_millis(1_250),
+        &png_out,
+    )
+    .await
+    .unwrap();
+    let png_bytes = std::fs::read(&saved_png).unwrap();
+    assert!(png_bytes.len() > 24);
+    assert_eq!(&png_bytes[..8], b"\x89PNG\r\n\x1a\n");
+    let w = u32::from_be_bytes(png_bytes[16..20].try_into().unwrap());
+    let h = u32::from_be_bytes(png_bytes[20..24].try_into().unwrap());
+    assert_eq!(
+        (w, h),
+        (640, 360),
+        "snapshot must preserve native resolution"
+    );
+
+    let jpg_out = dir.join("frame.jpg");
+    let saved_jpg = media_engine::capture_frame_snapshot(
+        &tools,
+        &clip,
+        vid_idx,
+        TimestampUs::from_millis(2_100),
+        &jpg_out,
+    )
+    .await
+    .unwrap();
+    let jpg_bytes = std::fs::read(&saved_jpg).unwrap();
+    assert!(jpg_bytes.len() > 2);
+    assert_eq!(&jpg_bytes[..2], &[0xFF, 0xD8]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

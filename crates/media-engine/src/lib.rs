@@ -8,6 +8,7 @@ pub mod discovery;
 pub mod export;
 pub mod ffprobe;
 pub mod probe_pipeline;
+pub mod snapshot;
 pub mod subtitles;
 pub mod transcribe;
 pub mod waveform_job;
@@ -21,6 +22,7 @@ pub use export::{
 };
 pub use ffprobe::probe_with_ffprobe;
 pub use probe_pipeline::probe_media;
+pub use snapshot::{capture_frame_snapshot, default_snapshot_filename};
 pub use subtitles::{
     SubtitleExportMode, apply_subtitle_to_clip, escape_ffmpeg_filter_path,
     extract_embedded_subtitle,

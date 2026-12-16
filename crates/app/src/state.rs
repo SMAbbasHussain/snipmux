@@ -19,8 +19,9 @@ use media_core::{
 use media_engine::{
     AudioPlayer, ExportMode, ExportProgress, ExportRequest, MasterClock, SmartCutCodecHints,
     SubtitleExportMode, ToolPaths, TranscribeProgress, TranscribeRequest, VideoDecoderHandle,
-    WhisperModelPreset, Yuv420Frame, discover_local_models, extract_embedded_subtitle, probe_media,
-    run_lossless_export, run_whisper_transcription, spawn_waveform_extraction,
+    WhisperModelPreset, Yuv420Frame, capture_frame_snapshot, default_snapshot_filename,
+    discover_local_models, extract_embedded_subtitle, probe_media, run_lossless_export,
+    run_whisper_transcription, spawn_waveform_extraction,
 };
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
@@ -56,6 +57,9 @@ pub enum Message {
     OpenPath(PathBuf),
     SaveProjectDialog,
     SaveProjectTo(u64, Option<PathBuf>),
+    SaveSnapshotDialog,
+    SaveSnapshotTo(u64, TimestampUs, Option<PathBuf>),
+    SnapshotFinished(u64, Result<PathBuf, String>),
     LoadProjectDialog,
     LoadProjectFrom(Option<PathBuf>),
     MediaProbed(u64, Result<MediaInfo, String>),
@@ -411,6 +415,79 @@ impl AppState {
             }
 
             Message::SaveProjectTo(_, None) => Task::none(),
+
+            Message::SaveSnapshotDialog => {
+                let Some(ref sess) = self.session else {
+                    return Task::none();
+                };
+                if sess.info.primary_video_track().is_none() {
+                    self.status_message = Some("Snapshots require a video stream.".into());
+                    return Task::none();
+                }
+                let sid = self.session_id;
+                let pts = sess.playhead;
+                let default_name = default_snapshot_filename(&sess.info.path, pts, "png");
+                let default_dir = sess.info.path.parent().map(PathBuf::from);
+                Task::perform(
+                    async move {
+                        let mut dlg = rfd::AsyncFileDialog::new()
+                            .set_title("Save Full-Resolution Frame Snapshot")
+                            .set_file_name(&default_name)
+                            .add_filter("PNG Image", &["png"])
+                            .add_filter("JPEG Image", &["jpg", "jpeg"])
+                            .add_filter("WebP Image", &["webp"]);
+                        if let Some(d) = default_dir {
+                            dlg = dlg.set_directory(d);
+                        }
+                        dlg.save_file().await.map(|h| h.path().to_path_buf())
+                    },
+                    move |opt| Message::SaveSnapshotTo(sid, pts, opt),
+                )
+            }
+
+            Message::SaveSnapshotTo(_, _, None) => Task::none(),
+
+            Message::SaveSnapshotTo(sid, pts, Some(dest)) => {
+                if sid != self.session_id {
+                    return Task::none();
+                }
+                let (Some(tools), Some(sess)) = (self.tools.clone(), self.session.as_ref()) else {
+                    return Task::none();
+                };
+                let Some(vid) = sess.info.primary_video_track() else {
+                    return Task::none();
+                };
+                let input = sess.info.path.clone();
+                let vid_idx = vid.index;
+                self.status_message = Some(format!(
+                    "Capturing full-res frame at {}…",
+                    pts.format_hms_ms()
+                ));
+                Task::perform(
+                    async move {
+                        capture_frame_snapshot(&tools, &input, vid_idx, pts, &dest)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    move |res| Message::SnapshotFinished(sid, res),
+                )
+            }
+
+            Message::SnapshotFinished(sid, res) => {
+                if sid != self.session_id {
+                    return Task::none();
+                }
+                match res {
+                    Ok(path) => {
+                        self.status_message =
+                            Some(format!("Saved frame snapshot: {}", path.display()));
+                    }
+                    Err(err) => {
+                        self.status_message = Some(format!("Snapshot failed: {err}"));
+                    }
+                }
+                Task::none()
+            }
 
             Message::SaveProjectTo(sid, Some(dest)) => {
                 if sid != self.session_id {
@@ -1659,6 +1736,7 @@ impl AppState {
                     MenuCommand::OpenMedia => self.update(Message::OpenFileDialog),
                     MenuCommand::LoadProject => self.update(Message::LoadProjectDialog),
                     MenuCommand::SaveProject => self.update(Message::SaveProjectDialog),
+                    MenuCommand::SaveSnapshot => self.update(Message::SaveSnapshotDialog),
                     MenuCommand::Export => self.update(Message::OpenExportModal),
                     MenuCommand::CloseMedia => self.update(Message::CloseMedia),
                     MenuCommand::Undo => self.update(Message::Undo),
@@ -2399,6 +2477,7 @@ impl AppState {
             Key::Character(ref c) => match c.to_ascii_lowercase().as_str() {
                 "o" if ctrl && modifiers.shift() => self.update(Message::LoadProjectDialog),
                 "o" if ctrl => self.update(Message::OpenFileDialog),
+                "s" if ctrl && modifiers.shift() => self.update(Message::SaveSnapshotDialog),
                 "s" if ctrl => self.update(Message::SaveProjectDialog),
                 "e" if ctrl => self.update(Message::OpenExportModal),
                 "z" if ctrl && modifiers.shift() => self.update(Message::Redo),
@@ -3304,7 +3383,7 @@ impl AppState {
                 ));
         }
 
-        let edit_cluster = row![
+        let mut edit_cluster = row![
             hint::tip_top(
                 button(
                     row![
@@ -3356,6 +3435,18 @@ impl AppState {
         ]
         .spacing(1)
         .align_y(Alignment::Center);
+
+        if has_video {
+            edit_cluster = edit_cluster.push(hint::tip_top(
+                button(icons::icon(icons::CAMERA, 13.0, theme::TEXT_SECONDARY))
+                    .padding([5, 6])
+                    .style(theme::ghost_button)
+                    .on_press(Message::SaveSnapshotDialog),
+                "Save Frame Snapshot",
+                "Export the current frame at full native resolution as PNG, JPEG, or WebP.",
+                Some("Ctrl+Shift+S"),
+            ));
+        }
 
         let zoom_cluster = container(
             row![

@@ -74,6 +74,7 @@ pub enum MenuCommand {
     OpenMedia,
     LoadProject,
     SaveProject,
+    SaveSnapshot,
     Export,
     CloseMedia,
     Undo,
@@ -231,6 +232,13 @@ pub fn view_dropdown_overlay<'a, Message: Clone + 'a>(
                     ctx.has_session,
                     false,
                     on_command(MenuCommand::SaveProject),
+                ),
+                menu_item(
+                    "Save Frame Snapshot…",
+                    Some("Ctrl+Shift+S"),
+                    ctx.has_session && ctx.has_video,
+                    false,
+                    on_command(MenuCommand::SaveSnapshot),
                 ),
                 menu_sep(),
                 menu_item(
@@ -682,6 +690,7 @@ pub fn view_shortcuts_modal<'a, Message: Clone + 'a>(on_close: Message) -> Eleme
         shortcut_row("+ / - / 0", "Zoom timeline in / out / fit"),
         shortcut_row("Ctrl+Z / Ctrl+Y", "Undo / Redo"),
         shortcut_row("Ctrl+O / Ctrl+S", "Open media / Save project"),
+        shortcut_row("Ctrl+Shift+S", "Save full-resolution frame snapshot"),
         shortcut_row("Ctrl+E", "Open lossless export dialog"),
         shortcut_row("F1 / Esc", "Toggle guide / Close dialog"),
     ]
