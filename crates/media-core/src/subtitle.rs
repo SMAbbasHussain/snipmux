@@ -574,6 +574,69 @@ impl SubtitleTrack {
         fixed
     }
 
+    /// Removes multiple cues by ID in a single undoable edit, returning how many were deleted.
+    pub fn delete_cues(&mut self, ids: &[u64]) -> usize {
+        if ids.is_empty() || self.cues.is_empty() {
+            return 0;
+        }
+        let before = self.cues.len();
+        let any_match = self.cues.iter().any(|c| ids.contains(&c.id));
+        if !any_match {
+            return 0;
+        }
+        self.push_undo();
+        self.cues.retain(|c| !ids.contains(&c.id));
+        if self
+            .active_cue_id
+            .is_some_and(|aid| !self.cues.iter().any(|c| c.id == aid))
+        {
+            self.active_cue_id = self.cues.first().map(|c| c.id);
+        }
+        self.recompute_max_duration();
+        before - self.cues.len()
+    }
+
+    /// Returns cue IDs whose entire spoken text consists of verbal filler hesitations
+    /// (e.g., `"um"`, `"uh"`, `"erm"`, `"hmm"`, `"you know"`, `"like"`).
+    pub fn find_filler_cue_ids(&self) -> Vec<u64> {
+        self.cues
+            .iter()
+            .filter(|c| is_filler_text(&c.text))
+            .map(|c| c.id)
+            .collect()
+    }
+
+    /// Merges all non-empty subtitle cues (padded by `pad` and clamped to `media_duration`)
+    /// into chronological kept ranges for instant "Keep Spoken Dialogue Only" podcast jump-cuts.
+    pub fn spoken_ranges(&self, pad: TimestampUs, media_duration: TimestampUs) -> Vec<TimeRange> {
+        let dur = TimestampUs(media_duration.0.max(0));
+        let pad_us = pad.0.max(0);
+        let mut raw: Vec<TimeRange> = self
+            .cues
+            .iter()
+            .filter(|c| !strip_markup_tags(&c.text).trim().is_empty())
+            .filter_map(|c| {
+                let s = TimestampUs(c.start.0.saturating_sub(pad_us)).clamp(TimestampUs::ZERO, dur);
+                let e = TimestampUs(c.end.0.saturating_add(pad_us)).clamp(TimestampUs::ZERO, dur);
+                TimeRange::new(s, e)
+            })
+            .collect();
+        raw.sort_by_key(|r| (r.start, r.end));
+        let mut merged: Vec<TimeRange> = Vec::with_capacity(raw.len());
+        for r in raw {
+            if let Some(last) = merged.last_mut()
+                && r.start <= last.end
+            {
+                if r.end > last.end {
+                    last.end = r.end;
+                }
+            } else {
+                merged.push(r);
+            }
+        }
+        merged
+    }
+
     /// Runs the CPS, overlap, duration, and line-count subtitle linter.
     pub fn lint(&self, cfg: SubtitleLintConfig) -> Vec<SubtitleIssue> {
         let mut issues = Vec::new();
@@ -1093,6 +1156,67 @@ fn visible_char_count_of(s: &str) -> usize {
     count
 }
 
+/// Returns `true` when the entire cue consists of verbal filler words/hesitations
+/// (never matching normal dialogue sentences that merely contain words like "like").
+pub fn is_filler_text(raw: &str) -> bool {
+    let stripped = strip_markup_tags(raw);
+    let cleaned: String = stripped
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c.is_whitespace() {
+                c.to_ascii_lowercase()
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let words: Vec<&str> = cleaned.split_whitespace().collect();
+    if words.is_empty() {
+        return false;
+    }
+    let phrase = words.join(" ");
+    if matches!(
+        phrase.as_str(),
+        "um" | "umm"
+            | "uh"
+            | "uhh"
+            | "uhm"
+            | "erm"
+            | "er"
+            | "ah"
+            | "ahh"
+            | "hmm"
+            | "hm"
+            | "mm"
+            | "mmm"
+            | "mhm"
+            | "uh huh"
+            | "you know"
+            | "i mean"
+            | "like"
+    ) {
+        return true;
+    }
+    words.iter().all(|w| {
+        matches!(
+            *w,
+            "um" | "umm"
+                | "uh"
+                | "uhh"
+                | "uhm"
+                | "erm"
+                | "er"
+                | "ah"
+                | "ahh"
+                | "hmm"
+                | "hm"
+                | "mm"
+                | "mmm"
+                | "mhm"
+        )
+    })
+}
+
 /// Strips well-formed HTML (`<i>...</i>`) and ASS override (`{\an8}`) markup tags while preserving
 /// literal unmatched characters such as `"I <3 Rust"` or `"a < b"`.
 pub fn strip_markup_tags(s: &str) -> String {
@@ -1353,5 +1477,55 @@ mod tests {
         assert_eq!(remapped[0].len(), 1);
         assert_eq!(remapped[0].cues()[0].start, TimestampUs::from_millis(1_000));
         assert_eq!(remapped[0].cues()[0].end, TimestampUs::from_millis(4_000));
+    }
+
+    #[test]
+    fn test_filler_detection_batch_delete_and_spoken_ranges() {
+        assert!(is_filler_text("Um..."));
+        assert!(is_filler_text("<i>Uh, um!</i>"));
+        assert!(is_filler_text("You know,"));
+        assert!(!is_filler_text("I like Rust programming"));
+        assert!(!is_filler_text("Welcome to SnipMux"));
+
+        let mut track = SubtitleTrack::new(SubtitleFormat::Srt);
+        let c1 = track
+            .add_cue(
+                TimestampUs::from_millis(1_000),
+                TimestampUs::from_millis(2_500),
+                "Hello world",
+            )
+            .unwrap();
+        let c2 = track
+            .add_cue(
+                TimestampUs::from_millis(3_000),
+                TimestampUs::from_millis(3_600),
+                "Um...",
+            )
+            .unwrap();
+        let c3 = track
+            .add_cue(
+                TimestampUs::from_millis(5_000),
+                TimestampUs::from_millis(6_500),
+                "Great demo",
+            )
+            .unwrap();
+        let fillers = track.find_filler_cue_ids();
+        assert_eq!(fillers, vec![c2]);
+
+        let removed = track.delete_cues(&fillers);
+        assert_eq!(removed, 1);
+        assert_eq!(track.len(), 2);
+        assert_eq!(track.cues()[0].id, c1);
+        assert_eq!(track.cues()[1].id, c3);
+
+        let spoken = track.spoken_ranges(
+            TimestampUs::from_millis(150),
+            TimestampUs::from_millis(10_000),
+        );
+        assert_eq!(spoken.len(), 2);
+        assert_eq!(spoken[0].start, TimestampUs::from_millis(850));
+        assert_eq!(spoken[0].end, TimestampUs::from_millis(2_650));
+        assert_eq!(spoken[1].start, TimestampUs::from_millis(4_850));
+        assert_eq!(spoken[1].end, TimestampUs::from_millis(6_650));
     }
 }

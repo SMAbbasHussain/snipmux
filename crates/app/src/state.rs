@@ -2549,6 +2549,14 @@ impl AppState {
                         self.sidebar_tab = SidebarTab::Subtitles;
                         self.update(Message::Subtitle(SubtitleAction::JumpToNextIssue))
                     }
+                    MenuCommand::CutFillerCues => {
+                        self.sidebar_tab = SidebarTab::Subtitles;
+                        self.update(Message::Subtitle(SubtitleAction::CutFillerCues))
+                    }
+                    MenuCommand::KeepSpokenRanges => {
+                        self.sidebar_tab = SidebarTab::Subtitles;
+                        self.update(Message::Subtitle(SubtitleAction::KeepSpokenRanges))
+                    }
                     MenuCommand::ExportSubtitles(fmt) => {
                         self.update(Message::Subtitle(SubtitleAction::ExportSidecarDialog(fmt)))
                     }
@@ -3012,6 +3020,95 @@ impl AppState {
                         self.editing_cue = None;
                     }
                     sess.refresh_subtitle_issues();
+                }
+                Task::none()
+            }
+            SubtitleAction::CutCueFromVideo(id) => {
+                if let Some(ref mut sess) = self.session
+                    && let Some(ref mut sub) = sess.subtitles
+                    && let Some(range) = sub
+                        .cues()
+                        .iter()
+                        .find(|c| c.id == id)
+                        .and_then(|c| TimeRange::new(c.start, c.end))
+                {
+                    let carved = sess.cut_list.exclude_ranges(&[range]);
+                    if carved > 0 {
+                        let _ = sub.delete_cue(id);
+                        if self.editing_cue.as_ref().is_some_and(|(eid, _)| *eid == id) {
+                            self.editing_cue = None;
+                        }
+                        sess.refresh_subtitle_issues();
+                        self.status_message = Some(
+                            "Cut spoken cue from lossless video timeline (Ctrl+Z to undo)".into(),
+                        );
+                    } else {
+                        self.status_message =
+                            Some("Cannot cut cue: entire video timeline would become empty".into());
+                    }
+                }
+                Task::none()
+            }
+            SubtitleAction::CutFillerCues => {
+                if let Some(ref mut sess) = self.session
+                    && let Some(ref mut sub) = sess.subtitles
+                {
+                    let filler_ids = sub.find_filler_cue_ids();
+                    if filler_ids.is_empty() {
+                        self.status_message = Some("No verbal filler cues detected".into());
+                        return Task::none();
+                    }
+                    let ranges: Vec<TimeRange> = sub
+                        .cues()
+                        .iter()
+                        .filter(|c| filler_ids.contains(&c.id))
+                        .filter_map(|c| TimeRange::new(c.start, c.end))
+                        .collect();
+                    let carved = sess.cut_list.exclude_ranges(&ranges);
+                    let removed = sub.delete_cues(&filler_ids);
+                    if self
+                        .editing_cue
+                        .as_ref()
+                        .is_some_and(|(eid, _)| filler_ids.contains(eid))
+                    {
+                        self.editing_cue = None;
+                    }
+                    sess.refresh_subtitle_issues();
+                    self.status_message = Some(if carved > 0 {
+                        format!(
+                            "Removed {removed} filler cue(s) and cut them from video ({carved} segment edit(s))"
+                        )
+                    } else {
+                        format!("Removed {removed} filler cue(s)")
+                    });
+                }
+                Task::none()
+            }
+            SubtitleAction::KeepSpokenRanges => {
+                if let Some(ref mut sess) = self.session
+                    && let Some(ref sub) = sess.subtitles
+                {
+                    let ranges =
+                        sub.spoken_ranges(TimestampUs::from_millis(150), sess.info.duration);
+                    if ranges.is_empty() {
+                        self.status_message =
+                            Some("No spoken dialogue cues available to build clips".into());
+                        return Task::none();
+                    }
+                    let labeled: Vec<(TimeRange, String)> = ranges
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, r)| (r, format!("Spoken {}", i + 1)))
+                        .collect();
+                    let count = labeled.len();
+                    if let Err(e) = sess.cut_list.replace_with_ranges(&labeled) {
+                        self.status_message = Some(e.to_string());
+                    } else {
+                        sess.invalidate_timeline_cache();
+                        self.status_message = Some(format!(
+                            "Created {count} lossless clip(s) around spoken dialogue (±150 ms)"
+                        ));
+                    }
                 }
                 Task::none()
             }
@@ -5381,5 +5478,89 @@ mod tests {
         assert!(content.contains("TITLE: demo"));
         assert!(content.contains("001  AX"));
         let _ = std::fs::remove_file(&out_path);
+    }
+
+    #[tokio::test]
+    async fn test_app_state_transcript_driven_text_editing() {
+        let (mut app, _) = AppState::boot(None);
+        let _ = app.update(Message::MediaProbed(0, Ok(sample_media_info())));
+
+        let mut track = SubtitleTrack::new(SubtitleFormat::Srt);
+        let c1 = track
+            .add_cue(
+                TimestampUs::from_millis(1_000),
+                TimestampUs::from_millis(2_500),
+                "Hello world",
+            )
+            .unwrap();
+        let _c2 = track
+            .add_cue(
+                TimestampUs::from_millis(3_000),
+                TimestampUs::from_millis(3_500),
+                "Um...",
+            )
+            .unwrap();
+        let c3 = track
+            .add_cue(
+                TimestampUs::from_millis(5_000),
+                TimestampUs::from_millis(6_500),
+                "Bad take delete me",
+            )
+            .unwrap();
+        let _c4 = track
+            .add_cue(
+                TimestampUs::from_millis(7_500),
+                TimestampUs::from_millis(9_000),
+                "Good ending",
+            )
+            .unwrap();
+        app.session.as_mut().unwrap().subtitles = Some(track);
+        app.session.as_mut().unwrap().refresh_subtitle_issues();
+
+        // 1. Cut Fillers removes "Um..." cue and carves [3.0s, 3.5s] out of the video timeline.
+        let _ = app.update(Message::Subtitle(SubtitleAction::CutFillerCues));
+        assert_eq!(
+            app.session
+                .as_ref()
+                .unwrap()
+                .subtitles
+                .as_ref()
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(app.session.as_ref().unwrap().cut_list.segments().len(), 2);
+
+        // 2. Cut Cue From Video removes c3 and carves [5.0s, 6.5s] out of the video timeline.
+        let _ = app.update(Message::Subtitle(SubtitleAction::CutCueFromVideo(c3)));
+        assert_eq!(
+            app.session
+                .as_ref()
+                .unwrap()
+                .subtitles
+                .as_ref()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(app.session.as_ref().unwrap().cut_list.segments().len(), 3);
+
+        // 3. Keep Spoken Dialogue Only builds clips strictly around c1 and c4 (±150ms).
+        let _ = app.update(Message::Subtitle(SubtitleAction::KeepSpokenRanges));
+        let segs = app.session.as_ref().unwrap().cut_list.segments();
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].start, TimestampUs::from_millis(850));
+        assert_eq!(segs[0].end, TimestampUs::from_millis(2_650));
+        assert_eq!(
+            app.session
+                .as_ref()
+                .unwrap()
+                .subtitles
+                .as_ref()
+                .unwrap()
+                .cues()[0]
+                .id,
+            c1
+        );
     }
 }

@@ -29,6 +29,9 @@ pub enum SubtitleAction {
     SplitCueAtPlayhead(u64),
     MergeCueWithNext(u64),
     DeleteCue(u64),
+    CutCueFromVideo(u64),
+    CutFillerCues,
+    KeepSpokenRanges,
     ShiftAll(i64),
     FixOverlaps,
     JumpToNextIssue,
@@ -541,6 +544,42 @@ pub fn view<'a, Message: Clone + 'a>(
         .align_y(Alignment::Center);
         content = content.push(lint_bar);
 
+        // Descript-style transcript video editing toolbar
+        let filler_count = sub_track.find_filler_cue_ids().len();
+        let text_edit_bar = row![
+            hint::tip_bottom(
+                button(
+                    text(if filler_count > 0 {
+                        format!("Cut Fillers ({filler_count})")
+                    } else {
+                        "Cut Fillers".to_string()
+                    })
+                    .size(10.5)
+                    .font(theme::FONT_UI_MEDIUM),
+                )
+                .padding([3, 7])
+                .style(theme::tonal_toggle(filler_count > 0))
+                .on_press_maybe(
+                    (filler_count > 0).then(|| on_action(SubtitleAction::CutFillerCues)),
+                ),
+                "Remove Verbal Fillers From Video",
+                "Deletes filler cues ('um', 'uh', 'erm', 'you know') AND carves their time spans out of the lossless video cut list.",
+                None,
+            ),
+            hint::tip_left(
+                button(text("Keep Spoken").size(10.5).font(theme::FONT_UI_MEDIUM))
+                    .padding([3, 7])
+                    .style(theme::secondary_button)
+                    .on_press(on_action(SubtitleAction::KeepSpokenRanges)),
+                "Keep Spoken Dialogue Only",
+                "Creates lossless video clips around all spoken subtitle cues (±150 ms padding), automatically jump-cutting dead air.",
+                None,
+            ),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        content = content.push(text_edit_bar);
+
         // Active cue inspector
         if let Some(active_cue) = sub_track.active_cue() {
             let cid = active_cue.id;
@@ -656,12 +695,31 @@ pub fn view<'a, Message: Clone + 'a>(
                 ),
                 container(text("")).width(Length::Fill),
                 hint::tip_left(
+                    button(
+                        row![
+                            icons::icon(icons::SCISSORS, 11.5, theme::ACCENT_RAZOR),
+                            text("Cut Video")
+                                .size(10)
+                                .font(theme::FONT_UI_SEMIBOLD)
+                                .color(theme::ACCENT_RAZOR),
+                        ]
+                        .spacing(3)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([3, 6])
+                    .style(theme::ghost_danger_button)
+                    .on_press(on_action(SubtitleAction::CutCueFromVideo(cid))),
+                    "Cut Cue From Video (Text Edit)",
+                    "Carves this spoken line out of the lossless video cut list AND removes the subtitle cue (Ctrl+Z to undo).",
+                    None,
+                ),
+                hint::tip_left(
                     button(icons::icon(icons::CLOSE, 12.5, theme::TEXT_MUTED))
                         .padding([4, 5])
                         .style(theme::ghost_danger_button)
                         .on_press(on_action(SubtitleAction::DeleteCue(cid))),
                     "Delete Cue",
-                    "Remove this subtitle cue from the track.",
+                    "Remove this subtitle cue from the track without cutting the video.",
                     None,
                 ),
             ]

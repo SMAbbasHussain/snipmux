@@ -526,6 +526,113 @@ impl CutList {
         self.replace_with_ranges(&pairs)
     }
 
+    /// Carves out every excluded time span from enabled segments as a single undoable edit
+    /// (used by Descript-style transcript editing: "Cut Cue From Video" and "Remove Fillers").
+    /// Preserves the `CutList` invariant that at least one segment remains.
+    /// Returns the number of segment cuts/trims applied.
+    pub fn exclude_ranges(&mut self, exclusions: &[TimeRange]) -> usize {
+        let mut merged: Vec<TimeRange> = exclusions
+            .iter()
+            .filter_map(|r| {
+                let s = r.start.clamp(TimestampUs::ZERO, self.duration);
+                let e = r.end.clamp(TimestampUs::ZERO, self.duration);
+                TimeRange::new(s, e)
+            })
+            .collect();
+        if merged.is_empty() {
+            return 0;
+        }
+        merged.sort_by_key(|r| (r.start, r.end));
+        let mut coalesced: Vec<TimeRange> = Vec::with_capacity(merged.len());
+        for r in merged {
+            if let Some(last) = coalesced.last_mut()
+                && r.start <= last.end
+            {
+                if r.end > last.end {
+                    last.end = r.end;
+                }
+            } else {
+                coalesced.push(r);
+            }
+        }
+
+        let mut next_id = self.next_id;
+        let mut new_segs = Vec::with_capacity(self.segments.len() + coalesced.len());
+        let mut changes = 0usize;
+
+        for seg in &self.segments {
+            if !seg.enabled {
+                new_segs.push(seg.clone());
+                continue;
+            }
+            let mut cursor = seg.start;
+            let mut pieces: Vec<(TimestampUs, TimestampUs)> = Vec::new();
+            let mut touched = false;
+            for ex in &coalesced {
+                if ex.end <= cursor {
+                    continue;
+                }
+                if ex.start >= seg.end {
+                    break;
+                }
+                touched = true;
+                if ex.start > cursor {
+                    pieces.push((cursor, ex.start.min(seg.end)));
+                }
+                cursor = cursor.max(ex.end);
+                if cursor >= seg.end {
+                    break;
+                }
+            }
+            if !touched {
+                new_segs.push(seg.clone());
+                continue;
+            }
+            if cursor < seg.end {
+                pieces.push((cursor, seg.end));
+            }
+            changes += 1;
+            for (idx, (ps, pe)) in pieces.into_iter().enumerate() {
+                if pe <= ps {
+                    continue;
+                }
+                let id = if idx == 0 {
+                    seg.id
+                } else {
+                    let nid = next_id;
+                    next_id += 1;
+                    nid
+                };
+                new_segs.push(Segment {
+                    id,
+                    start: ps,
+                    end: pe,
+                    label: if idx == 0 {
+                        seg.label.clone()
+                    } else {
+                        format!("Segment {id}")
+                    },
+                    enabled: true,
+                });
+            }
+        }
+
+        // Preserve invariant: never leave the timeline with zero segments.
+        if changes == 0 || new_segs.is_empty() {
+            return 0;
+        }
+        self.push_undo();
+        self.next_id = next_id;
+        self.segments = new_segs;
+        if self
+            .active_segment_id
+            .is_none_or(|aid| !self.segments.iter().any(|s| s.id == aid))
+        {
+            self.active_segment_id = self.segments.first().map(|s| s.id);
+        }
+        changes
+    }
+
     pub fn undo(&mut self) -> bool {
         if let Some(prev) = self.undo_stack.pop() {
             let current = self.snapshot();
@@ -976,5 +1083,43 @@ mod tests {
         assert_eq!(proj.cut_mode, CutMode::KeyframeSnap(SnapMode::Exact));
         assert!(proj.cut_list.duration().0 >= 1);
         assert_eq!(proj.cut_list.segments().len(), 1);
+    }
+
+    #[test]
+    fn test_exclude_ranges_carves_middle_edges_and_undoes_cleanly() {
+        let mut cuts = CutList::new(TimestampUs::from_millis(10_000));
+        // Carve middle [2s, 4s] and trailing [8s, 10s] in one undoable edit.
+        let carved = cuts.exclude_ranges(&[
+            TimeRange::new(
+                TimestampUs::from_millis(2_000),
+                TimestampUs::from_millis(4_000),
+            )
+            .unwrap(),
+            TimeRange::new(
+                TimestampUs::from_millis(8_000),
+                TimestampUs::from_millis(10_000),
+            )
+            .unwrap(),
+        ]);
+        assert_eq!(carved, 1);
+        assert_eq!(cuts.segments().len(), 2);
+        assert_eq!(cuts.segments()[0].start, TimestampUs::ZERO);
+        assert_eq!(cuts.segments()[0].end, TimestampUs::from_millis(2_000));
+        assert_eq!(cuts.segments()[1].start, TimestampUs::from_millis(4_000));
+        assert_eq!(cuts.segments()[1].end, TimestampUs::from_millis(8_000));
+
+        // Trying to exclude the entire timeline is refused to preserve the >=1 segment invariant.
+        let full = cuts.exclude_ranges(&[TimeRange::new(
+            TimestampUs::ZERO,
+            TimestampUs::from_millis(10_000),
+        )
+        .unwrap()]);
+        assert_eq!(full, 0);
+        assert_eq!(cuts.segments().len(), 2);
+
+        // Undo restores the original 0..10s segment.
+        assert!(cuts.undo());
+        assert_eq!(cuts.segments().len(), 1);
+        assert_eq!(cuts.segments()[0].end, TimestampUs::from_millis(10_000));
     }
 }
