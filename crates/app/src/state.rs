@@ -2,6 +2,7 @@ use crate::icons;
 use crate::theme;
 use crate::widgets::export_modal::{self, ExportModalAction, ExportPhase};
 use crate::widgets::hint;
+use crate::widgets::join_modal::{self, JoinModalAction};
 use crate::widgets::menu_bar::{self, MenuCommand, MenuContext, TopMenu};
 use crate::widgets::segment_list::{self, SegmentAction};
 use crate::widgets::subtitle_panel::{self, SubtitleAction, TranscribePhase};
@@ -12,17 +13,18 @@ use iced::keyboard::{self, Key, Modifiers, key::Named};
 use iced::widget::{button, canvas, column, container, image, row, rule, slider, stack, text};
 use iced::{Alignment, Color, Element, Event, Font, Length, Padding, Subscription, Task, window};
 use media_core::{
-    CutList, CutMode, MediaInfo, PeakPyramid, ProbeSource, ProjectFile, SilenceConfig, SnapMode,
-    SubtitleFormat, SubtitleIssue, SubtitleLintConfig, SubtitleTrack, TimeRange, TimestampUs,
-    TrackKind, detect_silences_from_pyramid, non_silent_ranges, strip_markup_tags,
+    CutList, CutMode, JoinItem, MediaInfo, PeakPyramid, ProbeSource, ProjectFile, SilenceConfig,
+    SnapMode, SubtitleFormat, SubtitleIssue, SubtitleLintConfig, SubtitleTrack, TimeRange,
+    TimestampUs, TrackKind, detect_silences_from_pyramid, non_silent_ranges, strip_markup_tags,
 };
 use media_engine::{
     AudioPlayer, ExportMode, ExportProgress, ExportRequest, MasterClock, SmartCutCodecHints,
     SubtitleExportMode, ThumbnailStrip, ToolPaths, TranscribeProgress, TranscribeRequest,
     VideoDecoderHandle, WhisperModelPreset, Yuv420Frame, capture_frame_snapshot,
     default_snapshot_filename, detect_black_frames, detect_scene_changes, discover_local_models,
-    extract_embedded_subtitle, probe_media, ranges_from_split_points, run_lossless_export,
-    run_whisper_transcription, spawn_thumbnail_extraction, spawn_waveform_extraction,
+    extract_embedded_subtitle, probe_media, ranges_from_split_points, run_batch_join,
+    run_lossless_export, run_whisper_transcription, spawn_thumbnail_extraction,
+    spawn_waveform_extraction,
 };
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
@@ -100,6 +102,12 @@ pub enum Message {
     ExportModal(ExportModalAction),
     ExportDestinationPicked(ExportSnapshot, Option<PathBuf>),
     ExportFinished(u64, Result<Vec<PathBuf>, String>),
+    OpenJoinModal,
+    JoinModal(JoinModalAction),
+    JoinFilesPicked(Option<Vec<PathBuf>>),
+    JoinItemProbed(u64, Result<MediaInfo, String>),
+    JoinDestinationPicked(u64, Option<PathBuf>),
+    JoinFinished(u64, Result<PathBuf, String>),
     MenuToggle(TopMenu),
     MenuHover(TopMenu),
     MenuClose,
@@ -218,6 +226,16 @@ pub struct AppState {
     export_phase: ExportPhase,
     export_progress_rx: Option<mpsc::UnboundedReceiver<ExportProgress>>,
     export_cancel_tx: Option<watch::Sender<bool>>,
+    join_open: bool,
+    join_job_id: u64,
+    join_probe_seq: u64,
+    join_probing_count: usize,
+    join_items: Vec<JoinItem>,
+    join_container: String,
+    join_reencode: bool,
+    join_phase: ExportPhase,
+    join_progress_rx: Option<mpsc::UnboundedReceiver<ExportProgress>>,
+    join_cancel_tx: Option<watch::Sender<bool>>,
     whisper_expanded: bool,
     whisper_preset: WhisperModelPreset,
     whisper_language: String,
@@ -231,6 +249,9 @@ pub struct AppState {
 impl Drop for AppState {
     fn drop(&mut self) {
         if let Some(tx) = self.export_cancel_tx.take() {
+            let _ = tx.send(true);
+        }
+        if let Some(tx) = self.join_cancel_tx.take() {
             let _ = tx.send(true);
         }
         if let Some(tx) = self.transcribe_cancel_tx.take() {
@@ -288,6 +309,16 @@ impl AppState {
             export_phase: ExportPhase::Ready,
             export_progress_rx: None,
             export_cancel_tx: None,
+            join_open: false,
+            join_job_id: 0,
+            join_probe_seq: 0,
+            join_probing_count: 0,
+            join_items: Vec::new(),
+            join_container: "mp4".to_string(),
+            join_reencode: false,
+            join_phase: ExportPhase::Ready,
+            join_progress_rx: None,
+            join_cancel_tx: None,
             whisper_expanded: true,
             whisper_preset: default_preset,
             whisper_language: "en".to_string(),
@@ -352,6 +383,10 @@ impl AppState {
             .is_some_and(|s| s.waveform_rx.is_some() || s.thumb_rx.is_some())
             || matches!(
                 self.export_phase,
+                ExportPhase::Running(_) | ExportPhase::Cancelling
+            )
+            || matches!(
+                self.join_phase,
                 ExportPhase::Running(_) | ExportPhase::Cancelling
             )
             || matches!(self.transcribe_phase, TranscribePhase::Running(_));
@@ -889,6 +924,13 @@ impl AppState {
                     while let Ok(prog) = rx.try_recv() {
                         if matches!(self.export_phase, ExportPhase::Running(_)) {
                             self.export_phase = ExportPhase::Running(prog);
+                        }
+                    }
+                }
+                if let Some(ref mut rx) = self.join_progress_rx {
+                    while let Ok(prog) = rx.try_recv() {
+                        if matches!(self.join_phase, ExportPhase::Running(_)) {
+                            self.join_phase = ExportPhase::Running(prog);
                         }
                     }
                 }
@@ -1953,6 +1995,224 @@ impl AppState {
                 Task::none()
             }
 
+            Message::OpenJoinModal => {
+                self.open_menu = None;
+                self.shortcuts_open = false;
+                self.export_open = false;
+                self.join_open = true;
+                if !matches!(
+                    self.join_phase,
+                    ExportPhase::Running(_) | ExportPhase::Cancelling
+                ) {
+                    self.join_phase = ExportPhase::Ready;
+                }
+                Task::none()
+            }
+
+            Message::JoinModal(action) => match action {
+                JoinModalAction::AddFilesDialog => Task::perform(
+                    async {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Add Media Files to Batch Join Queue")
+                            .add_filter(
+                                "Media Files",
+                                &[
+                                    "mp4", "mkv", "mov", "webm", "ts", "m2ts", "avi", "m4v", "mp3",
+                                    "wav", "flac",
+                                ],
+                            )
+                            .pick_files()
+                            .await
+                            .map(|list| list.into_iter().map(|h| h.path().to_path_buf()).collect())
+                    },
+                    Message::JoinFilesPicked,
+                ),
+                JoinModalAction::MoveUp(idx) => {
+                    if idx > 0 && idx < self.join_items.len() {
+                        self.join_items.swap(idx, idx - 1);
+                    }
+                    Task::none()
+                }
+                JoinModalAction::MoveDown(idx) => {
+                    if idx + 1 < self.join_items.len() {
+                        self.join_items.swap(idx, idx + 1);
+                    }
+                    Task::none()
+                }
+                JoinModalAction::Remove(idx) => {
+                    if idx < self.join_items.len() {
+                        self.join_items.remove(idx);
+                    }
+                    Task::none()
+                }
+                JoinModalAction::ClearAll => {
+                    self.join_items.clear();
+                    self.join_probe_seq = self.join_probe_seq.saturating_add(1);
+                    self.join_probing_count = 0;
+                    Task::none()
+                }
+                JoinModalAction::SetContainer(ext) => {
+                    self.join_container = ext;
+                    Task::none()
+                }
+                JoinModalAction::ToggleReencode(v) => {
+                    self.join_reencode = v;
+                    Task::none()
+                }
+                JoinModalAction::CancelJoin => {
+                    if let Some(tx) = self.join_cancel_tx.take() {
+                        let _ = tx.send(true);
+                        self.join_phase = ExportPhase::Cancelling;
+                    }
+                    Task::none()
+                }
+                JoinModalAction::OpenOutputFolder(dir) => {
+                    open_folder_in_os(&dir);
+                    Task::none()
+                }
+                JoinModalAction::Close => {
+                    if !matches!(
+                        self.join_phase,
+                        ExportPhase::Running(_) | ExportPhase::Cancelling
+                    ) {
+                        self.join_open = false;
+                    }
+                    Task::none()
+                }
+                JoinModalAction::StartJoin => {
+                    if self.join_items.len() < 2
+                        || matches!(
+                            self.join_phase,
+                            ExportPhase::Running(_) | ExportPhase::Cancelling
+                        )
+                    {
+                        return Task::none();
+                    }
+                    self.join_job_id = self.join_job_id.saturating_add(1);
+                    let job_id = self.join_job_id;
+                    let ext = self.join_container.clone();
+                    let default_name = format!("joined_snipmux.{ext}");
+                    let default_dir = self
+                        .join_items
+                        .first()
+                        .and_then(|i| i.path.parent().map(PathBuf::from));
+                    Task::perform(
+                        async move {
+                            let mut dlg = rfd::AsyncFileDialog::new()
+                                .set_title("Save Joined Media File")
+                                .set_file_name(&default_name)
+                                .add_filter("Media Container", &[ext.as_str()]);
+                            if let Some(d) = default_dir {
+                                dlg = dlg.set_directory(d);
+                            }
+                            dlg.save_file().await.map(|h| h.path().to_path_buf())
+                        },
+                        move |opt| Message::JoinDestinationPicked(job_id, opt),
+                    )
+                }
+            },
+
+            Message::JoinFilesPicked(None) => Task::none(),
+
+            Message::JoinFilesPicked(Some(paths)) => {
+                let Some(tools) = self.tools.clone() else {
+                    self.status_message = Some("FFmpeg/ffprobe not found.".into());
+                    return Task::none();
+                };
+                let seq = self.join_probe_seq;
+                let mut tasks = Vec::new();
+                for path in paths {
+                    self.join_probing_count = self.join_probing_count.saturating_add(1);
+                    let t = tools.clone();
+                    tasks.push(Task::perform(
+                        async move { probe_media(&t, &path).await.map_err(|e| e.to_string()) },
+                        move |res| Message::JoinItemProbed(seq, res),
+                    ));
+                }
+                Task::batch(tasks)
+            }
+
+            Message::JoinItemProbed(seq, res) => {
+                if seq != self.join_probe_seq {
+                    return Task::none();
+                }
+                self.join_probing_count = self.join_probing_count.saturating_sub(1);
+                match res {
+                    Ok(info) => {
+                        self.join_items.push(JoinItem::from_media_info(&info));
+                    }
+                    Err(e) => {
+                        self.status_message = Some(format!("Failed to index file for join: {e}"));
+                    }
+                }
+                Task::none()
+            }
+
+            Message::JoinDestinationPicked(_, None) => Task::none(),
+
+            Message::JoinDestinationPicked(job_id, Some(mut dest)) => {
+                if job_id != self.join_job_id
+                    || self.join_items.len() < 2
+                    || matches!(
+                        self.join_phase,
+                        ExportPhase::Running(_) | ExportPhase::Cancelling
+                    )
+                {
+                    return Task::none();
+                }
+                let Some(tools) = self.tools.clone() else {
+                    return Task::none();
+                };
+                if dest.extension().is_none() {
+                    dest.set_extension(&self.join_container);
+                }
+                let inputs: Vec<PathBuf> = self.join_items.iter().map(|i| i.path.clone()).collect();
+                let target_res = self.join_items.first().and_then(|i| i.resolution);
+                let has_audio = self.join_items.iter().all(|i| i.audio_codec.is_some());
+                let reencode = self.join_reencode;
+                let total = inputs.len();
+
+                let (prog_tx, prog_rx) = mpsc::unbounded_channel();
+                let (cancel_tx, cancel_rx) = watch::channel(false);
+                self.join_progress_rx = Some(prog_rx);
+                self.join_cancel_tx = Some(cancel_tx);
+                self.join_phase = ExportPhase::Running(ExportProgress {
+                    fraction: 0.05,
+                    current_segment: 1,
+                    total_segments: total,
+                    status: format!("Joining {total} files…"),
+                });
+
+                Task::perform(
+                    async move {
+                        run_batch_join(
+                            &tools, &inputs, &dest, reencode, target_res, has_audio, prog_tx,
+                            cancel_rx,
+                        )
+                        .await
+                        .map_err(|e| e.to_string())
+                    },
+                    move |res| Message::JoinFinished(job_id, res),
+                )
+            }
+
+            Message::JoinFinished(job_id, res) => {
+                if job_id != self.join_job_id {
+                    return Task::none();
+                }
+                self.join_cancel_tx = None;
+                self.join_progress_rx = None;
+                match res {
+                    Ok(path) => {
+                        self.join_phase = ExportPhase::Done(vec![path]);
+                    }
+                    Err(e) => {
+                        self.join_phase = ExportPhase::Failed(e);
+                    }
+                }
+                Task::none()
+            }
+
             Message::MenuToggle(menu) => {
                 if self.open_menu == Some(menu) {
                     self.open_menu = None;
@@ -1981,6 +2241,7 @@ impl AppState {
                     MenuCommand::LoadProject => self.update(Message::LoadProjectDialog),
                     MenuCommand::SaveProject => self.update(Message::SaveProjectDialog),
                     MenuCommand::SaveSnapshot => self.update(Message::SaveSnapshotDialog),
+                    MenuCommand::OpenBatchJoin => self.update(Message::OpenJoinModal),
                     MenuCommand::Export => self.update(Message::OpenExportModal),
                     MenuCommand::CloseMedia => self.update(Message::CloseMedia),
                     MenuCommand::Undo => self.update(Message::Undo),
@@ -2107,6 +2368,15 @@ impl AppState {
 
             Message::GlobalEvent(ev) => match ev {
                 Event::Window(window::Event::FileDropped(path)) => {
+                    if self.join_open {
+                        if !matches!(
+                            self.join_phase,
+                            ExportPhase::Running(_) | ExportPhase::Cancelling
+                        ) {
+                            return self.update(Message::JoinFilesPicked(Some(vec![path])));
+                        }
+                        return Task::none();
+                    }
                     if self.export_open
                         || matches!(
                             self.export_phase,
@@ -2691,6 +2961,12 @@ impl AppState {
             }
             return Task::none();
         }
+        if self.join_open {
+            if key == Key::Named(Named::Escape) {
+                return self.update(Message::JoinModal(JoinModalAction::Close));
+            }
+            return Task::none();
+        }
         if key == Key::Named(Named::F1) {
             return self.update(Message::OpenShortcutsModal);
         }
@@ -2996,6 +3272,17 @@ impl AppState {
 
         if self.shortcuts_open {
             layers.push(menu_bar::view_shortcuts_modal(Message::CloseShortcutsModal));
+        }
+
+        if self.join_open {
+            layers.push(join_modal::view(
+                &self.join_items,
+                &self.join_container,
+                self.join_reencode,
+                self.join_probing_count,
+                &self.join_phase,
+                Message::JoinModal,
+            ));
         }
 
         if self.export_open
@@ -3350,6 +3637,10 @@ impl AppState {
                     .padding([9, 18])
                     .style(theme::secondary_button)
                     .on_press(Message::LoadProjectDialog),
+                button(text("Batch Join Files").size(13).font(theme::FONT_UI_MEDIUM))
+                    .padding([9, 18])
+                    .style(theme::secondary_button)
+                    .on_press(Message::OpenJoinModal),
             ]
             .spacing(10),
         ]
@@ -4619,5 +4910,32 @@ mod tests {
             app.session.as_ref().unwrap().playhead,
             TimestampUs::from_millis(2_500)
         );
+    }
+
+    #[tokio::test]
+    async fn test_app_state_batch_join_queue_reorder_and_modal() {
+        let (mut app, _) = AppState::boot(None);
+        let _ = app.update(Message::OpenJoinModal);
+        assert!(app.join_open);
+
+        let mut info1 = sample_media_info();
+        info1.path = PathBuf::from("part1.mp4");
+        let mut info2 = sample_media_info();
+        info2.path = PathBuf::from("part2.mp4");
+
+        app.join_probing_count = 2;
+        let _ = app.update(Message::JoinItemProbed(0, Ok(info1)));
+        let _ = app.update(Message::JoinItemProbed(0, Ok(info2)));
+        assert_eq!(app.join_probing_count, 0);
+        assert_eq!(app.join_items.len(), 2);
+        assert_eq!(app.join_items[0].display_name(), "part1.mp4");
+
+        // Reorder MoveUp swaps items cleanly.
+        let _ = app.update(Message::JoinModal(JoinModalAction::MoveUp(1)));
+        assert_eq!(app.join_items[0].display_name(), "part2.mp4");
+
+        // Escape closes modal cleanly.
+        let _ = app.handle_shortcut(Key::Named(Named::Escape), Modifiers::empty());
+        assert!(!app.join_open);
     }
 }

@@ -502,3 +502,61 @@ async fn test_export_rejects_same_input_output_and_handles_relative_merge_path()
     let _ = std::fs::remove_file(&rel_output);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn test_batch_join_lossless_three_clips() {
+    let tools = ToolPaths::discover(None).expect("ffmpeg/ffprobe must be installed");
+    let dir = std::env::temp_dir().join("snipmux_test_batch_join");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut inputs = Vec::new();
+    for (idx, color) in ["red", "green", "blue"].iter().enumerate() {
+        let path = dir.join(format!("part_{idx}.mp4"));
+        let st = Command::new(&tools.ffmpeg)
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c={color}:s=320x180:d=1.5:r=30"),
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("sine=frequency={}:duration=1.5", 330 + idx * 110),
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-g",
+                "30",
+                "-c:a",
+                "aac",
+                path.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(st.success());
+        inputs.push(path);
+    }
+
+    let output = dir.join("joined.mp4");
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let saved =
+        media_engine::run_batch_join(&tools, &inputs, &output, false, None, true, tx, cancel_rx)
+            .await
+            .unwrap();
+
+    assert_eq!(saved, output);
+    let info = probe_with_ffprobe(&tools, &output).await.unwrap();
+    assert!(
+        (info.duration.as_secs_f64() - 4.5).abs() < 0.35,
+        "joined 3 x 1.5s clips should be ~4.5s, got {:.3}s",
+        info.duration.as_secs_f64()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

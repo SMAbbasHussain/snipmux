@@ -75,6 +75,7 @@ pub enum MenuCommand {
     LoadProject,
     SaveProject,
     SaveSnapshot,
+    OpenBatchJoin,
     Export,
     CloseMedia,
     Undo,
@@ -243,6 +244,14 @@ pub fn view_dropdown_overlay<'a, Message: Clone + 'a>(
                     ctx.has_session && ctx.has_video,
                     false,
                     on_command(MenuCommand::SaveSnapshot),
+                ),
+                menu_sep(),
+                menu_item(
+                    "Batch Join / Merge Multiple Files…",
+                    None,
+                    true,
+                    false,
+                    on_command(MenuCommand::OpenBatchJoin),
                 ),
                 menu_sep(),
                 menu_item(

@@ -7,6 +7,7 @@ pub mod decoder;
 pub mod discovery;
 pub mod export;
 pub mod ffprobe;
+pub mod join;
 pub mod probe_pipeline;
 pub mod scene;
 pub mod snapshot;
@@ -23,6 +24,7 @@ pub use export::{
     run_lossless_export,
 };
 pub use ffprobe::probe_with_ffprobe;
+pub use join::run_batch_join;
 pub use probe_pipeline::probe_media;
 pub use scene::{detect_black_frames, detect_scene_changes, ranges_from_split_points};
 pub use snapshot::{capture_frame_snapshot, default_snapshot_filename};
