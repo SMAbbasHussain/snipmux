@@ -437,15 +437,18 @@ async fn decoder_actor_loop(
                     let frame_pts = TimestampUs(start_pts.0.saturating_add(offset_us));
                     frame_index += 1;
 
-                    // Always present Frame 0 immediately; pace subsequent frames against MasterClock.
+                    // Always present Frame 0 immediately; pace subsequent frames against MasterClock
+                    // scaled by the active playback rate so 0.5x / 1.5x / 2x stay tightly synced.
                     if current_frame_idx > 0 {
                         loop {
                             let clock_pts = clock.current_pts();
+                            let rate = clock.rate().max(0.25);
                             let ahead_us = frame_pts.0.saturating_sub(clock_pts.0);
                             if ahead_us <= 2_000 {
                                 break;
                             }
-                            let wait_dur = Duration::from_micros(ahead_us.min(100_000) as u64);
+                            let wall_wait_us = ((ahead_us as f64) / rate).round() as u64;
+                            let wait_dur = Duration::from_micros(wall_wait_us.clamp(500, 100_000));
                             tokio::select! {
                                 biased;
                                 changed = cmd_rx.changed() => {
@@ -461,7 +464,9 @@ async fn decoder_actor_loop(
                         }
 
                         let clock_pts = clock.current_pts();
-                        if frame_pts.0.saturating_sub(clock_pts.0) < -frame_step_us * 3 {
+                        let rate = clock.rate().max(1.0);
+                        let drop_threshold = -((frame_step_us as f64 * 3.0 * rate).round() as i64);
+                        if frame_pts.0.saturating_sub(clock_pts.0) < drop_threshold {
                             // Drop genuinely late frame to catch up smoothly with audio clock.
                             continue;
                         }

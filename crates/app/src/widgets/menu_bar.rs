@@ -89,6 +89,8 @@ pub enum MenuCommand {
     SetCutMode(CutMode),
     CycleCutMode,
     TogglePlayPause,
+    ToggleMute,
+    SetPlaybackRate(f64),
     StepFrame(i64),
     StepKeyframe(i32),
     JumpToStart,
@@ -119,6 +121,8 @@ pub struct MenuContext {
     pub can_undo: bool,
     pub can_redo: bool,
     pub playing: bool,
+    pub muted: bool,
+    pub playback_rate: f64,
     pub cut_mode: CutMode,
     pub sidebar_tab: SidebarTab,
     pub open_menu: Option<TopMenu>,
@@ -367,14 +371,54 @@ pub fn view_dropdown_overlay<'a, Message: Clone + 'a>(
             ],
         ),
         TopMenu::Playback => (
-            252.0,
+            258.0,
             vec![
                 menu_item(
                     if ctx.playing { "Pause" } else { "Play" },
-                    Some("Space"),
+                    Some("Space / K"),
                     ctx.has_session,
                     false,
                     on_command(MenuCommand::TogglePlayPause),
+                ),
+                menu_item(
+                    if ctx.muted {
+                        "Unmute Audio"
+                    } else {
+                        "Mute Audio"
+                    },
+                    None,
+                    ctx.has_session,
+                    ctx.muted,
+                    on_command(MenuCommand::ToggleMute),
+                ),
+                menu_sep(),
+                menu_item(
+                    "Speed: 0.5× (Half)",
+                    None,
+                    ctx.has_session,
+                    (ctx.playback_rate - 0.5).abs() < 0.05,
+                    on_command(MenuCommand::SetPlaybackRate(0.5)),
+                ),
+                menu_item(
+                    "Speed: 1.0× (Normal)",
+                    None,
+                    ctx.has_session,
+                    (ctx.playback_rate - 1.0).abs() < 0.05,
+                    on_command(MenuCommand::SetPlaybackRate(1.0)),
+                ),
+                menu_item(
+                    "Speed: 1.5× (Fast)",
+                    None,
+                    ctx.has_session,
+                    (ctx.playback_rate - 1.5).abs() < 0.05,
+                    on_command(MenuCommand::SetPlaybackRate(1.5)),
+                ),
+                menu_item(
+                    "Speed: 2.0× (Double)",
+                    Some("L"),
+                    ctx.has_session,
+                    (ctx.playback_rate - 2.0).abs() < 0.05,
+                    on_command(MenuCommand::SetPlaybackRate(2.0)),
                 ),
                 menu_sep(),
                 menu_item(
@@ -628,6 +672,7 @@ pub fn view_shortcuts_modal<'a, Message: Clone + 'a>(on_close: Message) -> Eleme
             .font(theme::FONT_MONO_SEMIBOLD)
             .color(theme::TEXT_MUTED),
         shortcut_row("Space", "Play / Pause"),
+        shortcut_row("J / K / L", "Shuttle slower/back · Pause · Faster (2×)"),
         shortcut_row("← / →", "Step 1 frame backward / forward"),
         shortcut_row("Shift+← / →", "Jump to previous / next keyframe"),
         shortcut_row("Home / End", "Jump to start / end of media"),

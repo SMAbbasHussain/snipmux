@@ -29,6 +29,7 @@ struct ClockState {
     playback_epoch: u64,
     waiting_video: bool,
     waiting_audio: bool,
+    rate: f64,
 }
 
 impl Default for MasterClock {
@@ -47,6 +48,7 @@ impl MasterClock {
                 playback_epoch: 0,
                 waiting_video: false,
                 waiting_audio: false,
+                rate: 1.0,
             })),
             is_running: Arc::new(AtomicBool::new(false)),
             ready_notify: Arc::new(Notify::new()),
@@ -55,6 +57,22 @@ impl MasterClock {
 
     pub fn running_flag(&self) -> Arc<AtomicBool> {
         self.is_running.clone()
+    }
+
+    pub fn rate(&self) -> f64 {
+        self.state.lock().map(|g| g.rate).unwrap_or(1.0)
+    }
+
+    pub fn set_rate(&self, rate: f64) {
+        let clamped = rate.clamp(0.25, 4.0);
+        if let Ok(mut guard) = self.state.lock() {
+            let now_pts = Self::compute_pts(&guard);
+            guard.base_pts_us = now_pts.0;
+            if guard.playing {
+                guard.started_at = Some(Instant::now());
+            }
+            guard.rate = clamped;
+        }
     }
 
     pub fn seek(&self, pts: TimestampUs) {
@@ -233,10 +251,33 @@ impl MasterClock {
         }
         let elapsed_us = st
             .started_at
-            .map(|t| t.elapsed().as_micros().min(i64::MAX as u128) as i64)
+            .map(|t| {
+                let scaled = (t.elapsed().as_secs_f64() * 1_000_000.0 * st.rate).round();
+                scaled.clamp(0.0, i64::MAX as f64) as i64
+            })
             .unwrap_or(0);
         TimestampUs(st.base_pts_us.saturating_add(elapsed_us))
     }
+}
+
+/// Builds a valid FFmpeg `atempo` filter chain for any rate in `[0.25, 4.0]`.
+/// Returns `None` at `1.0x` so normal playback runs with zero extra filter overhead.
+pub fn build_atempo_filter(rate: f64) -> Option<String> {
+    let mut r = rate.clamp(0.25, 4.0);
+    if (r - 1.0).abs() < 0.005 {
+        return None;
+    }
+    let mut stages = Vec::new();
+    while r > 2.0 + 1e-6 {
+        stages.push("atempo=2.0".to_string());
+        r /= 2.0;
+    }
+    while r < 0.5 - 1e-6 {
+        stages.push("atempo=0.5".to_string());
+        r /= 0.5;
+    }
+    stages.push(format!("atempo={r:.3}"));
+    Some(stages.join(","))
 }
 
 /// Real-time `cpal` audio playback backed by an async FFmpeg PCM feeder pipe.
@@ -246,6 +287,8 @@ pub struct AudioPlayer {
     buffer: Arc<Mutex<VecDeque<f32>>>,
     playback_gen: Arc<AtomicU64>,
     volume_bits: Arc<AtomicU32>,
+    gain: f32,
+    muted: bool,
     sample_rate: u32,
     feed_channels: u16,
     stream: Option<cpal::Stream>,
@@ -267,6 +310,8 @@ impl AudioPlayer {
             buffer,
             playback_gen: Arc::new(AtomicU64::new(1)),
             volume_bits,
+            gain: 1.0,
+            muted: false,
             sample_rate,
             feed_channels,
             stream,
@@ -282,6 +327,8 @@ impl AudioPlayer {
             buffer: Arc::new(Mutex::new(VecDeque::new())),
             playback_gen: Arc::new(AtomicU64::new(1)),
             volume_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            gain: 1.0,
+            muted: false,
             sample_rate: 48_000,
             feed_channels: 2,
             stream: None,
@@ -297,9 +344,19 @@ impl AudioPlayer {
         self.stream.is_some()
     }
 
-    pub fn set_volume(&self, volume: f32) {
-        self.volume_bits
-            .store(volume.clamp(0.0, 1.5).to_bits(), Ordering::Relaxed);
+    pub fn set_volume(&mut self, volume: f32) {
+        self.gain = volume.clamp(0.0, 1.5);
+        self.sync_effective_gain();
+    }
+
+    pub fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+        self.sync_effective_gain();
+    }
+
+    fn sync_effective_gain(&self) {
+        let eff = if self.muted { 0.0 } else { self.gain };
+        self.volume_bits.store(eff.to_bits(), Ordering::Relaxed);
     }
 
     pub fn play_from(
@@ -349,6 +406,7 @@ impl AudioPlayer {
         let clock = self.clock.clone();
         let sample_rate = self.sample_rate;
         let channels = self.feed_channels;
+        let atempo_filter = build_atempo_filter(self.clock.rate());
         // Cap ring buffer to ~0.75 seconds of audio to prevent unbounded RAM usage.
         let max_samples = (sample_rate as usize) * (channels as usize) * 3 / 4;
 
@@ -378,12 +436,13 @@ impl AudioPlayer {
                 &channels.to_string(),
                 "-ar",
                 &sample_rate.to_string(),
-                "-f",
-                "f32le",
-                "pipe:1",
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            ]);
+            if let Some(ref af) = atempo_filter {
+                cmd.args(["-af", af]);
+            }
+            cmd.args(["-f", "f32le", "pipe:1"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
 
             let Ok(mut child) = cmd.spawn() else {
                 tracing::warn!("failed to spawn ffmpeg audio feeder");
@@ -739,5 +798,48 @@ mod tests {
                 .await
         );
         assert!(clock.current_pts() >= start);
+    }
+
+    #[tokio::test]
+    async fn test_master_clock_playback_rate_scaling_and_continuity() {
+        let clock = MasterClock::new();
+        clock.set_rate(2.0);
+        clock.play_from(TimestampUs::from_millis(1_000));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let after_2x = clock.current_pts();
+        assert!(
+            after_2x.0 >= 1_120_000,
+            "2.0x playback over 80ms should advance >=120ms, got {} us",
+            after_2x.0 - 1_000_000
+        );
+
+        // Switching to 0.5x mid-playback must remain monotonic (never jump backwards!).
+        clock.set_rate(0.5);
+        let immediately_after_switch = clock.current_pts();
+        assert!(immediately_after_switch >= after_2x);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let after_half = clock.current_pts();
+        assert!(after_half > immediately_after_switch);
+        assert!(
+            after_half.0 - immediately_after_switch.0 < 110_000,
+            "0.5x playback over 80ms should advance slowly, got {} us",
+            after_half.0 - immediately_after_switch.0
+        );
+    }
+
+    #[test]
+    fn test_build_atempo_filter_chains_valid_ranges() {
+        assert_eq!(build_atempo_filter(1.0), None);
+        assert_eq!(build_atempo_filter(0.5).as_deref(), Some("atempo=0.500"));
+        assert_eq!(build_atempo_filter(1.5).as_deref(), Some("atempo=1.500"));
+        assert_eq!(build_atempo_filter(2.0).as_deref(), Some("atempo=2.000"));
+        assert_eq!(
+            build_atempo_filter(0.25).as_deref(),
+            Some("atempo=0.5,atempo=0.500")
+        );
+        assert_eq!(
+            build_atempo_filter(4.0).as_deref(),
+            Some("atempo=2.0,atempo=2.000")
+        );
     }
 }

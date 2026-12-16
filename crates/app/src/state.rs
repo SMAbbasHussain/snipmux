@@ -9,7 +9,7 @@ use crate::widgets::timeline_canvas::{TimelineCanvas, TimelineEvent};
 use crate::widgets::track_panel;
 use crate::widgets::video_viewport::VideoViewport;
 use iced::keyboard::{self, Key, Modifiers, key::Named};
-use iced::widget::{button, canvas, column, container, row, rule, stack, text};
+use iced::widget::{button, canvas, column, container, row, rule, slider, stack, text};
 use iced::{Alignment, Color, Element, Event, Font, Length, Padding, Subscription, Task, window};
 use media_core::{
     CutList, CutMode, MediaInfo, PeakPyramid, ProbeSource, ProjectFile, SilenceConfig, SnapMode,
@@ -30,6 +30,7 @@ use tokio::sync::{mpsc, watch};
 
 const MIN_TIMELINE_VIEW_US: i64 = 500_000; // 0.5s max zoom-in
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(450);
+const PLAYBACK_RATES: &[f64] = &[0.5, 1.0, 1.5, 2.0];
 const WHISPER_LANGUAGES: &[&str] = &["en", "auto", "es", "fr", "de", "ja", "zh"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -60,6 +61,12 @@ pub enum Message {
     MediaProbed(u64, Result<MediaInfo, String>),
     Tick,
     TogglePlayPause,
+    ToggleMute,
+    SetVolume(f32),
+    SetPlaybackRate(f64),
+    CyclePlaybackRate,
+    ShuttleReverse,
+    ShuttleForward,
     Seek(TimestampUs),
     StepFrames(i64),
     StepKeyframe(i32),
@@ -177,6 +184,9 @@ pub struct AppState {
     status_message: Option<String>,
     cut_mode: CutMode,
     silence_cfg: SilenceConfig,
+    volume: f32,
+    muted: bool,
+    playback_rate: f64,
     sidebar_tab: SidebarTab,
     open_menu: Option<TopMenu>,
     shortcuts_open: bool,
@@ -241,6 +251,9 @@ impl AppState {
             status_message: None,
             cut_mode: CutMode::default(),
             silence_cfg: SilenceConfig::default(),
+            volume: 1.0,
+            muted: false,
+            playback_rate: 1.0,
             sidebar_tab: SidebarTab::Segments,
             open_menu: None,
             shortcuts_open: false,
@@ -568,11 +581,14 @@ impl AppState {
                 self.last_segment_click = None;
 
                 let clock = MasterClock::new();
-                let audio = if cfg!(test) {
+                clock.set_rate(self.playback_rate);
+                let mut audio = if cfg!(test) {
                     AudioPlayer::new_silent(clock.clone())
                 } else {
                     AudioPlayer::new(clock.clone())
                 };
+                audio.set_volume(self.volume);
+                audio.set_muted(self.muted);
 
                 let tools = self.tools.clone().expect("tools checked before probe");
                 let decoder = if info.primary_video_track().is_some() {
@@ -723,39 +739,95 @@ impl AppState {
             }
 
             Message::TogglePlayPause => {
-                let Some(tools) = self.tools.clone() else {
-                    return Task::none();
-                };
+                if self.session.as_ref().is_some_and(|s| s.playing) {
+                    self.pause_playback();
+                } else if let Some(start) = self.session.as_ref().map(|s| {
+                    if s.playhead >= s.info.duration {
+                        TimestampUs::ZERO
+                    } else {
+                        s.playhead
+                    }
+                }) {
+                    self.start_playback_from(start);
+                }
+                Task::none()
+            }
+
+            Message::ToggleMute => {
+                self.muted = !self.muted;
                 if let Some(ref mut sess) = self.session {
+                    sess.audio.set_muted(self.muted);
+                }
+                Task::none()
+            }
+
+            Message::SetVolume(vol) => {
+                self.volume = vol.clamp(0.0, 1.0);
+                if self.volume > 0.01 && self.muted {
+                    self.muted = false;
+                }
+                if let Some(ref mut sess) = self.session {
+                    sess.audio.set_volume(self.volume);
+                    sess.audio.set_muted(self.muted);
+                }
+                Task::none()
+            }
+
+            Message::SetPlaybackRate(rate) => {
+                self.apply_playback_rate(rate);
+                Task::none()
+            }
+
+            Message::CyclePlaybackRate => {
+                let idx = PLAYBACK_RATES
+                    .iter()
+                    .position(|&r| (r - self.playback_rate).abs() < 0.05)
+                    .unwrap_or(1);
+                let next = PLAYBACK_RATES[(idx + 1) % PLAYBACK_RATES.len()];
+                self.apply_playback_rate(next);
+                Task::none()
+            }
+
+            Message::ShuttleReverse => {
+                if let Some(ref sess) = self.session {
                     if sess.playing {
-                        sess.playhead = sess.audio.pause();
-                        if let Some(ref dec) = sess.decoder {
-                            dec.pause();
+                        if let Some(prev) = PLAYBACK_RATES
+                            .iter()
+                            .rev()
+                            .copied()
+                            .find(|&r| r < self.playback_rate - 0.05)
+                        {
+                            self.apply_playback_rate(prev);
+                        } else {
+                            let target =
+                                TimestampUs(sess.playhead.0.saturating_sub(1_000_000).max(0));
+                            self.seek_to(target);
                         }
-                        sess.playing = false;
-                        sess.awaiting_scrub_frame = false;
+                    } else {
+                        let target = TimestampUs(sess.playhead.0.saturating_sub(500_000).max(0));
+                        self.seek_to(target);
+                    }
+                }
+                Task::none()
+            }
+
+            Message::ShuttleForward => {
+                if let Some(ref sess) = self.session {
+                    if sess.playing {
+                        if let Some(next) = PLAYBACK_RATES
+                            .iter()
+                            .copied()
+                            .find(|&r| r > self.playback_rate + 0.05)
+                        {
+                            self.apply_playback_rate(next);
+                        }
                     } else {
                         let start = if sess.playhead >= sess.info.duration {
                             TimestampUs::ZERO
                         } else {
                             sess.playhead
                         };
-                        let has_video = sess.decoder.is_some();
-                        let aud_idx = sess.info.primary_audio_track().map(|a| a.index);
-                        let has_audio = aud_idx.is_some() && sess.audio.has_output_stream();
-                        let epoch = sess.clock.arm_playback(start, has_video, has_audio);
-                        sess.audio.play_from_epoch(
-                            tools,
-                            sess.info.path.clone(),
-                            aud_idx,
-                            start,
-                            epoch,
-                        );
-                        if let Some(ref dec) = sess.decoder {
-                            dec.start_playback_epoch(start, epoch);
-                        }
-                        sess.playing = true;
-                        sess.awaiting_scrub_frame = false;
+                        self.start_playback_from(start);
                     }
                 }
                 Task::none()
@@ -1614,6 +1686,8 @@ impl AppState {
                     MenuCommand::SetCutMode(mode) => self.update(Message::SetCutMode(mode)),
                     MenuCommand::CycleCutMode => self.update(Message::CycleCutMode),
                     MenuCommand::TogglePlayPause => self.update(Message::TogglePlayPause),
+                    MenuCommand::ToggleMute => self.update(Message::ToggleMute),
+                    MenuCommand::SetPlaybackRate(r) => self.update(Message::SetPlaybackRate(r)),
                     MenuCommand::StepFrame(d) => self.update(Message::StepFrames(d)),
                     MenuCommand::StepKeyframe(d) => self.update(Message::StepKeyframe(d)),
                     MenuCommand::JumpToStart => self.update(Message::Seek(TimestampUs::ZERO)),
@@ -2334,12 +2408,65 @@ impl AppState {
                 "o" if !ctrl => self.update(Message::SetOutAtPlayhead),
                 "s" if !ctrl => self.update(Message::Segment(SegmentAction::SplitAtPlayhead)),
                 "m" if !ctrl => self.update(Message::CycleCutMode),
+                "j" if !ctrl => self.update(Message::ShuttleReverse),
+                "k" if !ctrl => self.update(Message::TogglePlayPause),
+                "l" if !ctrl => self.update(Message::ShuttleForward),
                 "=" | "+" => self.update(Message::ZoomBy(0.75)),
                 "-" => self.update(Message::ZoomBy(1.33)),
                 "0" => self.update(Message::ZoomFit),
                 _ => Task::none(),
             },
             _ => Task::none(),
+        }
+    }
+
+    fn pause_playback(&mut self) {
+        if let Some(ref mut sess) = self.session
+            && sess.playing
+        {
+            sess.playhead = sess.audio.pause();
+            if let Some(ref dec) = sess.decoder {
+                dec.pause();
+            }
+            sess.playing = false;
+            sess.awaiting_scrub_frame = false;
+        }
+    }
+
+    fn start_playback_from(&mut self, start: TimestampUs) {
+        let Some(tools) = self.tools.clone() else {
+            return;
+        };
+        if let Some(ref mut sess) = self.session {
+            let clamped = start.clamp(TimestampUs::ZERO, sess.info.duration.max(TimestampUs::ZERO));
+            sess.clock.set_rate(self.playback_rate);
+            sess.audio.set_volume(self.volume);
+            sess.audio.set_muted(self.muted);
+            let has_video = sess.decoder.is_some();
+            let aud_idx = sess.info.primary_audio_track().map(|a| a.index);
+            let has_audio = aud_idx.is_some() && sess.audio.has_output_stream();
+            let epoch = sess.clock.arm_playback(clamped, has_video, has_audio);
+            sess.audio
+                .play_from_epoch(tools, sess.info.path.clone(), aud_idx, clamped, epoch);
+            if let Some(ref dec) = sess.decoder {
+                dec.start_playback_epoch(clamped, epoch);
+            }
+            sess.playing = true;
+            sess.awaiting_scrub_frame = false;
+        }
+    }
+
+    fn apply_playback_rate(&mut self, rate: f64) {
+        let clamped = rate.clamp(0.25, 4.0);
+        self.playback_rate = clamped;
+        let was_playing = self.session.as_ref().is_some_and(|s| s.playing);
+        if was_playing {
+            self.pause_playback();
+            if let Some(pos) = self.session.as_ref().map(|s| s.playhead) {
+                self.start_playback_from(pos);
+            }
+        } else if let Some(ref sess) = self.session {
+            sess.clock.set_rate(clamped);
         }
     }
 
@@ -2517,6 +2644,8 @@ impl AppState {
                 can_undo,
                 can_redo,
                 playing: self.session.as_ref().is_some_and(|s| s.playing),
+                muted: self.muted,
+                playback_rate: self.playback_rate,
                 cut_mode: self.cut_mode,
                 sidebar_tab: self.sidebar_tab,
                 open_menu: self.open_menu,
@@ -3264,7 +3393,63 @@ impl AppState {
         .padding(2)
         .style(theme::segmented_track);
 
+        let speed_label = if (self.playback_rate - 1.0).abs() < 0.05 {
+            "1×".to_string()
+        } else if (self.playback_rate - 2.0).abs() < 0.05 {
+            "2×".to_string()
+        } else {
+            format!("{:.1}×", self.playback_rate)
+        };
+        let speed_active = (self.playback_rate - 1.0).abs() >= 0.05;
+        let speed_btn = hint::tip_top(
+            button(text(speed_label).size(10.5).font(theme::FONT_MONO_SEMIBOLD))
+                .padding([4, 7])
+                .style(theme::tonal_toggle(speed_active))
+                .on_press(Message::CyclePlaybackRate),
+            "Playback Speed",
+            "Click to cycle preview speed (0.5×, 1×, 1.5×, 2×), or use J / K / L shuttle keys.",
+            Some("J / L"),
+        );
+
+        let effective_vol = if self.muted { 0.0 } else { self.volume };
+        let mute_btn = hint::tip_top(
+            button(icons::icon(
+                if self.muted || self.volume <= 0.01 {
+                    icons::VOLUME_MUTE
+                } else {
+                    icons::VOLUME_HIGH
+                },
+                13.5,
+                if self.muted {
+                    theme::ACCENT_RAZOR
+                } else {
+                    theme::TEXT_SECONDARY
+                },
+            ))
+            .padding([4, 5])
+            .style(theme::ghost_button)
+            .on_press(Message::ToggleMute),
+            "Mute / Unmute Audio",
+            "Toggle preview audio output without affecting exported audio streams.",
+            None,
+        );
+
+        let vol_slider = hint::tip_top(
+            slider(0.0..=1.0, effective_vol, Message::SetVolume)
+                .step(0.05_f32)
+                .width(Length::Fixed(54.0))
+                .style(theme::studio_slider),
+            "Preview Volume",
+            "Adjust monitoring playback volume (does not alter exported lossless audio).",
+            None,
+        );
+
+        let audio_speed_cluster = row![speed_btn, mute_btn, vol_slider]
+            .spacing(4)
+            .align_y(Alignment::Center);
+
         let deck_sep = container(rule::vertical(1).style(theme::inset_rule)).height(18);
+        let deck_sep_r = container(rule::vertical(1).style(theme::inset_rule)).height(18);
         let transport = container(
             row![
                 tc_zone,
@@ -3273,6 +3458,8 @@ impl AppState {
                 deck_sep,
                 edit_cluster,
                 container(text("")).width(Length::Fill),
+                audio_speed_cluster,
+                deck_sep_r,
                 zoom_cluster,
             ]
             .spacing(6)
@@ -4037,5 +4224,47 @@ mod tests {
         // File -> Close Current Media clears the active session cleanly back to Welcome screen.
         let _ = app.update(Message::MenuExec(MenuCommand::CloseMedia));
         assert!(app.session.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_app_state_volume_mute_speed_and_jkl_shuttle() {
+        let (mut app, _) = AppState::boot(None);
+        let _ = app.update(Message::MediaProbed(0, Ok(sample_media_info())));
+
+        // Volume & mute toggle
+        let _ = app.update(Message::SetVolume(0.45));
+        assert!((app.volume - 0.45).abs() < 0.001);
+        assert!(!app.muted);
+        let _ = app.update(Message::ToggleMute);
+        assert!(app.muted);
+        let _ = app.update(Message::SetVolume(0.7));
+        assert!(!app.muted, "raising volume should unmute automatically");
+
+        // Cycle playback speed: 1.0 -> 1.5 -> 2.0 -> 0.5 -> 1.0
+        assert!((app.playback_rate - 1.0).abs() < 0.001);
+        let _ = app.update(Message::CyclePlaybackRate);
+        assert!((app.playback_rate - 1.5).abs() < 0.001);
+        assert!((app.session.as_ref().unwrap().clock.rate() - 1.5).abs() < 0.001);
+        let _ = app.update(Message::SetPlaybackRate(1.0));
+        assert!((app.playback_rate - 1.0).abs() < 0.001);
+
+        // J / K / L shuttle shortcuts:
+        // L starts playback -> L steps up to 1.5x -> J steps back down to 1.0x -> K pauses!
+        let _ = app.handle_shortcut(Key::Character("l".into()), Modifiers::empty());
+        assert!(app.session.as_ref().unwrap().playing);
+        let _ = app.handle_shortcut(Key::Character("l".into()), Modifiers::empty());
+        assert!((app.playback_rate - 1.5).abs() < 0.001);
+        let _ = app.handle_shortcut(Key::Character("j".into()), Modifiers::empty());
+        assert!((app.playback_rate - 1.0).abs() < 0.001);
+        let _ = app.handle_shortcut(Key::Character("k".into()), Modifiers::empty());
+        assert!(!app.session.as_ref().unwrap().playing);
+
+        // Pressing J while paused steps backward by 500ms.
+        let _ = app.update(Message::Seek(TimestampUs::from_millis(3_000)));
+        let _ = app.handle_shortcut(Key::Character("j".into()), Modifiers::empty());
+        assert_eq!(
+            app.session.as_ref().unwrap().playhead,
+            TimestampUs::from_millis(2_500)
+        );
     }
 }

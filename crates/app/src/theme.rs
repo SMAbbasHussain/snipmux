@@ -1,4 +1,6 @@
-use iced::widget::{button, checkbox, container, progress_bar, rule, scrollable, text_input};
+use iced::widget::{
+    button, checkbox, container, progress_bar, rule, scrollable, slider, text_input,
+};
 use iced::{Background, Border, Color, Font, Shadow, Theme, Vector, font};
 
 // ============================================================================
@@ -702,6 +704,33 @@ pub fn studio_progress_bar(_theme: &Theme) -> progress_bar::Style {
             color: BORDER_HAIRLINE,
             width: 1.0,
             radius: 4.0.into(),
+        },
+    }
+}
+
+/// Precision darkroom slider (used for transport audio volume).
+pub fn studio_slider(_theme: &Theme, status: slider::Status) -> slider::Style {
+    let handle_bg = match status {
+        slider::Status::Hovered | slider::Status::Dragged => ACCENT_TEAL_BRIGHT,
+        slider::Status::Active => TEXT_PRIMARY,
+    };
+    slider::Style {
+        rail: slider::Rail {
+            backgrounds: (
+                Background::Color(ACCENT_TEAL),
+                Background::Color(SURFACE_CONTROL),
+            ),
+            width: 3.5,
+            border: Border {
+                radius: 2.0.into(),
+                ..Default::default()
+            },
+        },
+        handle: slider::Handle {
+            shape: slider::HandleShape::Circle { radius: 5.5 },
+            background: Background::Color(handle_bg),
+            border_width: 1.0,
+            border_color: SURFACE_VOID,
         },
     }
 }
