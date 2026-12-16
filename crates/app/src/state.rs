@@ -1,6 +1,8 @@
 use crate::icons;
 use crate::theme;
 use crate::widgets::export_modal::{self, ExportModalAction, ExportPhase};
+use crate::widgets::hint;
+use crate::widgets::menu_bar::{self, MenuCommand, MenuContext, TopMenu};
 use crate::widgets::segment_list::{self, SegmentAction};
 use crate::widgets::subtitle_panel::{self, SubtitleAction, TranscribePhase};
 use crate::widgets::timeline_canvas::{TimelineCanvas, TimelineEvent};
@@ -83,6 +85,13 @@ pub enum Message {
     ExportModal(ExportModalAction),
     ExportDestinationPicked(ExportSnapshot, Option<PathBuf>),
     ExportFinished(u64, Result<Vec<PathBuf>, String>),
+    MenuToggle(TopMenu),
+    MenuHover(TopMenu),
+    MenuClose,
+    MenuExec(MenuCommand),
+    CloseMedia,
+    OpenShortcutsModal,
+    CloseShortcutsModal,
     GlobalEvent(Event),
 }
 
@@ -169,6 +178,8 @@ pub struct AppState {
     cut_mode: CutMode,
     silence_cfg: SilenceConfig,
     sidebar_tab: SidebarTab,
+    open_menu: Option<TopMenu>,
+    shortcuts_open: bool,
     renaming_segment: Option<(u64, String)>,
     last_segment_click: Option<(u64, Instant)>,
     editing_cue: Option<(u64, String)>,
@@ -231,6 +242,8 @@ impl AppState {
             cut_mode: CutMode::default(),
             silence_cfg: SilenceConfig::default(),
             sidebar_tab: SidebarTab::Segments,
+            open_menu: None,
+            shortcuts_open: false,
             renaming_segment: None,
             last_segment_click: None,
             editing_cue: None,
@@ -555,7 +568,11 @@ impl AppState {
                 self.last_segment_click = None;
 
                 let clock = MasterClock::new();
-                let audio = AudioPlayer::new(clock.clone());
+                let audio = if cfg!(test) {
+                    AudioPlayer::new_silent(clock.clone())
+                } else {
+                    AudioPlayer::new(clock.clone())
+                };
 
                 let tools = self.tools.clone().expect("tools checked before probe");
                 let decoder = if info.primary_video_track().is_some() {
@@ -1336,6 +1353,8 @@ impl AppState {
             }
 
             Message::OpenExportModal => {
+                self.open_menu = None;
+                self.shortcuts_open = false;
                 if self.session.is_some() {
                     if let Some(ref mut sess) = self.session {
                         if sess.playing {
@@ -1541,6 +1560,144 @@ impl AppState {
                 Task::none()
             }
 
+            Message::MenuToggle(menu) => {
+                if self.open_menu == Some(menu) {
+                    self.open_menu = None;
+                } else {
+                    self.open_menu = Some(menu);
+                }
+                Task::none()
+            }
+
+            Message::MenuHover(menu) => {
+                if self.open_menu.is_some() {
+                    self.open_menu = Some(menu);
+                }
+                Task::none()
+            }
+
+            Message::MenuClose => {
+                self.open_menu = None;
+                Task::none()
+            }
+
+            Message::MenuExec(cmd) => {
+                self.open_menu = None;
+                match cmd {
+                    MenuCommand::OpenMedia => self.update(Message::OpenFileDialog),
+                    MenuCommand::LoadProject => self.update(Message::LoadProjectDialog),
+                    MenuCommand::SaveProject => self.update(Message::SaveProjectDialog),
+                    MenuCommand::Export => self.update(Message::OpenExportModal),
+                    MenuCommand::CloseMedia => self.update(Message::CloseMedia),
+                    MenuCommand::Undo => self.update(Message::Undo),
+                    MenuCommand::Redo => self.update(Message::Redo),
+                    MenuCommand::SetIn => self.update(Message::SetInAtPlayhead),
+                    MenuCommand::SetOut => self.update(Message::SetOutAtPlayhead),
+                    MenuCommand::SplitAtPlayhead => {
+                        self.update(Message::Segment(SegmentAction::SplitAtPlayhead))
+                    }
+                    MenuCommand::AddClipAtPlayhead => {
+                        self.update(Message::Segment(SegmentAction::AddAtPlayhead))
+                    }
+                    MenuCommand::InvertClips => {
+                        self.update(Message::Segment(SegmentAction::InvertAll))
+                    }
+                    MenuCommand::AutoCutSilences => {
+                        self.update(Message::Segment(SegmentAction::AutoSplitSilence))
+                    }
+                    MenuCommand::LoadChapters => {
+                        self.update(Message::Segment(SegmentAction::LoadChapters))
+                    }
+                    MenuCommand::ResetClips => {
+                        self.update(Message::Segment(SegmentAction::ResetAll))
+                    }
+                    MenuCommand::SetCutMode(mode) => self.update(Message::SetCutMode(mode)),
+                    MenuCommand::CycleCutMode => self.update(Message::CycleCutMode),
+                    MenuCommand::TogglePlayPause => self.update(Message::TogglePlayPause),
+                    MenuCommand::StepFrame(d) => self.update(Message::StepFrames(d)),
+                    MenuCommand::StepKeyframe(d) => self.update(Message::StepKeyframe(d)),
+                    MenuCommand::JumpToStart => self.update(Message::Seek(TimestampUs::ZERO)),
+                    MenuCommand::JumpToEnd => {
+                        if let Some(dur) = self.session.as_ref().map(|s| s.info.duration) {
+                            self.update(Message::Seek(dur))
+                        } else {
+                            Task::none()
+                        }
+                    }
+                    MenuCommand::ImportSubtitles => {
+                        self.update(Message::Subtitle(SubtitleAction::ImportFileDialog))
+                    }
+                    MenuCommand::AddSubtitleCue => {
+                        self.sidebar_tab = SidebarTab::Subtitles;
+                        self.update(Message::Subtitle(SubtitleAction::AddCueAtPlayhead))
+                    }
+                    MenuCommand::ExtractEmbeddedSubtitles(idx) => {
+                        self.sidebar_tab = SidebarTab::Subtitles;
+                        self.update(Message::Subtitle(SubtitleAction::ExtractEmbedded(idx)))
+                    }
+                    MenuCommand::FixSubtitleOverlaps => {
+                        self.update(Message::Subtitle(SubtitleAction::FixOverlaps))
+                    }
+                    MenuCommand::JumpToNextSubtitleIssue => {
+                        self.sidebar_tab = SidebarTab::Subtitles;
+                        self.update(Message::Subtitle(SubtitleAction::JumpToNextIssue))
+                    }
+                    MenuCommand::ExportSubtitles(fmt) => {
+                        self.update(Message::Subtitle(SubtitleAction::ExportSidecarDialog(fmt)))
+                    }
+                    MenuCommand::ClearSubtitles => {
+                        self.update(Message::Subtitle(SubtitleAction::ClearTrack))
+                    }
+                    MenuCommand::ZoomIn => self.update(Message::ZoomBy(0.75)),
+                    MenuCommand::ZoomOut => self.update(Message::ZoomBy(1.33)),
+                    MenuCommand::ZoomFit => self.update(Message::ZoomFit),
+                    MenuCommand::SelectSidebarTab(tab) => {
+                        self.update(Message::SelectSidebarTab(tab))
+                    }
+                    MenuCommand::OpenShortcutsModal => self.update(Message::OpenShortcutsModal),
+                }
+            }
+
+            Message::CloseMedia => {
+                self.open_menu = None;
+                self.open_seq = self.open_seq.saturating_add(1);
+                self.session_id = self.session_id.saturating_add(1);
+                self.loading_path = None;
+                self.pending_project = None;
+                self.renaming_segment = None;
+                self.last_segment_click = None;
+                self.editing_cue = None;
+                self.export_open = false;
+                self.export_dialog_open = false;
+                self.export_job_id = self.export_job_id.saturating_add(1);
+                if let Some(tx) = self.export_cancel_tx.take() {
+                    let _ = tx.send(true);
+                }
+                self.export_progress_rx = None;
+                self.export_phase = ExportPhase::Ready;
+                self.transcribe_job_id = self.transcribe_job_id.saturating_add(1);
+                if let Some(tx) = self.transcribe_cancel_tx.take() {
+                    let _ = tx.send(true);
+                }
+                self.transcribe_progress_rx = None;
+                self.transcribe_phase = TranscribePhase::Idle;
+                self.extract_sub_job_id = self.extract_sub_job_id.saturating_add(1);
+                self.session = None;
+                self.status_message = Some("Closed media — drop or open a new file.".into());
+                Task::none()
+            }
+
+            Message::OpenShortcutsModal => {
+                self.open_menu = None;
+                self.shortcuts_open = true;
+                Task::none()
+            }
+
+            Message::CloseShortcutsModal => {
+                self.shortcuts_open = false;
+                Task::none()
+            }
+
             Message::GlobalEvent(ev) => match ev {
                 Event::Window(window::Event::FileDropped(path)) => {
                     if self.export_open
@@ -1594,6 +1751,8 @@ impl AppState {
         self.status_message = Some(format!("Indexing {}...", path.display()));
         self.export_open = false;
         self.export_dialog_open = false;
+        self.open_menu = None;
+        self.shortcuts_open = false;
         self.renaming_segment = None;
         self.last_segment_click = None;
         self.editing_cue = None;
@@ -2104,11 +2263,27 @@ impl AppState {
         if modifiers.alt() {
             return Task::none();
         }
+        if self.open_menu.is_some() {
+            if key == Key::Named(Named::Escape) {
+                self.open_menu = None;
+                return Task::none();
+            }
+            self.open_menu = None;
+        }
+        if self.shortcuts_open {
+            if key == Key::Named(Named::Escape) || key == Key::Named(Named::F1) {
+                self.shortcuts_open = false;
+            }
+            return Task::none();
+        }
         if self.export_open {
             if key == Key::Named(Named::Escape) {
                 return self.update(Message::ExportModal(ExportModalAction::Close));
             }
             return Task::none();
+        }
+        if key == Key::Named(Named::F1) {
+            return self.update(Message::OpenShortcutsModal);
         }
 
         // Never hijack typing inside inline text fields!
@@ -2275,7 +2450,26 @@ impl AppState {
         }
     }
 
+    fn undo_redo_availability(&self) -> (bool, bool) {
+        let is_sub_undo = self.sidebar_tab == SidebarTab::Subtitles
+            && self.session.as_ref().is_some_and(|s| s.subtitles.is_some());
+        match self.session.as_ref() {
+            Some(s) if is_sub_undo => {
+                let sub = s.subtitles.as_ref().expect("checked is_some");
+                (sub.can_undo(), sub.can_redo())
+            }
+            Some(s) => (s.cut_list.can_undo(), s.cut_list.can_redo()),
+            None => (false, false),
+        }
+    }
+
     pub fn view(&self) -> Element<'_, Message> {
+        let top_menu = menu_bar::view_bar(
+            self.open_menu,
+            Message::MenuToggle,
+            Message::MenuHover,
+            Message::OpenShortcutsModal,
+        );
         let top_bar = self.view_top_bar();
         let main_content: Element<'_, Message> = match &self.session {
             None => self.view_welcome_screen(),
@@ -2285,6 +2479,8 @@ impl AppState {
 
         let base = container(
             column![
+                top_menu,
+                rule::horizontal(1).style(theme::hairline_rule),
                 top_bar,
                 rule::horizontal(1).style(theme::hairline_rule),
                 main_content,
@@ -2296,6 +2492,45 @@ impl AppState {
         .width(Length::Fill)
         .height(Length::Fill)
         .style(theme::app_shell);
+
+        let mut layers: Vec<Element<'_, Message>> = vec![base.into()];
+
+        if self.open_menu.is_some() {
+            let (can_undo, can_redo) = self.undo_redo_availability();
+            let menu_ctx = MenuContext {
+                has_session: self.session.is_some(),
+                has_video: self
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.info.primary_video_track().is_some()),
+                has_waveform: self
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.latest_waveform.is_some()),
+                chapter_count: self.session.as_ref().map_or(0, |s| s.info.chapters.len()),
+                has_subtitles: self
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.subtitles.as_ref().is_some_and(|t| !t.is_empty())),
+                embedded_sub_stream: self.session.as_ref().and_then(|s| s.text_subtitle_stream()),
+                subtitle_issue_count: self.session.as_ref().map_or(0, |s| s.subtitle_issues.len()),
+                can_undo,
+                can_redo,
+                playing: self.session.as_ref().is_some_and(|s| s.playing),
+                cut_mode: self.cut_mode,
+                sidebar_tab: self.sidebar_tab,
+                open_menu: self.open_menu,
+            };
+            if let Some(dropdown) =
+                menu_bar::view_dropdown_overlay(menu_ctx, Message::MenuExec, Message::MenuClose)
+            {
+                layers.push(dropdown);
+            }
+        }
+
+        if self.shortcuts_open {
+            layers.push(menu_bar::view_shortcuts_modal(Message::CloseShortcutsModal));
+        }
 
         if self.export_open
             && let Some(ref sess) = self.session
@@ -2326,9 +2561,13 @@ impl AppState {
                 &self.export_phase,
                 Message::ExportModal,
             );
-            stack![base, modal].into()
+            layers.push(modal);
+        }
+
+        if layers.len() == 1 {
+            layers.pop().expect("at least base layer")
         } else {
-            base.into()
+            stack(layers).into()
         }
     }
 
@@ -2424,51 +2663,86 @@ impl AppState {
         .spacing(8)
         .align_y(Alignment::Center);
 
-        let open_btn = button(
-            row![
-                icons::icon(icons::FOLDER_OPEN, 13.5, theme::TEXT_SECONDARY),
-                text("Open").size(12).font(theme::FONT_UI_MEDIUM),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        )
-        .padding([5, 9])
-        .style(theme::ghost_button)
-        .on_press(Message::OpenFileDialog);
+        let open_btn = hint::tip_bottom(
+            button(
+                row![
+                    icons::icon(icons::FOLDER_OPEN, 13.5, theme::TEXT_SECONDARY),
+                    text("Open").size(12).font(theme::FONT_UI_MEDIUM),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([5, 9])
+            .style(theme::ghost_button)
+            .on_press(Message::OpenFileDialog),
+            "Open Media File",
+            "Open a video or audio file (MP4, MKV, MOV, WebM, TS, MP3, WAV, FLAC).",
+            Some("Ctrl+O"),
+        );
 
         let save_color = if self.session.is_some() {
             theme::TEXT_SECONDARY
         } else {
             theme::TEXT_DISABLED
         };
-        let proj_save_btn = button(
-            row![
-                icons::icon(icons::SAVE, 13.0, save_color),
-                text("Save").size(12).font(theme::FONT_UI_MEDIUM),
-            ]
-            .spacing(5)
-            .align_y(Alignment::Center),
-        )
-        .padding([5, 9])
-        .style(theme::ghost_button)
-        .on_press_maybe(self.session.is_some().then_some(Message::SaveProjectDialog));
-
-        let proj_load_btn = button(text("Load").size(12).font(theme::FONT_UI_MEDIUM))
-            .padding([5, 8])
+        let proj_save_btn = hint::tip_bottom(
+            button(
+                row![
+                    icons::icon(icons::SAVE, 13.0, save_color),
+                    text("Save").size(12).font(theme::FONT_UI_MEDIUM),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+            )
+            .padding([5, 9])
             .style(theme::ghost_button)
-            .on_press(Message::LoadProjectDialog);
+            .on_press_maybe(self.session.is_some().then_some(Message::SaveProjectDialog)),
+            "Save Project",
+            "Save your clips, cut mode, stream selection, and subtitles to a .snipmux.json file.",
+            Some("Ctrl+S"),
+        );
+
+        let proj_load_btn = hint::tip_bottom(
+            button(text("Load").size(12).font(theme::FONT_UI_MEDIUM))
+                .padding([5, 8])
+                .style(theme::ghost_button)
+                .on_press(Message::LoadProjectDialog),
+            "Load Project",
+            "Restore a previously saved .snipmux.json editing session.",
+            Some("Ctrl+Shift+O"),
+        );
 
         // Direct 4-way segmented cut-mode control (one click to switch between Keyframe Snap & Smart Cut).
-        let mode_options: &[(&str, CutMode)] = &[
-            ("Prev KF", CutMode::KeyframeSnap(SnapMode::PreviousKeyframe)),
-            ("Nearest", CutMode::KeyframeSnap(SnapMode::NearestKeyframe)),
-            ("Exact", CutMode::KeyframeSnap(SnapMode::Exact)),
-            ("Smart Cut", CutMode::SmartCut),
+        let mode_options: &[(&str, CutMode, &str, &str)] = &[
+            (
+                "Prev KF",
+                CutMode::KeyframeSnap(SnapMode::PreviousKeyframe),
+                "Previous Keyframe Snap (Lossless)",
+                "Instant zero-reencode cut snapped back to the previous IDR keyframe so playback starts cleanly.",
+            ),
+            (
+                "Nearest",
+                CutMode::KeyframeSnap(SnapMode::NearestKeyframe),
+                "Nearest Keyframe Snap (Lossless)",
+                "Instant zero-reencode cut snapped to the closest IDR keyframe to each clip start.",
+            ),
+            (
+                "Exact",
+                CutMode::KeyframeSnap(SnapMode::Exact),
+                "Exact Stream Copy",
+                "Cuts at the exact timestamp without re-encoding (may freeze briefly until the next keyframe).",
+            ),
+            (
+                "Smart Cut",
+                CutMode::SmartCut,
+                "Smart Cut (Frame-Accurate)",
+                "Re-encodes only the tiny leading partial GOP for exact cuts and stream-copies the rest losslessly.",
+            ),
         ];
         let mut mode_row = row![].spacing(2).align_y(Alignment::Center);
-        for &(label, mode) in mode_options {
+        for &(label, mode, tip_title, tip_desc) in mode_options {
             let active = self.cut_mode == mode;
-            mode_row = mode_row.push(
+            mode_row = mode_row.push(hint::tip_bottom(
                 button(text(label).size(11.5).font(if active {
                     theme::FONT_UI_SEMIBOLD
                 } else {
@@ -2483,63 +2757,72 @@ impl AppState {
                     }
                 })
                 .on_press(Message::SetCutMode(mode)),
-            );
+                tip_title,
+                tip_desc,
+                Some("M"),
+            ));
         }
         let mode_switcher = container(mode_row).padding(2).style(theme::segmented_track);
 
-        let is_sub_undo = self.sidebar_tab == SidebarTab::Subtitles
-            && self.session.as_ref().is_some_and(|s| s.subtitles.is_some());
-        let (can_undo, can_redo) = match self.session.as_ref() {
-            Some(s) if is_sub_undo => {
-                let sub = s.subtitles.as_ref().expect("checked is_some");
-                (sub.can_undo(), sub.can_redo())
-            }
-            Some(s) => (s.cut_list.can_undo(), s.cut_list.can_redo()),
-            None => (false, false),
-        };
+        let (can_undo, can_redo) = self.undo_redo_availability();
 
-        let undo_btn = button(icons::icon(
-            icons::UNDO,
-            14.0,
-            if can_undo {
-                theme::TEXT_SECONDARY
-            } else {
-                theme::TEXT_DISABLED
-            },
-        ))
-        .padding([6, 7])
-        .style(theme::ghost_button)
-        .on_press_maybe(can_undo.then_some(Message::Undo));
+        let undo_btn = hint::tip_bottom(
+            button(icons::icon(
+                icons::UNDO,
+                14.0,
+                if can_undo {
+                    theme::TEXT_SECONDARY
+                } else {
+                    theme::TEXT_DISABLED
+                },
+            ))
+            .padding([6, 7])
+            .style(theme::ghost_button)
+            .on_press_maybe(can_undo.then_some(Message::Undo)),
+            "Undo",
+            "Revert the last clip or subtitle edit.",
+            Some("Ctrl+Z"),
+        );
 
-        let redo_btn = button(icons::icon(
-            icons::REDO,
-            14.0,
-            if can_redo {
-                theme::TEXT_SECONDARY
-            } else {
-                theme::TEXT_DISABLED
-            },
-        ))
-        .padding([6, 7])
-        .style(theme::ghost_button)
-        .on_press_maybe(can_redo.then_some(Message::Redo));
+        let redo_btn = hint::tip_bottom(
+            button(icons::icon(
+                icons::REDO,
+                14.0,
+                if can_redo {
+                    theme::TEXT_SECONDARY
+                } else {
+                    theme::TEXT_DISABLED
+                },
+            ))
+            .padding([6, 7])
+            .style(theme::ghost_button)
+            .on_press_maybe(can_redo.then_some(Message::Redo)),
+            "Redo",
+            "Re-apply the last undone edit.",
+            Some("Ctrl+Y"),
+        );
 
         let export_icon_color = if self.session.is_some() {
             theme::TEXT_ON_ACCENT
         } else {
             theme::TEXT_MUTED
         };
-        let export_btn = button(
-            row![
-                icons::icon(icons::EXPORT, 13.5, export_icon_color),
-                text("Export").size(12).font(theme::FONT_UI_SEMIBOLD),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        )
-        .padding([6, 14])
-        .style(theme::primary_button)
-        .on_press_maybe(self.session.is_some().then_some(Message::OpenExportModal));
+        let export_btn = hint::tip_bottom(
+            button(
+                row![
+                    icons::icon(icons::EXPORT, 13.5, export_icon_color),
+                    text("Export").size(12).font(theme::FONT_UI_SEMIBOLD),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([6, 14])
+            .style(theme::primary_button)
+            .on_press_maybe(self.session.is_some().then_some(Message::OpenExportModal)),
+            "Export Media",
+            "Export kept clips losslessly (or Smart Cut) with container, stream, and subtitle options.",
+            Some("Ctrl+E"),
+        );
 
         let vsep_a = container(rule::vertical(1).style(theme::inset_rule)).height(20);
         let vsep_b = container(rule::vertical(1).style(theme::inset_rule)).height(20);
@@ -2799,124 +3082,181 @@ impl AppState {
                 media_core::timeline::KEYFRAME_MATCH_TOLERANCE_US,
             );
             let kf_badge = if is_on_kf {
-                container(text("KF").size(9).font(theme::FONT_MONO_SEMIBOLD))
-                    .padding([1, 4])
-                    .style(theme::micro_badge(theme::ACCENT_AMBER))
+                hint::tip_top(
+                    container(text("KF").size(9).font(theme::FONT_MONO_SEMIBOLD))
+                        .padding([1, 4])
+                        .style(theme::micro_badge(theme::ACCENT_AMBER)),
+                    "On IDR Keyframe",
+                    "The playhead is on a keyframe — safe for instant, zero-reencode lossless cuts.",
+                    None,
+                )
             } else {
-                container(text("INT").size(9).font(Font::MONOSPACE))
-                    .padding([1, 4])
-                    .style(theme::micro_badge(theme::TEXT_MUTED))
+                hint::tip_top(
+                    container(text("INT").size(9).font(Font::MONOSPACE))
+                        .padding([1, 4])
+                        .style(theme::micro_badge(theme::TEXT_MUTED)),
+                    "Inter-Frame (Between Keyframes)",
+                    "Use Prev KF snap for instant lossless cuts, or Smart Cut for exact frame-accurate cuts.",
+                    None,
+                )
             };
             tc_zone = tc_zone.push(kf_badge);
         }
 
-        let play_btn = button(
-            row![
-                icons::icon(
-                    if sess.playing {
-                        icons::PAUSE
-                    } else {
-                        icons::PLAY
-                    },
-                    12.0,
-                    theme::TEXT_ON_ACCENT,
-                ),
-                text(if sess.playing { "Pause" } else { "Play" })
-                    .size(11.5)
-                    .font(theme::FONT_UI_SEMIBOLD),
-            ]
-            .spacing(4)
-            .align_y(Alignment::Center),
-        )
-        .padding([5, 10])
-        .style(theme::primary_button)
-        .on_press(Message::TogglePlayPause);
+        let play_btn = hint::tip_top(
+            button(
+                row![
+                    icons::icon(
+                        if sess.playing {
+                            icons::PAUSE
+                        } else {
+                            icons::PLAY
+                        },
+                        12.0,
+                        theme::TEXT_ON_ACCENT,
+                    ),
+                    text(if sess.playing { "Pause" } else { "Play" })
+                        .size(11.5)
+                        .font(theme::FONT_UI_SEMIBOLD),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .padding([5, 10])
+            .style(theme::primary_button)
+            .on_press(Message::TogglePlayPause),
+            "Play / Pause",
+            "Start or pause synchronized video and audio playback from the playhead.",
+            Some("Space"),
+        );
 
         let mut playback_cluster = row![].spacing(1).align_y(Alignment::Center);
         if has_video {
             playback_cluster = playback_cluster
-                .push(
+                .push(hint::tip_top(
                     button(icons::icon(icons::PREV_KF, 13.0, theme::TEXT_SECONDARY))
                         .padding([5, 5])
                         .style(theme::ghost_button)
                         .on_press(Message::StepKeyframe(-1)),
-                )
-                .push(
+                    "Previous Keyframe",
+                    "Jump backward to the previous IDR keyframe.",
+                    Some("Shift+←"),
+                ))
+                .push(hint::tip_top(
                     button(icons::icon(icons::STEP_BACK, 13.5, theme::TEXT_SECONDARY))
                         .padding([5, 4])
                         .style(theme::ghost_button)
                         .on_press(Message::StepFrames(-1)),
-                );
+                    "Step Back 1 Frame",
+                    "Move the playhead backward by one video frame.",
+                    Some("←"),
+                ));
         }
         playback_cluster = playback_cluster.push(play_btn);
         if has_video {
             playback_cluster = playback_cluster
-                .push(
+                .push(hint::tip_top(
                     button(icons::icon(icons::STEP_FWD, 13.5, theme::TEXT_SECONDARY))
                         .padding([5, 4])
                         .style(theme::ghost_button)
                         .on_press(Message::StepFrames(1)),
-                )
-                .push(
+                    "Step Forward 1 Frame",
+                    "Move the playhead forward by one video frame.",
+                    Some("→"),
+                ))
+                .push(hint::tip_top(
                     button(icons::icon(icons::NEXT_KF, 13.0, theme::TEXT_SECONDARY))
                         .padding([5, 5])
                         .style(theme::ghost_button)
                         .on_press(Message::StepKeyframe(1)),
-                );
+                    "Next Keyframe",
+                    "Jump forward to the next IDR keyframe.",
+                    Some("Shift+→"),
+                ));
         }
 
         let edit_cluster = row![
-            button(
-                row![
-                    icons::icon(icons::MARK_IN, 12.5, theme::TEXT_SECONDARY),
-                    text("In").size(11).font(theme::FONT_UI_MEDIUM),
-                ]
-                .spacing(3)
-                .align_y(Alignment::Center),
-            )
-            .padding([4, 6])
-            .style(theme::ghost_button)
-            .on_press(Message::SetInAtPlayhead),
-            button(
-                row![
-                    icons::icon(icons::MARK_OUT, 12.5, theme::TEXT_SECONDARY),
-                    text("Out").size(11).font(theme::FONT_UI_MEDIUM),
-                ]
-                .spacing(3)
-                .align_y(Alignment::Center),
-            )
-            .padding([4, 6])
-            .style(theme::ghost_button)
-            .on_press(Message::SetOutAtPlayhead),
-            button(
-                row![
-                    icons::icon(icons::SCISSORS, 12.5, theme::TEXT_SECONDARY),
-                    text("Split").size(11).font(theme::FONT_UI_MEDIUM),
-                ]
-                .spacing(3)
-                .align_y(Alignment::Center),
-            )
-            .padding([4, 6])
-            .style(theme::ghost_button)
-            .on_press(Message::Segment(SegmentAction::SplitAtPlayhead)),
+            hint::tip_top(
+                button(
+                    row![
+                        icons::icon(icons::MARK_IN, 12.5, theme::TEXT_SECONDARY),
+                        text("In").size(11).font(theme::FONT_UI_MEDIUM),
+                    ]
+                    .spacing(3)
+                    .align_y(Alignment::Center),
+                )
+                .padding([4, 6])
+                .style(theme::ghost_button)
+                .on_press(Message::SetInAtPlayhead),
+                "Set Clip In Point",
+                "Move the active clip's start boundary to the current playhead.",
+                Some("I"),
+            ),
+            hint::tip_top(
+                button(
+                    row![
+                        icons::icon(icons::MARK_OUT, 12.5, theme::TEXT_SECONDARY),
+                        text("Out").size(11).font(theme::FONT_UI_MEDIUM),
+                    ]
+                    .spacing(3)
+                    .align_y(Alignment::Center),
+                )
+                .padding([4, 6])
+                .style(theme::ghost_button)
+                .on_press(Message::SetOutAtPlayhead),
+                "Set Clip Out Point",
+                "Move the active clip's end boundary to the current playhead.",
+                Some("O"),
+            ),
+            hint::tip_top(
+                button(
+                    row![
+                        icons::icon(icons::SCISSORS, 12.5, theme::TEXT_SECONDARY),
+                        text("Split").size(11).font(theme::FONT_UI_MEDIUM),
+                    ]
+                    .spacing(3)
+                    .align_y(Alignment::Center),
+                )
+                .padding([4, 6])
+                .style(theme::ghost_button)
+                .on_press(Message::Segment(SegmentAction::SplitAtPlayhead)),
+                "Split Clip at Playhead",
+                "Cut the clip at the current playhead into two separate segments.",
+                Some("S"),
+            ),
         ]
         .spacing(1)
         .align_y(Alignment::Center);
 
         let zoom_cluster = container(
             row![
-                button(icons::icon(icons::MINUS, 11.5, theme::TEXT_SECONDARY))
-                    .padding([4, 5])
-                    .style(theme::segmented_item(false))
-                    .on_press(Message::ZoomBy(1.33)),
-                button(text("Fit").size(10.5).font(theme::FONT_UI_MEDIUM))
-                    .padding([4, 6])
-                    .style(theme::segmented_item(false))
-                    .on_press(Message::ZoomFit),
-                button(icons::icon(icons::PLUS, 11.5, theme::TEXT_SECONDARY))
-                    .padding([4, 5])
-                    .style(theme::segmented_item(false))
-                    .on_press(Message::ZoomBy(0.75)),
+                hint::tip_top(
+                    button(icons::icon(icons::MINUS, 11.5, theme::TEXT_SECONDARY))
+                        .padding([4, 5])
+                        .style(theme::segmented_item(false))
+                        .on_press(Message::ZoomBy(1.33)),
+                    "Zoom Out Timeline",
+                    "Show a wider range of the timeline (or scroll mouse wheel down).",
+                    Some("-"),
+                ),
+                hint::tip_top(
+                    button(text("Fit").size(10.5).font(theme::FONT_UI_MEDIUM))
+                        .padding([4, 6])
+                        .style(theme::segmented_item(false))
+                        .on_press(Message::ZoomFit),
+                    "Zoom to Fit",
+                    "Reset the timeline viewport to show the entire media duration.",
+                    Some("0"),
+                ),
+                hint::tip_top(
+                    button(icons::icon(icons::PLUS, 11.5, theme::TEXT_SECONDARY))
+                        .padding([4, 5])
+                        .style(theme::segmented_item(false))
+                        .on_press(Message::ZoomBy(0.75)),
+                    "Zoom In Timeline",
+                    "Magnify the timeline around the playhead (or scroll mouse wheel up).",
+                    Some("+"),
+                ),
             ]
             .spacing(1)
             .align_y(Alignment::Center),
@@ -2984,24 +3324,30 @@ impl AppState {
         let sub_count = sess.subtitles.as_ref().map_or(0, SubtitleTrack::len);
         let embedded_sub_stream = sess.text_subtitle_stream();
 
-        let tab_btn = |label: String, tab: SidebarTab| {
-            let active = self.sidebar_tab == tab;
-            button(
-                text(label)
-                    .size(11.5)
-                    .font(if active {
-                        theme::FONT_UI_SEMIBOLD
-                    } else {
-                        theme::FONT_UI_MEDIUM
-                    })
-                    .align_x(Alignment::Center)
-                    .width(Length::Fill),
-            )
-            .padding([5, 6])
-            .width(Length::Fill)
-            .style(theme::segmented_item(active))
-            .on_press(Message::SelectSidebarTab(tab))
-        };
+        let tab_btn =
+            |label: String, tab: SidebarTab, tip_title: &'static str, tip_desc: &'static str| {
+                let active = self.sidebar_tab == tab;
+                hint::tip_bottom(
+                    button(
+                        text(label)
+                            .size(11.5)
+                            .font(if active {
+                                theme::FONT_UI_SEMIBOLD
+                            } else {
+                                theme::FONT_UI_MEDIUM
+                            })
+                            .align_x(Alignment::Center)
+                            .width(Length::Fill),
+                    )
+                    .padding([5, 6])
+                    .width(Length::Fill)
+                    .style(theme::segmented_item(active))
+                    .on_press(Message::SelectSidebarTab(tab)),
+                    tip_title,
+                    tip_desc,
+                    None,
+                )
+            };
 
         let tab_bar = container(
             container(
@@ -3009,11 +3355,20 @@ impl AppState {
                     tab_btn(
                         format!("Segments ({})", sess.cut_list.segments().len()),
                         SidebarTab::Segments,
+                        "Segments Inspector",
+                        "Manage kept/cut clips, rename segments, load chapters, or auto-cut silences.",
                     ),
-                    tab_btn(format!("Subtitles ({sub_count})"), SidebarTab::Subtitles),
+                    tab_btn(
+                        format!("Subtitles ({sub_count})"),
+                        SidebarTab::Subtitles,
+                        "Subtitles Workbench",
+                        "Import, edit, lint, or generate offline Whisper AI captions.",
+                    ),
                     tab_btn(
                         format!("Streams ({})", sess.info.tracks.len()),
                         SidebarTab::Streams,
+                        "Streams Selector",
+                        "Choose which video, audio, and subtitle tracks are copied to the output file.",
                     ),
                 ]
                 .spacing(2),
@@ -3646,5 +4001,41 @@ mod tests {
             assert!(sess.view_end >= TimestampUs::from_millis(3_000));
             assert!(sess.view_end < TimestampUs::from_millis(4_000));
         }
+    }
+
+    #[tokio::test]
+    async fn test_app_state_menu_bar_dropdowns_and_shortcuts_modal() {
+        let (mut app, _) = AppState::boot(None);
+        let _ = app.update(Message::MediaProbed(0, Ok(sample_media_info())));
+
+        // Toggle File menu open, hover-switch to Mode, then toggle closed via Escape.
+        let _ = app.update(Message::MenuToggle(TopMenu::File));
+        assert_eq!(app.open_menu, Some(TopMenu::File));
+        let _ = app.update(Message::MenuHover(TopMenu::Mode));
+        assert_eq!(app.open_menu, Some(TopMenu::Mode));
+        let _ = app.handle_shortcut(Key::Named(Named::Escape), Modifiers::empty());
+        assert_eq!(app.open_menu, None);
+
+        // Hovering a menu header while no menu is open must NOT unexpectedly pop open a dropdown.
+        let _ = app.update(Message::MenuHover(TopMenu::Edit));
+        assert_eq!(app.open_menu, None);
+
+        // Executing a dropdown command applies the action AND closes the open menu.
+        let _ = app.update(Message::MenuToggle(TopMenu::Mode));
+        let _ = app.update(Message::MenuExec(MenuCommand::SetCutMode(
+            CutMode::SmartCut,
+        )));
+        assert_eq!(app.open_menu, None);
+        assert_eq!(app.cut_mode, CutMode::SmartCut);
+
+        // F1 opens the shortcuts guide modal, Escape closes it.
+        let _ = app.handle_shortcut(Key::Named(Named::F1), Modifiers::empty());
+        assert!(app.shortcuts_open);
+        let _ = app.handle_shortcut(Key::Named(Named::Escape), Modifiers::empty());
+        assert!(!app.shortcuts_open);
+
+        // File -> Close Current Media clears the active session cleanly back to Welcome screen.
+        let _ = app.update(Message::MenuExec(MenuCommand::CloseMedia));
+        assert!(app.session.is_none());
     }
 }

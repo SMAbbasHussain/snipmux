@@ -252,6 +252,8 @@ pub struct AudioPlayer {
     cancel_tx: Option<watch::Sender<bool>>,
 }
 
+static CPAL_INIT_LOCK: Mutex<()> = Mutex::new(());
+
 impl AudioPlayer {
     pub fn new(clock: MasterClock) -> Self {
         let buffer: Arc<Mutex<VecDeque<f32>>> =
@@ -268,6 +270,21 @@ impl AudioPlayer {
             sample_rate,
             feed_channels,
             stream,
+            cancel_tx: None,
+        }
+    }
+
+    /// Creates a wall-clock-only player without opening a host audio output device.
+    /// Useful for headless unit tests so parallel test threads never race OS audio COM init.
+    pub fn new_silent(clock: MasterClock) -> Self {
+        Self {
+            clock,
+            buffer: Arc::new(Mutex::new(VecDeque::new())),
+            playback_gen: Arc::new(AtomicU64::new(1)),
+            volume_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            sample_rate: 48_000,
+            feed_channels: 2,
+            stream: None,
             cancel_tx: None,
         }
     }
@@ -646,6 +663,7 @@ fn init_cpal_output(
     volume_bits: Arc<AtomicU32>,
     clock_running: Arc<AtomicBool>,
 ) -> (Option<cpal::Stream>, u32, u16) {
+    let _init_guard = CPAL_INIT_LOCK.lock().ok();
     let host = cpal::default_host();
     let Some(device) = host.default_output_device() else {
         return (None, 48_000, 2);

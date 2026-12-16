@@ -99,6 +99,63 @@ pub fn top_chrome(_theme: &Theme) -> container::Style {
     }
 }
 
+pub fn menu_bar_surface(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(SURFACE_BASE)),
+        text_color: Some(TEXT_SECONDARY),
+        ..Default::default()
+    }
+}
+
+pub fn menu_dropdown(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(SURFACE_RAISED)),
+        text_color: Some(TEXT_PRIMARY),
+        border: Border {
+            color: BORDER_FOCUS,
+            width: 1.0,
+            radius: 7.0.into(),
+        },
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.60),
+            offset: Vector::new(0.0, 10.0),
+            blur_radius: 26.0,
+        },
+        ..Default::default()
+    }
+}
+
+pub fn tooltip_card(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(SURFACE_RAISED)),
+        text_color: Some(TEXT_PRIMARY),
+        border: Border {
+            color: BORDER_FOCUS,
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.58),
+            offset: Vector::new(0.0, 6.0),
+            blur_radius: 18.0,
+        },
+        ..Default::default()
+    }
+}
+
+pub fn kbd_badge(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(SURFACE_VOID)),
+        text_color: Some(ACCENT_TEAL),
+        border: Border {
+            color: BORDER_SUBTLE,
+            width: 1.0,
+            radius: 4.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
 pub fn status_footer(_theme: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Color(SURFACE_BASE)),
@@ -364,6 +421,53 @@ pub fn ghost_button(_theme: &Theme, status: button::Status) -> button::Style {
         text_color,
         border: Border {
             radius: 5.0.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// Top menu bar trigger button (`File`, `Edit`, `Mode`, etc.).
+pub fn menu_trigger_button(is_open: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let (bg, text_color) = if is_open {
+            (Some(Background::Color(SURFACE_CONTROL)), TEXT_PRIMARY)
+        } else {
+            match status {
+                button::Status::Hovered => (Some(Background::Color(SURFACE_HOVER)), TEXT_PRIMARY),
+                button::Status::Pressed => (Some(Background::Color(SURFACE_CONTROL)), TEXT_PRIMARY),
+                button::Status::Disabled => (None, TEXT_DISABLED),
+                button::Status::Active => (None, TEXT_SECONDARY),
+            }
+        };
+        button::Style {
+            background: bg,
+            text_color,
+            border: Border {
+                radius: 4.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+}
+
+/// Menu item row inside a dropdown menu.
+pub fn menu_item_button(_theme: &Theme, status: button::Status) -> button::Style {
+    let (bg, text_color) = match status {
+        button::Status::Hovered => (Some(Background::Color(SURFACE_HOVER)), TEXT_PRIMARY),
+        button::Status::Pressed => (
+            Some(Background::Color(ACCENT_TEAL_TINT)),
+            ACCENT_TEAL_BRIGHT,
+        ),
+        button::Status::Disabled => (None, TEXT_DISABLED),
+        button::Status::Active => (None, TEXT_PRIMARY),
+    };
+    button::Style {
+        background: bg,
+        text_color,
+        border: Border {
+            radius: 4.0.into(),
             ..Default::default()
         },
         ..Default::default()

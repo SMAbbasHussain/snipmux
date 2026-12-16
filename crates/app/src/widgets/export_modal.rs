@@ -1,5 +1,6 @@
 use crate::icons;
 use crate::theme;
+use crate::widgets::hint;
 use iced::widget::{button, column, container, opaque, progress_bar, row, rule, scrollable, text};
 use iced::{Alignment, Element, Font, Length};
 use media_core::{CutMode, EffectiveSegment, SubtitleFormat, TimestampUs};
@@ -144,47 +145,64 @@ pub fn view<'a, Message: Clone + 'a>(
         .align_y(Alignment::Center)
     };
 
-    let mode_control = container(
-        row![
-            button(
-                text("Merge into 1 file")
-                    .size(11.5)
-                    .font(if mode == ExportMode::Merge {
-                        theme::FONT_UI_SEMIBOLD
-                    } else {
-                        theme::FONT_UI_MEDIUM
-                    }),
-            )
-            .padding([5, 12])
-            .style(theme::segmented_item(mode == ExportMode::Merge))
-            .on_press_maybe(
-                (!is_running).then(|| on_action(ExportModalAction::SetMode(ExportMode::Merge)))
-            ),
-            button(
-                text("Separate clips")
-                    .size(11.5)
-                    .font(if mode == ExportMode::Separate {
-                        theme::FONT_UI_SEMIBOLD
-                    } else {
-                        theme::FONT_UI_MEDIUM
-                    }),
-            )
-            .padding([5, 12])
-            .style(theme::segmented_item(mode == ExportMode::Separate))
-            .on_press_maybe(
-                (!is_running).then(|| on_action(ExportModalAction::SetMode(ExportMode::Separate)))
-            ),
-        ]
-        .spacing(2),
-    )
-    .padding(2)
-    .style(theme::segmented_track);
+    let mode_control =
+        container(
+            row![
+                hint::tip_top(
+                    button(text("Merge into 1 file").size(11.5).font(
+                        if mode == ExportMode::Merge {
+                            theme::FONT_UI_SEMIBOLD
+                        } else {
+                            theme::FONT_UI_MEDIUM
+                        }
+                    ),)
+                    .padding([5, 12])
+                    .style(theme::segmented_item(mode == ExportMode::Merge))
+                    .on_press_maybe(
+                        (!is_running)
+                            .then(|| on_action(ExportModalAction::SetMode(ExportMode::Merge))),
+                    ),
+                    "Merge Kept Clips",
+                    "Concatenate all kept clips sequentially into a single output media file.",
+                    None,
+                ),
+                hint::tip_top(
+                    button(text("Separate clips").size(11.5).font(
+                        if mode == ExportMode::Separate {
+                            theme::FONT_UI_SEMIBOLD
+                        } else {
+                            theme::FONT_UI_MEDIUM
+                        }
+                    ),)
+                    .padding([5, 12])
+                    .style(theme::segmented_item(mode == ExportMode::Separate))
+                    .on_press_maybe(
+                        (!is_running)
+                            .then(|| on_action(ExportModalAction::SetMode(ExportMode::Separate))),
+                    ),
+                    "Export Separate Files",
+                    "Save each kept clip as its own numbered file in the chosen folder.",
+                    None,
+                ),
+            ]
+            .spacing(2),
+        )
+        .padding(2)
+        .style(theme::segmented_track);
 
     let mut container_btns = row![].spacing(2);
     for &ext in CONTAINERS {
         let active = container_ext == ext;
         let ext_owned = ext.to_string();
-        container_btns = container_btns.push(
+        let desc = match ext {
+            "mp4" => {
+                "Universal container for H.264/H.265 + AAC (widest player & web compatibility)."
+            }
+            "mkv" => "Flexible Matroska container supporting almost any codec and subtitle track.",
+            "mov" => "Apple QuickTime container suited for macOS/ProRes/editing workflows.",
+            _ => "Open web container for VP8/VP9/AV1 video and Opus/Vorbis audio.",
+        };
+        container_btns = container_btns.push(hint::tip_top(
             button(text(format!(".{ext}")).size(11.5).font(if active {
                 theme::FONT_MONO_SEMIBOLD
             } else {
@@ -195,7 +213,10 @@ pub fn view<'a, Message: Clone + 'a>(
             .on_press_maybe(
                 (!is_running).then(|| on_action(ExportModalAction::SetContainer(ext_owned))),
             ),
-        );
+            "Output Container",
+            desc,
+            None,
+        ));
     }
     let container_control = container(container_btns)
         .padding(2)
@@ -206,25 +227,42 @@ pub fn view<'a, Message: Clone + 'a>(
         .push(setting_row("Container", container_control.into()));
 
     if has_subtitles {
-        let sub_options: &[(&str, SubtitleExportMode, bool)] = &[
-            ("Off", SubtitleExportMode::None, true),
+        let sub_options: &[(&str, SubtitleExportMode, bool, &str)] = &[
+            (
+                "Off",
+                SubtitleExportMode::None,
+                true,
+                "Do not export or embed edited subtitles.",
+            ),
             (
                 ".srt",
                 SubtitleExportMode::Sidecar(SubtitleFormat::Srt),
                 true,
+                "Write a time-remapped .srt file next to the exported video.",
             ),
             (
                 ".vtt",
                 SubtitleExportMode::Sidecar(SubtitleFormat::Vtt),
                 true,
+                "Write a time-remapped WebVTT (.vtt) file next to the video.",
             ),
-            ("Soft-Mux", SubtitleExportMode::SoftMux, true),
-            ("Burn-In", SubtitleExportMode::BurnIn, has_video_stream),
+            (
+                "Soft-Mux",
+                SubtitleExportMode::SoftMux,
+                true,
+                "Embed toggleable subtitle track inside the video container (lossless).",
+            ),
+            (
+                "Burn-In",
+                SubtitleExportMode::BurnIn,
+                has_video_stream,
+                "Render captions permanently into video pixels (re-encodes video, copies audio).",
+            ),
         ];
         let mut sub_btns = row![].spacing(2);
-        for &(label, opt, enabled) in sub_options {
+        for &(label, opt, enabled, desc) in sub_options {
             let active = subtitle_mode == opt;
-            sub_btns = sub_btns.push(
+            sub_btns = sub_btns.push(hint::tip_top(
                 button(text(label).size(11).font(if active {
                     theme::FONT_MONO_SEMIBOLD
                 } else {
@@ -236,7 +274,10 @@ pub fn view<'a, Message: Clone + 'a>(
                     (!is_running && enabled)
                         .then(|| on_action(ExportModalAction::SetSubtitleExport(opt))),
                 ),
-            );
+                "Subtitle Export Mode",
+                desc,
+                None,
+            ));
         }
         let sub_control = container(sub_btns).padding(2).style(theme::segmented_track);
         body = body.push(setting_row("Subtitles", sub_control.into()));

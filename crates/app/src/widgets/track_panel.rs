@@ -1,4 +1,5 @@
 use crate::theme;
+use crate::widgets::hint;
 use iced::widget::{checkbox, column, container, row, rule, scrollable, text};
 use iced::{Alignment, Element, Font, Length};
 use media_core::{TrackInfo, TrackKind};
@@ -90,21 +91,26 @@ pub fn view<'a, Message: Clone + 'a>(
         }
 
         let idx = t.index;
-        let row_widget = container(
-            row![
-                checkbox(is_selected)
-                    .on_toggle(move |_| on_toggle(idx))
-                    .size(14)
-                    .style(theme::studio_checkbox),
-                badge,
-                info_col,
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        )
-        .padding([8, 10])
-        .width(Length::Fill)
-        .style(theme::flat_row_card(false, is_selected));
+        let row_widget = hint::tip_left(
+            container(
+                row![
+                    checkbox(is_selected)
+                        .on_toggle(move |_| on_toggle(idx))
+                        .size(14)
+                        .style(theme::studio_checkbox),
+                    badge,
+                    info_col,
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding([8, 10])
+            .width(Length::Fill)
+            .style(theme::flat_row_card(false, is_selected)),
+            "Toggle Stream Mapping",
+            "Checked tracks are stream-copied losslessly into the exported file; unchecked tracks are stripped.",
+            None,
+        );
 
         list = list.push(row_widget);
     }

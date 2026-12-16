@@ -1,5 +1,6 @@
 use crate::icons;
 use crate::theme;
+use crate::widgets::hint;
 use iced::widget::{
     button, column, container, progress_bar, row, rule, scrollable, text, text_input,
 };
@@ -119,59 +120,81 @@ pub fn view<'a, Message: Clone + 'a>(
     .align_y(Alignment::Center);
 
     let mut io_row = row![
-        button(text("Import").size(11).font(theme::FONT_UI_MEDIUM))
+        hint::tip_bottom(
+            button(text("Import").size(11).font(theme::FONT_UI_MEDIUM))
+                .padding([4, 7])
+                .style(theme::ghost_button)
+                .on_press(on_action(SubtitleAction::ImportFileDialog)),
+            "Import Subtitle File",
+            "Load an external .srt, .vtt, or .ass caption file into the editor.",
+            None,
+        ),
+        hint::tip_bottom(
+            button(
+                row![
+                    icons::icon(icons::PLUS, 11.5, theme::TEXT_SECONDARY),
+                    text("Cue").size(11).font(theme::FONT_UI_MEDIUM),
+                ]
+                .spacing(3)
+                .align_y(Alignment::Center),
+            )
             .padding([4, 7])
             .style(theme::ghost_button)
-            .on_press(on_action(SubtitleAction::ImportFileDialog)),
-        button(
-            row![
-                icons::icon(icons::PLUS, 11.5, theme::TEXT_SECONDARY),
-                text("Cue").size(11).font(theme::FONT_UI_MEDIUM),
-            ]
-            .spacing(3)
-            .align_y(Alignment::Center),
-        )
-        .padding([4, 7])
-        .style(theme::ghost_button)
-        .on_press(on_action(SubtitleAction::AddCueAtPlayhead)),
+            .on_press(on_action(SubtitleAction::AddCueAtPlayhead)),
+            "Add Subtitle Cue",
+            "Insert a new 2.5-second subtitle cue starting at the playhead.",
+            None,
+        ),
     ]
     .spacing(2)
     .align_y(Alignment::Center);
 
     if let Some(sub_idx) = embedded_sub_stream {
-        io_row = io_row.push(
+        io_row = io_row.push(hint::tip_bottom(
             button(text("Extract").size(11).font(theme::FONT_UI_MEDIUM))
                 .padding([4, 7])
                 .style(theme::tonal_toggle(true))
                 .on_press(on_action(SubtitleAction::ExtractEmbedded(sub_idx))),
-        );
+            "Extract Embedded Subtitles",
+            "Load the media file's built-in text subtitle stream into the workbench.",
+            None,
+        ));
     }
 
     if cue_count > 0 {
         io_row = io_row
             .push(container(text("")).width(Length::Fill))
-            .push(
+            .push(hint::tip_left(
                 button(text(".srt").size(10.5).font(Font::MONOSPACE))
                     .padding([4, 6])
                     .style(theme::ghost_button)
                     .on_press(on_action(SubtitleAction::ExportSidecarDialog(
                         SubtitleFormat::Srt,
                     ))),
-            )
-            .push(
+                "Export .srt Sidecar",
+                "Save subtitles as a standalone SubRip (.srt) file.",
+                None,
+            ))
+            .push(hint::tip_left(
                 button(text(".vtt").size(10.5).font(Font::MONOSPACE))
                     .padding([4, 6])
                     .style(theme::ghost_button)
                     .on_press(on_action(SubtitleAction::ExportSidecarDialog(
                         SubtitleFormat::Vtt,
                     ))),
-            )
-            .push(
+                "Export .vtt Sidecar",
+                "Save subtitles as a standalone WebVTT (.vtt) file.",
+                None,
+            ))
+            .push(hint::tip_left(
                 button(text("Clear").size(10.5).font(theme::FONT_UI_MEDIUM))
                     .padding([4, 6])
                     .style(theme::ghost_danger_button)
                     .on_press(on_action(SubtitleAction::ClearTrack)),
-            );
+                "Clear Subtitle Track",
+                "Remove all cues from the track (press Ctrl+Z to undo).",
+                None,
+            ));
     }
 
     // Collapsible Offline Whisper AI section (clean flat surface)
@@ -182,14 +205,19 @@ pub fn view<'a, Message: Clone + 'a>(
             .font(theme::FONT_UI_SEMIBOLD)
             .color(theme::TEXT_PRIMARY),
         container(text("")).width(Length::Fill),
-        button(
-            text(if show_whisper_body { "Hide" } else { "Expand" })
-                .size(10.5)
-                .font(theme::FONT_UI_MEDIUM),
-        )
-        .padding([2, 7])
-        .style(theme::ghost_button)
-        .on_press(on_action(SubtitleAction::ToggleWhisperPanel)),
+        hint::tip_left(
+            button(
+                text(if show_whisper_body { "Hide" } else { "Expand" })
+                    .size(10.5)
+                    .font(theme::FONT_UI_MEDIUM),
+            )
+            .padding([2, 7])
+            .style(theme::ghost_button)
+            .on_press(on_action(SubtitleAction::ToggleWhisperPanel)),
+            "Offline Whisper AI",
+            "Show or hide local on-device speech-to-text transcription controls (no cloud upload).",
+            None,
+        ),
     ]
     .spacing(6)
     .align_y(Alignment::Center);
@@ -242,33 +270,48 @@ pub fn view<'a, Message: Clone + 'a>(
         };
 
         let whisper_controls = row![
-            button(
-                text(format!("Lang: {whisper_language}"))
-                    .size(10.5)
-                    .font(Font::MONOSPACE),
-            )
-            .padding([4, 7])
-            .style(theme::secondary_button)
-            .on_press_maybe(
-                (!is_transcribing).then(|| on_action(SubtitleAction::CycleWhisperLanguage))
-            ),
-            button(
-                text(if whisper_use_gpu { "GPU" } else { "CPU" })
-                    .size(10.5)
-                    .font(theme::FONT_MONO_MEDIUM),
-            )
-            .padding([4, 8])
-            .style(theme::tonal_toggle(whisper_use_gpu))
-            .on_press_maybe(
-                (!is_transcribing).then(|| on_action(SubtitleAction::ToggleWhisperGpu))
-            ),
-            container(text("")).width(Length::Fill),
-            button(text("Browse…").size(10.5).font(theme::FONT_UI_MEDIUM))
-                .padding([4, 8])
+            hint::tip_bottom(
+                button(
+                    text(format!("Lang: {whisper_language}"))
+                        .size(10.5)
+                        .font(Font::MONOSPACE),
+                )
+                .padding([4, 7])
                 .style(theme::secondary_button)
                 .on_press_maybe(
-                    (!is_transcribing).then(|| on_action(SubtitleAction::PickWhisperModelFile)),
+                    (!is_transcribing).then(|| on_action(SubtitleAction::CycleWhisperLanguage))
                 ),
+                "Speech Language",
+                "Click to cycle target transcription language (or 'auto' for language detection).",
+                None,
+            ),
+            hint::tip_bottom(
+                button(
+                    text(if whisper_use_gpu { "GPU" } else { "CPU" })
+                        .size(10.5)
+                        .font(theme::FONT_MONO_MEDIUM),
+                )
+                .padding([4, 8])
+                .style(theme::tonal_toggle(whisper_use_gpu))
+                .on_press_maybe(
+                    (!is_transcribing).then(|| on_action(SubtitleAction::ToggleWhisperGpu))
+                ),
+                "Whisper Compute Mode",
+                "Toggle GPU acceleration vs CPU-only local transcription.",
+                None,
+            ),
+            container(text("")).width(Length::Fill),
+            hint::tip_left(
+                button(text("Browse…").size(10.5).font(theme::FONT_UI_MEDIUM))
+                    .padding([4, 8])
+                    .style(theme::secondary_button)
+                    .on_press_maybe(
+                        (!is_transcribing).then(|| on_action(SubtitleAction::PickWhisperModelFile)),
+                    ),
+                "Select Local Whisper Model",
+                "Choose a downloaded GGML Whisper model (.bin) file from your computer.",
+                None,
+            ),
         ]
         .spacing(5)
         .align_y(Alignment::Center);
@@ -366,25 +409,45 @@ pub fn view<'a, Message: Clone + 'a>(
     {
         // Global timing shift + lint tools
         let lint_bar = row![
-            button(text("−0.1s").size(10.5).font(Font::MONOSPACE))
-                .padding([3, 6])
-                .style(theme::ghost_button)
-                .on_press(on_action(SubtitleAction::ShiftAll(-100_000))),
-            button(text("+0.1s").size(10.5).font(Font::MONOSPACE))
-                .padding([3, 6])
-                .style(theme::ghost_button)
-                .on_press(on_action(SubtitleAction::ShiftAll(100_000))),
+            hint::tip_bottom(
+                button(text("−0.1s").size(10.5).font(Font::MONOSPACE))
+                    .padding([3, 6])
+                    .style(theme::ghost_button)
+                    .on_press(on_action(SubtitleAction::ShiftAll(-100_000))),
+                "Shift All Earlier (−100 ms)",
+                "Move every subtitle cue 0.1 seconds earlier to fix global sync drift.",
+                None,
+            ),
+            hint::tip_bottom(
+                button(text("+0.1s").size(10.5).font(Font::MONOSPACE))
+                    .padding([3, 6])
+                    .style(theme::ghost_button)
+                    .on_press(on_action(SubtitleAction::ShiftAll(100_000))),
+                "Shift All Later (+100 ms)",
+                "Move every subtitle cue 0.1 seconds later to fix global sync drift.",
+                None,
+            ),
             container(text("")).width(Length::Fill),
-            button(text("Fix Overlaps").size(10.5).font(theme::FONT_UI_MEDIUM))
-                .padding([3, 7])
-                .style(theme::secondary_button)
-                .on_press(on_action(SubtitleAction::FixOverlaps)),
-            button(text("Next Issue").size(10.5).font(theme::FONT_UI_MEDIUM))
-                .padding([3, 7])
-                .style(theme::tonal_toggle(issue_count > 0))
-                .on_press_maybe(
-                    (issue_count > 0).then(|| on_action(SubtitleAction::JumpToNextIssue)),
-                ),
+            hint::tip_left(
+                button(text("Fix Overlaps").size(10.5).font(theme::FONT_UI_MEDIUM))
+                    .padding([3, 7])
+                    .style(theme::secondary_button)
+                    .on_press(on_action(SubtitleAction::FixOverlaps)),
+                "Fix Overlapping Cues",
+                "Trim cue end times so consecutive captions never overlap on screen.",
+                None,
+            ),
+            hint::tip_left(
+                button(text("Next Issue").size(10.5).font(theme::FONT_UI_MEDIUM))
+                    .padding([3, 7])
+                    .style(theme::tonal_toggle(issue_count > 0))
+                    .on_press_maybe(
+                        (issue_count > 0).then(|| on_action(SubtitleAction::JumpToNextIssue)),
+                    ),
+                "Jump to Next Lint Issue",
+                "Select and seek to the next cue with a timing, overlap, or high reading-speed (CPS) warning.",
+                None,
+            ),
         ]
         .spacing(4)
         .align_y(Alignment::Center);
@@ -464,29 +527,55 @@ pub fn view<'a, Message: Clone + 'a>(
             };
 
             let cue_ops = row![
-                button(text("Set In").size(10.5).font(theme::FONT_UI_MEDIUM))
-                    .padding([3, 6])
-                    .style(theme::ghost_button)
-                    .on_press(on_action(SubtitleAction::SetCueStartToPlayhead(cid))),
-                button(text("Set Out").size(10.5).font(theme::FONT_UI_MEDIUM))
-                    .padding([3, 6])
-                    .style(theme::ghost_button)
-                    .on_press(on_action(SubtitleAction::SetCueEndToPlayhead(cid))),
-                button(text("Split").size(10.5).font(theme::FONT_UI_MEDIUM))
-                    .padding([3, 6])
-                    .style(theme::ghost_button)
-                    .on_press(on_action(SubtitleAction::SplitCueAtPlayhead(cid))),
-                button(text("Merge").size(10.5).font(theme::FONT_UI_MEDIUM))
-                    .padding([3, 6])
-                    .style(theme::ghost_button)
-                    .on_press_maybe(
-                        (!is_last_cue).then(|| on_action(SubtitleAction::MergeCueWithNext(cid))),
-                    ),
+                hint::tip_top(
+                    button(text("Set In").size(10.5).font(theme::FONT_UI_MEDIUM))
+                        .padding([3, 6])
+                        .style(theme::ghost_button)
+                        .on_press(on_action(SubtitleAction::SetCueStartToPlayhead(cid))),
+                    "Set Cue Start to Playhead",
+                    "Move this subtitle's start time to the current playhead.",
+                    None,
+                ),
+                hint::tip_top(
+                    button(text("Set Out").size(10.5).font(theme::FONT_UI_MEDIUM))
+                        .padding([3, 6])
+                        .style(theme::ghost_button)
+                        .on_press(on_action(SubtitleAction::SetCueEndToPlayhead(cid))),
+                    "Set Cue End to Playhead",
+                    "Move this subtitle's end time to the current playhead.",
+                    None,
+                ),
+                hint::tip_top(
+                    button(text("Split").size(10.5).font(theme::FONT_UI_MEDIUM))
+                        .padding([3, 6])
+                        .style(theme::ghost_button)
+                        .on_press(on_action(SubtitleAction::SplitCueAtPlayhead(cid))),
+                    "Split Cue",
+                    "Split this cue into two cues at the playhead (or midpoint).",
+                    None,
+                ),
+                hint::tip_top(
+                    button(text("Merge").size(10.5).font(theme::FONT_UI_MEDIUM))
+                        .padding([3, 6])
+                        .style(theme::ghost_button)
+                        .on_press_maybe(
+                            (!is_last_cue)
+                                .then(|| on_action(SubtitleAction::MergeCueWithNext(cid))),
+                        ),
+                    "Merge with Next Cue",
+                    "Combine this subtitle cue with the one immediately following it.",
+                    None,
+                ),
                 container(text("")).width(Length::Fill),
-                button(icons::icon(icons::CLOSE, 12.5, theme::TEXT_MUTED))
-                    .padding([4, 5])
-                    .style(theme::ghost_danger_button)
-                    .on_press(on_action(SubtitleAction::DeleteCue(cid))),
+                hint::tip_left(
+                    button(icons::icon(icons::CLOSE, 12.5, theme::TEXT_MUTED))
+                        .padding([4, 5])
+                        .style(theme::ghost_danger_button)
+                        .on_press(on_action(SubtitleAction::DeleteCue(cid))),
+                    "Delete Cue",
+                    "Remove this subtitle cue from the track.",
+                    None,
+                ),
             ]
             .spacing(2)
             .align_y(Alignment::Center);
@@ -494,34 +583,54 @@ pub fn view<'a, Message: Clone + 'a>(
             let nudge_row = row![
                 text("Nudge 100ms").size(10).color(theme::TEXT_MUTED),
                 container(text("")).width(Length::Fill),
-                button(text("In−").size(10).font(Font::MONOSPACE))
-                    .padding([2, 5])
-                    .style(theme::secondary_button)
-                    .on_press(on_action(SubtitleAction::NudgeCueStart {
-                        id: cid,
-                        delta_us: -100_000,
-                    })),
-                button(text("In+").size(10).font(Font::MONOSPACE))
-                    .padding([2, 5])
-                    .style(theme::secondary_button)
-                    .on_press(on_action(SubtitleAction::NudgeCueStart {
-                        id: cid,
-                        delta_us: 100_000,
-                    })),
-                button(text("Out−").size(10).font(Font::MONOSPACE))
-                    .padding([2, 5])
-                    .style(theme::secondary_button)
-                    .on_press(on_action(SubtitleAction::NudgeCueEnd {
-                        id: cid,
-                        delta_us: -100_000,
-                    })),
-                button(text("Out+").size(10).font(Font::MONOSPACE))
-                    .padding([2, 5])
-                    .style(theme::secondary_button)
-                    .on_press(on_action(SubtitleAction::NudgeCueEnd {
-                        id: cid,
-                        delta_us: 100_000,
-                    })),
+                hint::tip_top(
+                    button(text("In−").size(10).font(Font::MONOSPACE))
+                        .padding([2, 5])
+                        .style(theme::secondary_button)
+                        .on_press(on_action(SubtitleAction::NudgeCueStart {
+                            id: cid,
+                            delta_us: -100_000,
+                        })),
+                    "Cue Start −100 ms",
+                    "Move this cue's start 0.1 seconds earlier.",
+                    None,
+                ),
+                hint::tip_top(
+                    button(text("In+").size(10).font(Font::MONOSPACE))
+                        .padding([2, 5])
+                        .style(theme::secondary_button)
+                        .on_press(on_action(SubtitleAction::NudgeCueStart {
+                            id: cid,
+                            delta_us: 100_000,
+                        })),
+                    "Cue Start +100 ms",
+                    "Move this cue's start 0.1 seconds later.",
+                    None,
+                ),
+                hint::tip_top(
+                    button(text("Out−").size(10).font(Font::MONOSPACE))
+                        .padding([2, 5])
+                        .style(theme::secondary_button)
+                        .on_press(on_action(SubtitleAction::NudgeCueEnd {
+                            id: cid,
+                            delta_us: -100_000,
+                        })),
+                    "Cue End −100 ms",
+                    "Move this cue's end 0.1 seconds earlier.",
+                    None,
+                ),
+                hint::tip_top(
+                    button(text("Out+").size(10).font(Font::MONOSPACE))
+                        .padding([2, 5])
+                        .style(theme::secondary_button)
+                        .on_press(on_action(SubtitleAction::NudgeCueEnd {
+                            id: cid,
+                            delta_us: 100_000,
+                        })),
+                    "Cue End +100 ms",
+                    "Move this cue's end 0.1 seconds later.",
+                    None,
+                ),
             ]
             .spacing(4)
             .align_y(Alignment::Center);

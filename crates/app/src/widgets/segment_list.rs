@@ -1,5 +1,6 @@
 use crate::icons;
 use crate::theme;
+use crate::widgets::hint;
 use iced::widget::{button, checkbox, column, container, row, rule, scrollable, text, text_input};
 use iced::{Alignment, Element, Font, Length};
 use media_core::{CutList, CutMode, KeyframeIndex, SilenceConfig, SnapMode, TimestampUs};
@@ -60,36 +61,56 @@ pub fn view<'a, Message: Clone + 'a>(
     .align_y(Alignment::Center);
 
     let mut quick_actions = row![
-        button(
-            row![
-                icons::icon(icons::SCISSORS, 12.0, theme::TEXT_SECONDARY),
-                text("Split").size(11.5).font(theme::FONT_UI_MEDIUM),
-            ]
-            .spacing(4)
-            .align_y(Alignment::Center),
-        )
-        .padding([4, 7])
-        .style(theme::ghost_button)
-        .on_press(on_action(SegmentAction::SplitAtPlayhead)),
-        button(
-            row![
-                icons::icon(icons::PLUS, 12.0, theme::TEXT_SECONDARY),
-                text("Add").size(11.5).font(theme::FONT_UI_MEDIUM),
-            ]
-            .spacing(3)
-            .align_y(Alignment::Center),
-        )
-        .padding([4, 7])
-        .style(theme::ghost_button)
-        .on_press(on_action(SegmentAction::AddAtPlayhead)),
-        button(text("Invert").size(11.5).font(theme::FONT_UI_MEDIUM))
+        hint::tip_bottom(
+            button(
+                row![
+                    icons::icon(icons::SCISSORS, 12.0, theme::TEXT_SECONDARY),
+                    text("Split").size(11.5).font(theme::FONT_UI_MEDIUM),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
             .padding([4, 7])
             .style(theme::ghost_button)
-            .on_press(on_action(SegmentAction::InvertAll)),
-        button(text("Reset").size(11.5).font(theme::FONT_UI_MEDIUM))
+            .on_press(on_action(SegmentAction::SplitAtPlayhead)),
+            "Split Clip at Playhead",
+            "Divide the clip at the current playhead into two separate clips.",
+            Some("S"),
+        ),
+        hint::tip_bottom(
+            button(
+                row![
+                    icons::icon(icons::PLUS, 12.0, theme::TEXT_SECONDARY),
+                    text("Add").size(11.5).font(theme::FONT_UI_MEDIUM),
+                ]
+                .spacing(3)
+                .align_y(Alignment::Center),
+            )
             .padding([4, 7])
             .style(theme::ghost_button)
-            .on_press(on_action(SegmentAction::ResetAll)),
+            .on_press(on_action(SegmentAction::AddAtPlayhead)),
+            "Add Clip at Playhead",
+            "Insert a new 5-second kept clip starting at the current playhead.",
+            None,
+        ),
+        hint::tip_bottom(
+            button(text("Invert").size(11.5).font(theme::FONT_UI_MEDIUM))
+                .padding([4, 7])
+                .style(theme::ghost_button)
+                .on_press(on_action(SegmentAction::InvertAll)),
+            "Invert Kept / Cut Clips",
+            "Flip every kept clip to excluded and every excluded clip to kept.",
+            None,
+        ),
+        hint::tip_bottom(
+            button(text("Reset").size(11.5).font(theme::FONT_UI_MEDIUM))
+                .padding([4, 7])
+                .style(theme::ghost_button)
+                .on_press(on_action(SegmentAction::ResetAll)),
+            "Reset All Clips",
+            "Restore a single full-length clip spanning the entire media file.",
+            None,
+        ),
     ]
     .spacing(2)
     .align_y(Alignment::Center);
@@ -97,7 +118,7 @@ pub fn view<'a, Message: Clone + 'a>(
     if chapter_count > 0 {
         quick_actions = quick_actions
             .push(container(text("")).width(Length::Fill))
-            .push(
+            .push(hint::tip_left(
                 button(
                     row![
                         icons::icon(icons::BOOKMARK, 11.5, theme::ACCENT_TEAL),
@@ -111,7 +132,10 @@ pub fn view<'a, Message: Clone + 'a>(
                 .padding([4, 8])
                 .style(theme::tonal_toggle(true))
                 .on_press(on_action(SegmentAction::LoadChapters)),
-            );
+                "Load Embedded Chapters",
+                "Replace clips using the file's built-in chapter markers.",
+                None,
+            ));
     }
 
     // Recessed silence auto-cut strip (no nested outer box soup)
@@ -130,10 +154,15 @@ pub fn view<'a, Message: Clone + 'a>(
         icons::icon(icons::WAVEFORM, 13.0, theme::TEXT_MUTED),
         db_track,
         container(text("")).width(Length::Fill),
-        button(text("Auto-Cut").size(11).font(theme::FONT_UI_MEDIUM))
-            .padding([4, 10])
-            .style(theme::secondary_button)
-            .on_press_maybe(has_waveform.then(|| on_action(SegmentAction::AutoSplitSilence))),
+        hint::tip_left(
+            button(text("Auto-Cut").size(11).font(theme::FONT_UI_MEDIUM))
+                .padding([4, 10])
+                .style(theme::secondary_button)
+                .on_press_maybe(has_waveform.then(|| on_action(SegmentAction::AutoSplitSilence))),
+            "Auto-Cut Silences",
+            "Analyze the audio waveform and automatically remove silent pauses below the selected dB threshold.",
+            None,
+        ),
     ]
     .spacing(6)
     .align_y(Alignment::Center);
@@ -209,16 +238,26 @@ pub fn view<'a, Message: Clone + 'a>(
             }
             title_content = title_content.push(container(text("")).width(Length::Fill));
 
-            let title_btn = button(title_content)
-                .padding([2, 4])
-                .width(Length::Fill)
-                .style(theme::ghost_button)
-                .on_press(on_action(SegmentAction::Select(id)));
+            let title_btn = hint::tip_left(
+                button(title_content)
+                    .padding([2, 4])
+                    .width(Length::Fill)
+                    .style(theme::ghost_button)
+                    .on_press(on_action(SegmentAction::Select(id))),
+                "Select & Jump to Clip",
+                "Click to select and jump to clip start. Double-click to zoom timeline to this clip's duration.",
+                None,
+            );
 
-            let rename_btn = button(icons::icon(icons::EDIT, 12.0, theme::TEXT_MUTED))
-                .padding([4, 5])
-                .style(theme::ghost_button)
-                .on_press(on_action(SegmentAction::StartRename(id)));
+            let rename_btn = hint::tip_left(
+                button(icons::icon(icons::EDIT, 12.0, theme::TEXT_MUTED))
+                    .padding([4, 5])
+                    .style(theme::ghost_button)
+                    .on_press(on_action(SegmentAction::StartRename(id))),
+                "Rename Clip",
+                "Give this clip a custom name (used in separate-clip exports).",
+                None,
+            );
 
             let mut del_btn = button(icons::icon(
                 icons::CLOSE,
@@ -234,12 +273,23 @@ pub fn view<'a, Message: Clone + 'a>(
             if can_delete {
                 del_btn = del_btn.on_press(on_action(SegmentAction::Delete(id)));
             }
+            let del_btn = hint::tip_left(
+                del_btn,
+                "Delete Clip",
+                "Remove this clip from the cut list (at least 1 clip must remain).",
+                None,
+            );
 
             row![
-                checkbox(seg.enabled)
-                    .on_toggle(move |_| on_action(SegmentAction::Toggle(id)))
-                    .size(14)
-                    .style(theme::studio_checkbox),
+                hint::tip_left(
+                    checkbox(seg.enabled)
+                        .on_toggle(move |_| on_action(SegmentAction::Toggle(id)))
+                        .size(14)
+                        .style(theme::studio_checkbox),
+                    "Keep / Cut Clip",
+                    "Checked clips are kept in the exported video; unchecked clips are cut out.",
+                    None,
+                ),
                 title_btn,
                 rename_btn,
                 del_btn,
@@ -336,15 +386,19 @@ fn db_preset_btn<'a, Message: Clone + 'a>(
     on_action: impl Fn(SegmentAction) -> Message + Copy + 'a,
 ) -> Element<'a, Message> {
     let active = (db - current_db).abs() < 1.0;
-    button(text(format!("{} dB", db as i32)).size(10).font(if active {
-        theme::FONT_MONO_SEMIBOLD
-    } else {
-        Font::MONOSPACE
-    }))
-    .padding([3, 6])
-    .style(theme::segmented_item(active))
-    .on_press(on_action(SegmentAction::SetSilenceDb(db)))
-    .into()
+    hint::tip_bottom(
+        button(text(format!("{} dB", db as i32)).size(10).font(if active {
+            theme::FONT_MONO_SEMIBOLD
+        } else {
+            Font::MONOSPACE
+        }))
+        .padding([3, 6])
+        .style(theme::segmented_item(active))
+        .on_press(on_action(SegmentAction::SetSilenceDb(db))),
+        "Silence Threshold",
+        "Audio volume below this dB level is treated as silence by Auto-Cut (-24 dB cuts more aggressively than -40 dB).",
+        None,
+    )
 }
 
 fn truncate_label(s: &str, max_chars: usize) -> String {
