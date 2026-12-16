@@ -28,7 +28,10 @@ pub use export::{
 };
 pub use ffprobe::probe_with_ffprobe;
 pub use join::run_batch_join;
-pub use model_manager::{ModelDownloadProgress, download_whisper_model, download_whisper_preset};
+pub use model_manager::{
+    ModelDownloadProgress, download_whisper_model, download_whisper_preset, install_whisper_cli,
+    install_whisper_cli_from_zip_url,
+};
 pub use probe_pipeline::probe_media;
 pub use scene::{detect_black_frames, detect_scene_changes, ranges_from_split_points};
 pub use snapshot::{capture_frame_snapshot, default_snapshot_filename};
@@ -39,7 +42,7 @@ pub use subtitles::{
 pub use thumbnails::{ThumbnailFrame, ThumbnailStrip, spawn_thumbnail_extraction};
 pub use transcribe::{
     TranscribeProgress, TranscribeRequest, WhisperModelPreset, default_models_dir,
-    discover_local_models, discover_whisper_cli, extract_whisper_wav_16k,
+    default_whisper_bin_dir, discover_local_models, discover_whisper_cli, extract_whisper_wav_16k,
     run_whisper_transcription,
 };
 pub use waveform_job::spawn_waveform_extraction;

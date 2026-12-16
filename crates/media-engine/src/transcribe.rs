@@ -128,6 +128,11 @@ pub fn default_models_dir() -> PathBuf {
     std::env::temp_dir().join("snipmux_models")
 }
 
+/// Platform-standard local directory where managed `whisper-cli` binaries are installed.
+pub fn default_whisper_bin_dir() -> PathBuf {
+    default_models_dir().join("bin")
+}
+
 /// Scans `default_models_dir()` for any already-downloaded GGML Whisper `.bin` models.
 pub fn discover_local_models() -> Vec<(Option<WhisperModelPreset>, PathBuf)> {
     let dir = default_models_dir();
@@ -181,6 +186,30 @@ pub fn discover_whisper_cli(override_path: Option<&Path>) -> Option<PathBuf> {
             let cand = dir.join(name);
             if is_executable_file(&cand) {
                 return Some(cand);
+            }
+        }
+    }
+
+    // Check SnipMux's managed Whisper CLI bin directory (including 1-level nested release folders).
+    let bin_dir = default_whisper_bin_dir();
+    if bin_dir.is_dir() {
+        for name in names {
+            let cand = bin_dir.join(name);
+            if is_executable_file(&cand) {
+                return Some(cand);
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir(&bin_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    for name in names {
+                        let cand = p.join(name);
+                        if is_executable_file(&cand) {
+                            return Some(cand);
+                        }
+                    }
+                }
             }
         }
     }

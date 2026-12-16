@@ -18,6 +18,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 reqwest.workspace = true
+flate2.workspace = true
 sha2.workspace = true
 tracing.workspace = true
 cpal.workspace = true

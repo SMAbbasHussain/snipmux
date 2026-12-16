@@ -36,6 +36,10 @@ pub enum SubtitleAction {
     CutFillerCues,
     KeepSpokenRanges,
     SetCaptionStyle(CaptionStylePreset),
+    ToggleSearchBar,
+    SearchQueryChanged(String),
+    ReplaceQueryChanged(String),
+    ReplaceAllMatches,
     ShiftAll(i64),
     FixOverlaps,
     JumpToNextIssue,
@@ -45,6 +49,7 @@ pub enum SubtitleAction {
     ToggleWhisperGpu,
     PickWhisperModelFile,
     DownloadWhisperModel,
+    InstallWhisperCli,
     CancelWhisperDownload,
     StartTranscribe,
     CancelTranscribe,
@@ -93,7 +98,11 @@ pub fn view<'a, Message: Clone + 'a>(
     has_audio_stream: bool,
     editing_cue: Option<(u64, &'a str)>,
     caption_style: CaptionStylePreset,
+    search_open: bool,
+    search_query: &'a str,
+    replace_query: &'a str,
     whisper_expanded: bool,
+    whisper_cli_available: bool,
     whisper_preset: WhisperModelPreset,
     whisper_language: &'a str,
     whisper_use_gpu: bool,
@@ -422,6 +431,40 @@ pub fn view<'a, Message: Clone + 'a>(
             }
         }
 
+        if !whisper_cli_available && !is_downloading {
+            whisper_col = whisper_col.push(
+                container(
+                    row![
+                        column![
+                            text("whisper-cli not found")
+                                .size(10.5)
+                                .font(theme::FONT_UI_SEMIBOLD)
+                                .color(theme::ACCENT_AMBER),
+                            text("Install the local Whisper engine in 1 click.")
+                                .size(9.5)
+                                .color(theme::TEXT_MUTED),
+                        ]
+                        .spacing(1)
+                        .width(Length::Fill),
+                        hint::tip_left(
+                            button(text("Install").size(10.5).font(theme::FONT_UI_SEMIBOLD))
+                                .padding([4, 9])
+                                .style(theme::secondary_button)
+                                .on_press(on_action(SubtitleAction::InstallWhisperCli)),
+                            "Install whisper-cli Engine",
+                            "Downloads official prebuilt whisper.cpp binaries into SnipMux's local bin folder.",
+                            None,
+                        ),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([5, 7])
+                .width(Length::Fill)
+                .style(theme::callout_banner(theme::ACCENT_AMBER)),
+            );
+        }
+
         match transcribe_phase {
             TranscribePhase::Running(prog) => {
                 whisper_col = whisper_col
@@ -623,10 +666,78 @@ pub fn view<'a, Message: Clone + 'a>(
                 "Creates lossless video clips around all spoken subtitle cues (±150 ms padding), automatically jump-cutting dead air.",
                 None,
             ),
+            container(text("")).width(Length::Fill),
+            hint::tip_left(
+                button(text("Find").size(10.5).font(theme::FONT_UI_MEDIUM))
+                    .padding([3, 7])
+                    .style(theme::tonal_toggle(search_open))
+                    .on_press(on_action(SubtitleAction::ToggleSearchBar)),
+                "Find & Replace Transcript",
+                "Search captions live and bulk find/replace across the entire subtitle track.",
+                Some("Ctrl+F"),
+            ),
         ]
         .spacing(6)
         .align_y(Alignment::Center);
         content = content.push(text_edit_bar);
+
+        let matching_ids: Option<HashSet<u64>> = if search_open && !search_query.trim().is_empty() {
+            Some(sub_track.search_cue_ids(search_query).into_iter().collect())
+        } else {
+            None
+        };
+
+        if search_open {
+            let match_count = matching_ids
+                .as_ref()
+                .map(|m| m.len())
+                .unwrap_or_else(|| sub_track.len());
+            let search_card = container(
+                column![
+                    row![
+                        text_input("Search transcript…", search_query)
+                            .size(11)
+                            .padding([4, 7])
+                            .width(Length::Fill)
+                            .style(theme::studio_text_input)
+                            .on_input(move |s| on_action(SubtitleAction::SearchQueryChanged(s))),
+                        text(format!("{match_count}/{}", sub_track.len()))
+                            .size(10)
+                            .font(Font::MONOSPACE)
+                            .color(theme::TEXT_MUTED),
+                        button(icons::icon(icons::CLOSE, 11.5, theme::TEXT_MUTED))
+                            .padding([4, 5])
+                            .style(theme::ghost_button)
+                            .on_press(on_action(SubtitleAction::ToggleSearchBar)),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                    row![
+                        text_input("Replace with…", replace_query)
+                            .size(11)
+                            .padding([4, 7])
+                            .width(Length::Fill)
+                            .style(theme::studio_text_input)
+                            .on_input(move |s| on_action(SubtitleAction::ReplaceQueryChanged(s)))
+                            .on_submit(on_action(SubtitleAction::ReplaceAllMatches)),
+                        button(text("Replace All").size(10.5).font(theme::FONT_UI_SEMIBOLD))
+                            .padding([4, 8])
+                            .style(theme::secondary_button)
+                            .on_press_maybe(
+                                (!search_query.trim().is_empty() && match_count > 0)
+                                    .then(|| on_action(SubtitleAction::ReplaceAllMatches)),
+                            ),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(5),
+            )
+            .padding([6, 8])
+            .width(Length::Fill)
+            .style(theme::surface_card);
+            content = content.push(search_card);
+        }
 
         // Active cue inspector
         if let Some(active_cue) = sub_track.active_cue() {
@@ -869,10 +980,17 @@ pub fn view<'a, Message: Clone + 'a>(
             content = content.push(inspector);
         }
 
-        // Scrollable cue list (O(1) issue lookup)
+        // Scrollable cue list (O(1) issue lookup, filtered when search is active)
         let active_id = sub_track.active_cue_id();
         let mut cue_list = column![].spacing(4);
+        let mut shown_count = 0usize;
         for (idx, cue) in sub_track.cues().iter().enumerate() {
+            if let Some(ref allowed) = matching_ids
+                && !allowed.contains(&cue.id)
+            {
+                continue;
+            }
+            shown_count += 1;
             let cid = cue.id;
             let cstart = cue.start;
             let is_active = Some(cid) == active_id;
@@ -942,6 +1060,18 @@ pub fn view<'a, Message: Clone + 'a>(
             .on_press(on_action(SubtitleAction::JumpToCue(cid, cstart)));
 
             cue_list = cue_list.push(cue_btn);
+        }
+        if shown_count == 0 {
+            cue_list = cue_list.push(
+                container(
+                    text("No cues match your search query.")
+                        .size(11.5)
+                        .color(theme::TEXT_MUTED),
+                )
+                .padding([12, 8])
+                .width(Length::Fill)
+                .center_x(Length::Fill),
+            );
         }
 
         content = content.push(

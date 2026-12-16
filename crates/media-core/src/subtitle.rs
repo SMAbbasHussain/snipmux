@@ -631,6 +631,56 @@ impl SubtitleTrack {
         fixed
     }
 
+    /// Returns cue IDs matching `query` case-insensitively (empty query returns all cue IDs).
+    pub fn search_cue_ids(&self, query: &str) -> Vec<u64> {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return self.cues.iter().map(|c| c.id).collect();
+        }
+        self.cues
+            .iter()
+            .filter(|c| {
+                c.text.to_lowercase().contains(&needle)
+                    || strip_markup_tags(&c.text).to_lowercase().contains(&needle)
+            })
+            .map(|c| c.id)
+            .collect()
+    }
+
+    /// Replaces all occurrences of `find` with `replace` across every cue in a single undoable
+    /// `"Replace Text"` edit. Returns total number of replacements performed.
+    pub fn find_and_replace_all(
+        &mut self,
+        find: &str,
+        replace: &str,
+        case_sensitive: bool,
+    ) -> usize {
+        if find.is_empty() || self.cues.is_empty() {
+            return 0;
+        }
+        let mut updated: Vec<Option<String>> = Vec::with_capacity(self.cues.len());
+        let mut total_count = 0usize;
+        for cue in &self.cues {
+            let (next, count) = replace_occurrences(&cue.text, find, replace, case_sensitive);
+            if count > 0 {
+                total_count += count;
+                updated.push(Some(next));
+            } else {
+                updated.push(None);
+            }
+        }
+        if total_count == 0 {
+            return 0;
+        }
+        self.push_undo_labeled("Replace Text");
+        for (cue, maybe_new) in self.cues.iter_mut().zip(updated) {
+            if let Some(new_text) = maybe_new {
+                cue.text = new_text;
+            }
+        }
+        total_count
+    }
+
     /// Removes multiple cues by ID in a single undoable edit, returning how many were deleted.
     pub fn delete_cues(&mut self, ids: &[u64]) -> usize {
         if ids.is_empty() || self.cues.is_empty() {
@@ -1381,6 +1431,56 @@ pub fn strip_markup_tags(s: &str) -> String {
     out
 }
 
+fn replace_occurrences(
+    haystack: &str,
+    find: &str,
+    replace: &str,
+    case_sensitive: bool,
+) -> (String, usize) {
+    if find.is_empty() {
+        return (haystack.to_string(), 0);
+    }
+    if case_sensitive {
+        let count = haystack.matches(find).count();
+        if count == 0 {
+            return (haystack.to_string(), 0);
+        }
+        return (haystack.replace(find, replace), count);
+    }
+    // Unicode-safe case-insensitive replacement without ever slicing mid-UTF-8 char.
+    let needle_chars: Vec<char> = find.to_lowercase().chars().collect();
+    if needle_chars.is_empty() {
+        return (haystack.to_string(), 0);
+    }
+    let src_chars: Vec<char> = haystack.chars().collect();
+    let mut out = String::with_capacity(haystack.len());
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < src_chars.len() {
+        let mut matched = true;
+        if i + needle_chars.len() <= src_chars.len() {
+            for (k, &nc) in needle_chars.iter().enumerate() {
+                let mut lower_iter = src_chars[i + k].to_lowercase();
+                if lower_iter.next() != Some(nc) || lower_iter.next().is_some() {
+                    matched = false;
+                    break;
+                }
+            }
+        } else {
+            matched = false;
+        }
+        if matched {
+            out.push_str(replace);
+            count += 1;
+            i += needle_chars.len();
+        } else {
+            out.push(src_chars[i]);
+            i += 1;
+        }
+    }
+    (out, count)
+}
+
 fn split_text_near_middle(text: &str) -> (String, String) {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -1694,5 +1794,53 @@ mod tests {
         let mono = track.to_styled_ass(CaptionStylePreset::MinimalMono);
         assert!(mono.contains("Consolas"));
         assert!(mono.contains(",3,10.0,"));
+    }
+
+    #[test]
+    fn test_search_and_bulk_find_replace_with_undo() {
+        let mut track = SubtitleTrack::new(SubtitleFormat::Srt);
+        let c1 = track
+            .add_cue(
+                TimestampUs::from_millis(0),
+                TimestampUs::from_millis(2_000),
+                "Welcome to snipmux, the fast SnipMux cutter",
+            )
+            .unwrap();
+        let c2 = track
+            .add_cue(
+                TimestampUs::from_millis(2_500),
+                TimestampUs::from_millis(4_000),
+                "Another clip here",
+            )
+            .unwrap();
+        let c3 = track
+            .add_cue(
+                TimestampUs::from_millis(4_500),
+                TimestampUs::from_millis(6_000),
+                "Try SNIPMUX today!",
+            )
+            .unwrap();
+
+        assert_eq!(track.search_cue_ids("snipmux"), vec![c1, c3]);
+        assert_eq!(track.search_cue_ids("clip"), vec![c2]);
+        assert_eq!(track.search_cue_ids(""), vec![c1, c2, c3]);
+
+        // Case-insensitive bulk find/replace across all cues in a single undoable action.
+        let replaced = track.find_and_replace_all("snipmux", "SnipMux Studio", false);
+        assert_eq!(replaced, 3);
+        assert_eq!(
+            track.cues()[0].text,
+            "Welcome to SnipMux Studio, the fast SnipMux Studio cutter"
+        );
+        assert_eq!(track.cues()[2].text, "Try SnipMux Studio today!");
+        assert_eq!(track.undo_label(), Some("Replace Text"));
+
+        assert!(track.undo());
+        assert_eq!(track.cues()[2].text, "Try SNIPMUX today!");
+
+        // Case-sensitive mode matches exact casing only.
+        let exact = track.find_and_replace_all("SNIPMUX", "SnipMux", true);
+        assert_eq!(exact, 1);
+        assert_eq!(track.cues()[2].text, "Try SnipMux today!");
     }
 }

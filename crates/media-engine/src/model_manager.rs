@@ -1,6 +1,10 @@
 use crate::MediaEngineError;
-use crate::transcribe::{WhisperModelPreset, default_models_dir};
+use crate::transcribe::{
+    WhisperModelPreset, default_models_dir, default_whisper_bin_dir, discover_whisper_cli,
+};
+use flate2::read::DeflateDecoder;
 use sha2::{Digest, Sha256};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -217,6 +221,243 @@ pub async fn download_whisper_model(
     Ok(final_path)
 }
 
+const WHISPER_RELEASES_API: &str =
+    "https://api.github.com/repos/ggml-org/whisper.cpp/releases/latest";
+const WHISPER_WIN_X64_FALLBACK: &str =
+    "https://github.com/ggml-org/whisper.cpp/releases/download/v1.7.6/whisper-bin-x64.zip";
+
+/// Extracts regular files from a standard ZIP archive (STORE or DEFLATE) safely into `dest_dir`,
+/// placing the executable and its sibling shared libraries in the same directory with zip-slip protection.
+fn extract_zip_flat_to_dir(
+    zip_bytes: &[u8],
+    dest_dir: &Path,
+) -> Result<Vec<PathBuf>, MediaEngineError> {
+    if zip_bytes.len() < 22 {
+        return Err(MediaEngineError::Parse("ZIP archive is too small".into()));
+    }
+    let search_start = zip_bytes.len().saturating_sub(65_557);
+    let eocd_pos = (search_start..=zip_bytes.len() - 22)
+        .rev()
+        .find(|&i| &zip_bytes[i..i + 4] == b"PK\x05\x06")
+        .ok_or_else(|| {
+            MediaEngineError::Parse("ZIP end-of-central-directory signature not found".into())
+        })?;
+
+    let read_u16 = |off: usize| -> Result<u16, MediaEngineError> {
+        let slice = zip_bytes
+            .get(off..off + 2)
+            .ok_or_else(|| MediaEngineError::Parse("truncated ZIP header".into()))?;
+        Ok(u16::from_le_bytes([slice[0], slice[1]]))
+    };
+    let read_u32 = |off: usize| -> Result<u32, MediaEngineError> {
+        let slice = zip_bytes
+            .get(off..off + 4)
+            .ok_or_else(|| MediaEngineError::Parse("truncated ZIP header".into()))?;
+        Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    };
+
+    let entry_count = read_u16(eocd_pos + 10)? as usize;
+    let cd_offset = read_u32(eocd_pos + 16)? as usize;
+
+    std::fs::create_dir_all(dest_dir)?;
+    let mut extracted = Vec::new();
+    let mut cursor = cd_offset;
+
+    for _ in 0..entry_count {
+        if zip_bytes.get(cursor..cursor + 4) != Some(b"PK\x01\x02".as_slice()) {
+            return Err(MediaEngineError::Parse(
+                "invalid ZIP central directory entry".into(),
+            ));
+        }
+        let method = read_u16(cursor + 10)?;
+        let comp_size = read_u32(cursor + 20)? as usize;
+        let name_len = read_u16(cursor + 28)? as usize;
+        let extra_len = read_u16(cursor + 30)? as usize;
+        let comment_len = read_u16(cursor + 32)? as usize;
+        let local_offset = read_u32(cursor + 42)? as usize;
+
+        let name_bytes = zip_bytes
+            .get(cursor + 46..cursor + 46 + name_len)
+            .ok_or_else(|| MediaEngineError::Parse("truncated ZIP entry name".into()))?;
+        let raw_name = String::from_utf8_lossy(name_bytes);
+        cursor = cursor + 46 + name_len + extra_len + comment_len;
+
+        if raw_name.ends_with('/') || raw_name.ends_with('\\') {
+            continue;
+        }
+        let leaf = raw_name.rsplit(['/', '\\']).next().unwrap_or("").trim();
+        if leaf.is_empty()
+            || leaf == "."
+            || leaf == ".."
+            || leaf.contains(':')
+            || leaf.contains('\0')
+        {
+            continue;
+        }
+
+        if zip_bytes.get(local_offset..local_offset + 4) != Some(b"PK\x03\x04".as_slice()) {
+            return Err(MediaEngineError::Parse(
+                "invalid ZIP local file header".into(),
+            ));
+        }
+        let l_name_len = read_u16(local_offset + 26)? as usize;
+        let l_extra_len = read_u16(local_offset + 28)? as usize;
+        let data_start = local_offset + 30 + l_name_len + l_extra_len;
+        let data_end = data_start
+            .checked_add(comp_size)
+            .ok_or_else(|| MediaEngineError::Parse("ZIP entry size overflow".into()))?;
+        let comp_slice = zip_bytes
+            .get(data_start..data_end)
+            .ok_or_else(|| MediaEngineError::Parse("truncated ZIP entry payload".into()))?;
+
+        let decoded: Vec<u8> = match method {
+            0 => comp_slice.to_vec(),
+            8 => {
+                let mut decoder = DeflateDecoder::new(comp_slice);
+                let mut buf = Vec::new();
+                decoder.read_to_end(&mut buf)?;
+                buf
+            }
+            other => {
+                return Err(MediaEngineError::Parse(format!(
+                    "unsupported ZIP compression method {other} for {leaf}"
+                )));
+            }
+        };
+
+        let out_path = dest_dir.join(leaf);
+        std::fs::write(&out_path, &decoded)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if matches!(leaf, "whisper-cli" | "whisper-cpp") {
+                let _ = std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        extracted.push(out_path);
+    }
+
+    Ok(extracted)
+}
+
+/// Downloads a `whisper-cli` ZIP archive from `url`, extracts its executable + sibling libraries
+/// into `dest_dir`, and returns the verified `whisper-cli` executable path.
+pub async fn install_whisper_cli_from_zip_url(
+    url: &str,
+    dest_dir: &Path,
+    progress_tx: mpsc::UnboundedSender<ModelDownloadProgress>,
+    cancel_rx: watch::Receiver<bool>,
+) -> Result<PathBuf, MediaEngineError> {
+    let zip_path = download_whisper_model(
+        url,
+        dest_dir,
+        "whisper-cli-bundle.zip",
+        None,
+        None,
+        progress_tx.clone(),
+        cancel_rx,
+    )
+    .await?;
+
+    let _ = progress_tx.send(ModelDownloadProgress {
+        downloaded_bytes: 0,
+        total_bytes: None,
+        fraction: 0.96,
+        status: "Extracting whisper-cli binaries…".into(),
+    });
+
+    let zip_bytes = tokio::fs::read(&zip_path).await?;
+    let _ = tokio::fs::remove_file(&zip_path).await;
+
+    let dest_owned = dest_dir.to_path_buf();
+    let extracted =
+        tokio::task::spawn_blocking(move || extract_zip_flat_to_dir(&zip_bytes, &dest_owned))
+            .await
+            .map_err(|e| MediaEngineError::Internal(format!("ZIP extraction panicked: {e}")))??;
+
+    let bin_names: &[&str] = if cfg!(windows) {
+        &["whisper-cli.exe", "whisper-cpp.exe"]
+    } else {
+        &["whisper-cli", "whisper-cpp"]
+    };
+    let found = extracted
+        .into_iter()
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| bin_names.iter().any(|b| b.eq_ignore_ascii_case(n)))
+        })
+        .or_else(|| discover_whisper_cli(None))
+        .ok_or_else(|| {
+            MediaEngineError::Internal(
+                "Downloaded archive did not contain a whisper-cli executable.".into(),
+            )
+        })?;
+
+    let _ = progress_tx.send(ModelDownloadProgress {
+        downloaded_bytes: 1,
+        total_bytes: Some(1),
+        fraction: 1.0,
+        status: format!("Installed whisper-cli: {}", found.display()),
+    });
+    Ok(found)
+}
+
+/// Resolves the latest official `ggml-org/whisper.cpp` prebuilt release archive for the host OS
+/// and installs `whisper-cli` automatically into `default_whisper_bin_dir()`.
+pub async fn install_whisper_cli(
+    progress_tx: mpsc::UnboundedSender<ModelDownloadProgress>,
+    cancel_rx: watch::Receiver<bool>,
+) -> Result<PathBuf, MediaEngineError> {
+    if !cfg!(windows) {
+        return Err(MediaEngineError::Internal(
+            "Prebuilt whisper-cli auto-install is currently provided for Windows x64; on Linux/macOS install whisper.cpp via your package manager (e.g. `brew install whisper-cpp`) or set SNIPMUX_WHISPER_CLI.".into(),
+        ));
+    }
+
+    let _ = progress_tx.send(ModelDownloadProgress {
+        downloaded_bytes: 0,
+        total_bytes: None,
+        fraction: 0.02,
+        status: "Checking latest whisper.cpp release…".into(),
+    });
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .user_agent(concat!("SnipMux/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| MediaEngineError::Internal(format!("HTTP client setup failed: {e}")))?;
+
+    let target_asset = if cfg!(target_arch = "x86") {
+        "whisper-bin-Win32.zip"
+    } else {
+        "whisper-bin-x64.zip"
+    };
+
+    let resolved_url = match client.get(WHISPER_RELEASES_API).send().await {
+        Ok(resp) if resp.status().is_success() => resp
+            .text()
+            .await
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|v| {
+                v.get("assets")?.as_array()?.iter().find_map(|a| {
+                    let name = a.get("name")?.as_str()?;
+                    if name.eq_ignore_ascii_case(target_asset) {
+                        a.get("browser_download_url")?.as_str().map(String::from)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .unwrap_or_else(|| WHISPER_WIN_X64_FALLBACK.to_string()),
+        _ => WHISPER_WIN_X64_FALLBACK.to_string(),
+    };
+
+    let bin_dir = default_whisper_bin_dir();
+    install_whisper_cli_from_zip_url(&resolved_url, &bin_dir, progress_tx, cancel_rx).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,6 +577,102 @@ mod tests {
             leftover_parts.is_empty(),
             "leftover .part files found: {leftover_parts:?}"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    fn build_test_zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
+        use flate2::Compression;
+        use flate2::write::DeflateEncoder;
+        use std::io::Write;
+
+        let mut body = Vec::new();
+        let mut cd = Vec::new();
+        for &(name, data, deflate) in entries {
+            let local_off = body.len() as u32;
+            let (method, payload): (u16, Vec<u8>) = if deflate {
+                let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+                enc.write_all(data).unwrap();
+                (8, enc.finish().unwrap())
+            } else {
+                (0, data.to_vec())
+            };
+            let name_bytes = name.as_bytes();
+            // Local file header
+            body.extend_from_slice(b"PK\x03\x04");
+            body.extend_from_slice(&20u16.to_le_bytes());
+            body.extend_from_slice(&0u16.to_le_bytes());
+            body.extend_from_slice(&method.to_le_bytes());
+            body.extend_from_slice(&0u32.to_le_bytes());
+            body.extend_from_slice(&0u32.to_le_bytes());
+            body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            body.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            body.extend_from_slice(&0u16.to_le_bytes());
+            body.extend_from_slice(name_bytes);
+            body.extend_from_slice(&payload);
+
+            // Central directory header
+            cd.extend_from_slice(b"PK\x01\x02");
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&method.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&local_off.to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+        }
+        let cd_offset = body.len() as u32;
+        let cd_size = cd.len() as u32;
+        body.extend_from_slice(&cd);
+        // End of central directory
+        body.extend_from_slice(b"PK\x05\x06");
+        body.extend_from_slice(&0u16.to_le_bytes());
+        body.extend_from_slice(&0u16.to_le_bytes());
+        body.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        body.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        body.extend_from_slice(&cd_size.to_le_bytes());
+        body.extend_from_slice(&cd_offset.to_le_bytes());
+        body.extend_from_slice(&0u16.to_le_bytes());
+        body
+    }
+
+    #[tokio::test]
+    async fn test_install_whisper_cli_extracts_zip_and_cleans_archive() {
+        let bin_name = if cfg!(windows) {
+            "Release/whisper-cli.exe"
+        } else {
+            "bin/whisper-cli"
+        };
+        let zip_payload = build_test_zip(&[
+            (bin_name, b"#!/bin/sh\necho fake-whisper\n", true),
+            ("Release/ggml-base.dll", b"FAKE_DLL_BYTES", false),
+        ]);
+        let url = spawn_local_file_server(zip_payload, 0).await;
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "snipmux_whisper_cli_inst_{}_{}",
+            std::process::id(),
+            DOWNLOAD_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let (ptx, _prx) = mpsc::unbounded_channel();
+        let (_ctx, crx) = watch::channel(false);
+
+        let installed = install_whisper_cli_from_zip_url(&url, &tmp_dir, ptx, crx)
+            .await
+            .expect("whisper-cli zip install should succeed");
+        assert!(installed.is_file());
+        assert_eq!(installed.parent(), Some(tmp_dir.as_path()));
+        assert!(tmp_dir.join("ggml-base.dll").is_file());
+        assert!(!tmp_dir.join("whisper-cli-bundle.zip").exists());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

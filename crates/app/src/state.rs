@@ -28,9 +28,10 @@ use media_engine::{
     ModelDownloadProgress, SmartCutCodecHints, SubtitleExportMode, ThumbnailStrip, ToolPaths,
     TranscribeProgress, TranscribeRequest, VideoDecoderHandle, WhisperModelPreset, Yuv420Frame,
     capture_frame_snapshot, default_snapshot_filename, detect_black_frames, detect_scene_changes,
-    discover_local_models, download_whisper_preset, extract_embedded_subtitle, probe_media,
-    ranges_from_split_points, run_batch_join, run_lossless_export, run_whisper_transcription,
-    spawn_thumbnail_extraction, spawn_waveform_extraction,
+    discover_local_models, discover_whisper_cli, download_whisper_preset,
+    extract_embedded_subtitle, install_whisper_cli, probe_media, ranges_from_split_points,
+    run_batch_join, run_lossless_export, run_whisper_transcription, spawn_thumbnail_extraction,
+    spawn_waveform_extraction,
 };
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
@@ -119,6 +120,7 @@ pub enum Message {
     EmbeddedSubtitleExtracted(u64, Result<SubtitleTrack, String>),
     WhisperModelPicked(Option<PathBuf>),
     WhisperModelDownloadFinished(u64, Result<PathBuf, String>),
+    WhisperCliInstallFinished(u64, Result<PathBuf, String>),
     TranscribeFinished(u64, Result<SubtitleTrack, String>),
     OpenExportModal,
     ExportModal(ExportModalAction),
@@ -246,6 +248,9 @@ pub struct AppState {
     renaming_segment: Option<(u64, String)>,
     last_segment_click: Option<(u64, Instant)>,
     editing_cue: Option<(u64, String)>,
+    subtitle_search_open: bool,
+    subtitle_search_query: String,
+    subtitle_replace_query: String,
     session: Option<LoadedSession>,
     export_open: bool,
     export_mode: ExportMode,
@@ -272,6 +277,7 @@ pub struct AppState {
     join_progress_rx: Option<mpsc::UnboundedReceiver<ExportProgress>>,
     join_cancel_tx: Option<watch::Sender<bool>>,
     whisper_expanded: bool,
+    whisper_cli_available: bool,
     whisper_preset: WhisperModelPreset,
     whisper_language: String,
     whisper_use_gpu: bool,
@@ -367,6 +373,9 @@ impl AppState {
             renaming_segment: None,
             last_segment_click: None,
             editing_cue: None,
+            subtitle_search_open: false,
+            subtitle_search_query: String::new(),
+            subtitle_replace_query: String::new(),
             session: None,
             export_open: false,
             export_mode: ExportMode::Merge,
@@ -393,6 +402,11 @@ impl AppState {
             join_progress_rx: None,
             join_cancel_tx: None,
             whisper_expanded: true,
+            whisper_cli_available: if cfg!(test) {
+                true
+            } else {
+                discover_whisper_cli(None).is_some()
+            },
             whisper_preset: default_preset,
             whisper_language: prefs.whisper_language,
             whisper_use_gpu: prefs.whisper_use_gpu,
@@ -2118,6 +2132,33 @@ impl AppState {
                 Task::none()
             }
 
+            Message::WhisperCliInstallFinished(job_id, res) => {
+                if job_id != self.model_download_job_id {
+                    return Task::none();
+                }
+                self.model_download_cancel_tx = None;
+                self.model_download_progress_rx = None;
+                match res {
+                    Ok(path) => {
+                        self.model_download_phase = ModelDownloadPhase::Idle;
+                        self.whisper_cli_available = true;
+                        self.status_message =
+                            Some(format!("Installed whisper-cli engine: {}", path.display()));
+                    }
+                    Err(err) => {
+                        if err.contains("cancelled") {
+                            self.model_download_phase = ModelDownloadPhase::Idle;
+                            self.status_message = Some("whisper-cli install cancelled".into());
+                        } else {
+                            self.model_download_phase = ModelDownloadPhase::Error(err.clone());
+                            self.status_message =
+                                Some(format!("whisper-cli install failed: {err}"));
+                        }
+                    }
+                }
+                Task::none()
+            }
+
             Message::TranscribeFinished(job_id, res) => {
                 if job_id != self.transcribe_job_id {
                     return Task::none();
@@ -3355,6 +3396,41 @@ impl AppState {
                 self.status_message = Some(format!("Caption style set to {}", style.label()));
                 Task::none()
             }
+            SubtitleAction::ToggleSearchBar => {
+                self.subtitle_search_open = !self.subtitle_search_open;
+                if !self.subtitle_search_open {
+                    self.subtitle_search_query.clear();
+                    self.subtitle_replace_query.clear();
+                }
+                Task::none()
+            }
+            SubtitleAction::SearchQueryChanged(q) => {
+                self.subtitle_search_query = q;
+                Task::none()
+            }
+            SubtitleAction::ReplaceQueryChanged(r) => {
+                self.subtitle_replace_query = r;
+                Task::none()
+            }
+            SubtitleAction::ReplaceAllMatches => {
+                let find = self.subtitle_search_query.clone();
+                let repl = self.subtitle_replace_query.clone();
+                if let Some(ref mut sess) = self.session
+                    && let Some(ref mut sub) = sess.subtitles
+                {
+                    let count = sub.find_and_replace_all(&find, &repl, false);
+                    if count > 0 {
+                        sess.refresh_subtitle_issues();
+                        self.write_autosave();
+                        self.status_message = Some(format!(
+                            "Replaced {count} occurrence(s) across transcript (Ctrl+Z to undo)"
+                        ));
+                    } else {
+                        self.status_message = Some(format!("No matches found for \"{find}\""));
+                    }
+                }
+                Task::none()
+            }
             SubtitleAction::ShiftAll(delta_us) => {
                 if let Some(ref mut sess) = self.session
                     && let Some(ref mut sub) = sess.subtitles
@@ -3502,6 +3578,38 @@ impl AppState {
                     move |res| Message::WhisperModelDownloadFinished(job_id, res),
                 )
             }
+            SubtitleAction::InstallWhisperCli => {
+                if matches!(
+                    self.model_download_phase,
+                    ModelDownloadPhase::Downloading(_)
+                ) {
+                    return Task::none();
+                }
+                self.model_download_job_id = self.model_download_job_id.saturating_add(1);
+                let job_id = self.model_download_job_id;
+                if let Some(tx) = self.model_download_cancel_tx.take() {
+                    let _ = tx.send(true);
+                }
+                let (prog_tx, prog_rx) = mpsc::unbounded_channel();
+                let (cancel_tx, cancel_rx) = watch::channel(false);
+                self.model_download_progress_rx = Some(prog_rx);
+                self.model_download_cancel_tx = Some(cancel_tx);
+                self.model_download_phase =
+                    ModelDownloadPhase::Downloading(ModelDownloadProgress {
+                        downloaded_bytes: 0,
+                        total_bytes: None,
+                        fraction: 0.0,
+                        status: "Installing whisper-cli engine…".into(),
+                    });
+                Task::perform(
+                    async move {
+                        install_whisper_cli(prog_tx, cancel_rx)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    move |res| Message::WhisperCliInstallFinished(job_id, res),
+                )
+            }
             SubtitleAction::CancelWhisperDownload => {
                 self.model_download_job_id = self.model_download_job_id.saturating_add(1);
                 if let Some(tx) = self.model_download_cancel_tx.take() {
@@ -3573,7 +3681,9 @@ impl AppState {
     }
 
     fn is_typing_in_input(&self) -> bool {
-        self.renaming_segment.is_some() || self.editing_cue.is_some()
+        self.renaming_segment.is_some()
+            || self.editing_cue.is_some()
+            || (self.sidebar_tab == SidebarTab::Subtitles && self.subtitle_search_open)
     }
 
     fn handle_shortcut(&mut self, key: Key, modifiers: Modifiers) -> Task<Message> {
@@ -3614,6 +3724,9 @@ impl AppState {
             if key == Key::Named(Named::Escape) {
                 if self.editing_cue.is_some() {
                     return self.update(Message::Subtitle(SubtitleAction::CancelCueEdit));
+                }
+                if self.subtitle_search_open {
+                    return self.update(Message::Subtitle(SubtitleAction::ToggleSearchBar));
                 }
                 return self.update(Message::Segment(SegmentAction::CancelRename));
             }
@@ -3682,6 +3795,17 @@ impl AppState {
                 "s" if ctrl && modifiers.shift() => self.update(Message::SaveSnapshotDialog),
                 "s" if ctrl => self.update(Message::SaveProjectDialog),
                 "e" if ctrl => self.update(Message::OpenExportModal),
+                "f" if ctrl => {
+                    if self
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| s.subtitles.as_ref().is_some_and(|t| !t.is_empty()))
+                    {
+                        self.sidebar_tab = SidebarTab::Subtitles;
+                        self.subtitle_search_open = true;
+                    }
+                    Task::none()
+                }
                 "z" if ctrl && modifiers.shift() => self.update(Message::Redo),
                 "z" if ctrl => self.update(Message::Undo),
                 "y" if ctrl => self.update(Message::Redo),
@@ -5249,7 +5373,11 @@ impl AppState {
                 sess.info.primary_audio_track().is_some(),
                 editing_cue_ref,
                 self.caption_style,
+                self.subtitle_search_open,
+                &self.subtitle_search_query,
+                &self.subtitle_replace_query,
                 self.whisper_expanded,
+                self.whisper_cli_available,
                 self.whisper_preset,
                 &self.whisper_language,
                 self.whisper_use_gpu,
@@ -6322,5 +6450,40 @@ mod tests {
             CaptionStylePreset::KaraokeHighlight,
         )));
         assert_eq!(app.caption_style, CaptionStylePreset::KaraokeHighlight);
+
+        // Transcript Find & Replace + keyboard focus guard + undo.
+        let mut sub = SubtitleTrack::new(SubtitleFormat::Srt);
+        sub.add_cue(
+            TimestampUs::from_millis(0),
+            TimestampUs::from_millis(2_000),
+            "Hello rustaceans",
+        )
+        .unwrap();
+        app.session.as_mut().unwrap().subtitles = Some(sub);
+        let _ = app.update(Message::SelectSidebarTab(SidebarTab::Subtitles));
+        let _ = app.update(Message::Subtitle(SubtitleAction::ToggleSearchBar));
+        assert!(app.is_typing_in_input());
+        let _ = app.update(Message::Subtitle(SubtitleAction::SearchQueryChanged(
+            "rustaceans".into(),
+        )));
+        let _ = app.update(Message::Subtitle(SubtitleAction::ReplaceQueryChanged(
+            "Rust devs".into(),
+        )));
+        let _ = app.update(Message::Subtitle(SubtitleAction::ReplaceAllMatches));
+        assert_eq!(
+            app.session
+                .as_ref()
+                .unwrap()
+                .subtitles
+                .as_ref()
+                .unwrap()
+                .cues()[0]
+                .text,
+            "Hello Rust devs"
+        );
+        assert_eq!(app.undo_redo_labels().0, Some("Replace Text"));
+        // Escape exits search bar cleanly.
+        let _ = app.handle_shortcut(Key::Named(Named::Escape), Modifiers::empty());
+        assert!(!app.subtitle_search_open);
     }
 }
