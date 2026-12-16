@@ -288,7 +288,7 @@ pub fn build_audio_filter_plan(
         }
         if opts.normalize_lufs {
             stages.push(format!(
-                "{mix_inputs}amix=inputs={count}:duration=longest:dropout_transition=0:normalize=0,loudnorm=I={target:.1}:TP=-1.5:LRA=11[aout0]"
+                "{mix_inputs}amix=inputs={count}:duration=longest:dropout_transition=0:normalize=0,loudnorm=I={target:.1}:TP=-1.5:LRA=11,aresample=48000[aout0]"
             ));
         } else {
             stages.push(format!(
@@ -309,7 +309,9 @@ pub fn build_audio_filter_plan(
             chain.push(format!("volume={gain:.1}dB"));
         }
         if opts.normalize_lufs {
-            chain.push(format!("loudnorm=I={target:.1}:TP=-1.5:LRA=11"));
+            chain.push(format!(
+                "loudnorm=I={target:.1}:TP=-1.5:LRA=11,aresample=48000"
+            ));
         }
         if chain.is_empty() {
             chain.push("anull".to_string());
@@ -468,6 +470,7 @@ mod tests {
         assert!(plan.filter_complex.contains("volume=-6.0dB"));
         assert!(plan.filter_complex.contains("amix=inputs=2"));
         assert!(plan.filter_complex.contains("loudnorm=I=-14.0"));
+        assert!(plan.filter_complex.contains("aresample=48000"));
 
         // Without mixdown, two audio tracks preserve separate output pads.
         opts.mix_audio_tracks = false;
