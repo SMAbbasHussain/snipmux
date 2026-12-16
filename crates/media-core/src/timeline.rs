@@ -1,3 +1,4 @@
+use crate::metadata::ContainerMetadata;
 use crate::probe::{Chapter, KeyframeIndex};
 use crate::subtitle::SubtitleTrack;
 use crate::time::{TimeRange, TimestampUs};
@@ -674,6 +675,10 @@ pub struct ProjectFile {
     pub cut_list: CutList,
     #[serde(default)]
     pub subtitles: Option<SubtitleTrack>,
+    #[serde(default)]
+    pub metadata: ContainerMetadata,
+    #[serde(default)]
+    pub chapters: Vec<Chapter>,
 }
 
 #[derive(Deserialize)]
@@ -690,6 +695,10 @@ struct RawProjectFile {
     cut_list: CutList,
     #[serde(default)]
     subtitles: Option<SubtitleTrack>,
+    #[serde(default)]
+    metadata: ContainerMetadata,
+    #[serde(default)]
+    chapters: Vec<Chapter>,
 }
 
 impl ProjectFile {
@@ -719,6 +728,8 @@ impl ProjectFile {
             selected_streams: raw.selected_streams,
             cut_list,
             subtitles,
+            metadata: raw.metadata,
+            chapters: raw.chapters,
         })
     }
 }
@@ -822,6 +833,8 @@ mod tests {
             selected_streams: vec![0, 1],
             cut_list: cuts.clone(),
             subtitles: None,
+            metadata: ContainerMetadata::default(),
+            chapters: Vec::new(),
         };
         let encoded = project.to_json_pretty().unwrap();
         let decoded = ProjectFile::from_json(&encoded).unwrap();

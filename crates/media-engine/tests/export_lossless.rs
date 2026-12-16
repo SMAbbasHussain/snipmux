@@ -85,6 +85,8 @@ async fn test_lossless_single_cut_zero_reencode() {
         mode: ExportMode::Merge,
         subtitles: None,
         subtitle_export: SubtitleExportMode::None,
+        metadata: Default::default(),
+        chapters: Vec::new(),
     };
 
     let exported = run_lossless_export(&tools, req, tx, cancel_rx)
@@ -173,6 +175,8 @@ async fn test_lossless_multi_segment_merge_with_tricky_filename() {
         mode: ExportMode::Merge,
         subtitles: None,
         subtitle_export: SubtitleExportMode::None,
+        metadata: Default::default(),
+        chapters: Vec::new(),
     };
 
     let exported = run_lossless_export(&tools, req, tx, cancel_rx)
@@ -273,6 +277,8 @@ async fn test_shifted_start_time_cut_alignment() {
         mode: ExportMode::Merge,
         subtitles: None,
         subtitle_export: SubtitleExportMode::None,
+        metadata: Default::default(),
+        chapters: Vec::new(),
     };
 
     run_lossless_export(&tools, req, tx, cancel_rx)
@@ -373,6 +379,8 @@ async fn test_smart_cut_mid_gop_frame_accurate_and_decodable() {
         mode: ExportMode::Merge,
         subtitles: None,
         subtitle_export: SubtitleExportMode::None,
+        metadata: Default::default(),
+        chapters: Vec::new(),
     };
 
     run_lossless_export(&tools, req, tx, cancel_rx)
@@ -461,6 +469,8 @@ async fn test_export_rejects_same_input_output_and_handles_relative_merge_path()
             mode: ExportMode::Merge,
             subtitles: None,
             subtitle_export: SubtitleExportMode::None,
+            metadata: Default::default(),
+            chapters: Vec::new(),
         },
         tx,
         crx,
@@ -491,6 +501,8 @@ async fn test_export_rejects_same_input_output_and_handles_relative_merge_path()
             mode: ExportMode::Merge,
             subtitles: None,
             subtitle_export: SubtitleExportMode::None,
+            metadata: Default::default(),
+            chapters: Vec::new(),
         },
         tx2,
         crx2,
@@ -557,6 +569,105 @@ async fn test_batch_join_lossless_three_clips() {
         "joined 3 x 1.5s clips should be ~4.5s, got {:.3}s",
         info.duration.as_secs_f64()
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_lossless_rotation_metadata_and_chapters_export() {
+    let tools = ToolPaths::discover(None).expect("ffmpeg/ffprobe must be installed");
+    let dir = std::env::temp_dir().join("snipmux_test_meta_rot_chap");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let input = dir.join("src.mp4");
+    let output = dir.join("out_rot_chap.mp4");
+    let st = Command::new(&tools.ffmpeg)
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=4:size=320x180:rate=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=4",
+            "-c:v",
+            "libx264",
+            "-g",
+            "30",
+            "-c:a",
+            "aac",
+            input.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    let info = probe_media(&tools, &input).await.unwrap();
+    let cuts = CutList::new(info.duration);
+    let eff = cuts.effective_cut_ranges(&info.keyframes, SnapMode::PreviousKeyframe);
+
+    let mut chapters = Vec::new();
+    media_core::add_chapter_marker(
+        &mut chapters,
+        TimestampUs::from_millis(2_000),
+        info.duration,
+        "Part Two",
+    );
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let req = ExportRequest {
+        input,
+        output: output.clone(),
+        segments: eff,
+        smart_cut_plans: None,
+        smart_cut_hints: SmartCutCodecHints::from_media_info(&info),
+        selected_streams: info.default_selected_streams(),
+        mode: ExportMode::Merge,
+        subtitles: None,
+        subtitle_export: SubtitleExportMode::None,
+        metadata: media_core::ContainerMetadata {
+            title: "SnipMux Rotated Demo".into(),
+            artist: String::new(),
+            comment: String::new(),
+            rotation: media_core::Rotation::Deg90,
+        },
+        chapters,
+    };
+    run_lossless_export(&tools, req, tx, cancel_rx)
+        .await
+        .unwrap();
+
+    // Verify rotation display matrix via ffprobe.
+    let rot_out = Command::new(&tools.ffprobe)
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream_side_data=rotation",
+            "-of",
+            "default=nw=1:nk=1",
+            output.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let rot_str = String::from_utf8_lossy(&rot_out.stdout);
+    assert!(
+        rot_str.trim().contains("90"),
+        "expected 90-degree rotation side-data, got `{rot_str}`"
+    );
+
+    // Verify chapters round-tripped into the MP4 container!
+    let probed_out = probe_with_ffprobe(&tools, &output).await.unwrap();
+    assert_eq!(probed_out.chapters.len(), 2);
+    assert_eq!(probed_out.chapters[1].title, "Part Two");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

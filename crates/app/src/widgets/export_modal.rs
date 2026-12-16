@@ -1,9 +1,14 @@
 use crate::icons;
 use crate::theme;
 use crate::widgets::hint;
-use iced::widget::{button, column, container, opaque, progress_bar, row, rule, scrollable, text};
+use iced::widget::{
+    button, checkbox, column, container, opaque, progress_bar, row, rule, scrollable, text,
+    text_input,
+};
 use iced::{Alignment, Element, Font, Length};
-use media_core::{CutMode, EffectiveSegment, SubtitleFormat, TimestampUs};
+use media_core::{
+    ContainerMetadata, CutMode, EffectiveSegment, Rotation, SubtitleFormat, TimestampUs,
+};
 use media_engine::{ExportMode, ExportProgress, SubtitleExportMode};
 use std::path::PathBuf;
 
@@ -14,6 +19,9 @@ pub enum ExportModalAction {
     SetMode(ExportMode),
     SetContainer(String),
     SetSubtitleExport(SubtitleExportMode),
+    SetRotation(Rotation),
+    SetMetadataTitle(String),
+    ToggleWriteChapters(bool),
     StartExport,
     CancelExport,
     Close,
@@ -40,6 +48,9 @@ pub fn view<'a, Message: Clone + 'a>(
     container_ext: &str,
     has_subtitles: bool,
     subtitle_mode: SubtitleExportMode,
+    metadata: &'a ContainerMetadata,
+    chapter_count: usize,
+    write_chapters: bool,
     phase: &'a ExportPhase,
     on_action: impl Fn(ExportModalAction) -> Message + Copy + 'a,
 ) -> Element<'a, Message> {
@@ -225,6 +236,55 @@ pub fn view<'a, Message: Clone + 'a>(
     body = body
         .push(setting_row("Output mode", mode_control.into()))
         .push(setting_row("Container", container_control.into()));
+
+    if has_video_stream {
+        let mut rot_btns = row![].spacing(2);
+        for &rot in Rotation::ALL {
+            let active = metadata.rotation == rot;
+            rot_btns = rot_btns.push(hint::tip_top(
+                button(text(rot.label()).size(11).font(if active {
+                    theme::FONT_MONO_SEMIBOLD
+                } else {
+                    Font::MONOSPACE
+                }))
+                .padding([4, 10])
+                .style(theme::segmented_item(active))
+                .on_press_maybe(
+                    (!is_running).then(|| on_action(ExportModalAction::SetRotation(rot))),
+                ),
+                "Lossless Display Rotation",
+                "Rotate video orientation in container header metadata with zero video re-encoding.",
+                None,
+            ));
+        }
+        let rot_control = container(rot_btns).padding(2).style(theme::segmented_track);
+        body = body.push(setting_row("Rotation", rot_control.into()));
+    }
+
+    let title_input = text_input("Optional container title tag…", &metadata.title)
+        .size(11.5)
+        .padding([5, 8])
+        .width(Length::Fill)
+        .style(theme::studio_text_input)
+        .on_input_maybe(
+            (!is_running).then_some(move |s| on_action(ExportModalAction::SetMetadataTitle(s))),
+        );
+    body = body.push(setting_row("Title tag", title_input.into()));
+
+    if chapter_count > 0 && mode == ExportMode::Merge {
+        let chap_toggle = checkbox(write_chapters)
+            .label(format!(
+                "Embed {chapter_count} chapter marker(s) in container"
+            ))
+            .on_toggle_maybe(
+                (!is_running)
+                    .then_some(move |v| on_action(ExportModalAction::ToggleWriteChapters(v))),
+            )
+            .size(14)
+            .text_size(11.5)
+            .style(theme::studio_checkbox);
+        body = body.push(setting_row("Chapters", chap_toggle.into()));
+    }
 
     if has_subtitles {
         let sub_options: &[(&str, SubtitleExportMode, bool, &str)] = &[

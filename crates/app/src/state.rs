@@ -13,9 +13,10 @@ use iced::keyboard::{self, Key, Modifiers, key::Named};
 use iced::widget::{button, canvas, column, container, image, row, rule, slider, stack, text};
 use iced::{Alignment, Color, Element, Event, Font, Length, Padding, Subscription, Task, window};
 use media_core::{
-    CutList, CutMode, JoinItem, MediaInfo, PeakPyramid, ProbeSource, ProjectFile, SilenceConfig,
-    SnapMode, SubtitleFormat, SubtitleIssue, SubtitleLintConfig, SubtitleTrack, TimeRange,
-    TimestampUs, TrackKind, detect_silences_from_pyramid, non_silent_ranges, strip_markup_tags,
+    Chapter, ContainerMetadata, CutList, CutMode, JoinItem, MediaInfo, PeakPyramid, ProbeSource,
+    ProjectFile, SilenceConfig, SnapMode, SubtitleFormat, SubtitleIssue, SubtitleLintConfig,
+    SubtitleTrack, TimeRange, TimestampUs, TrackKind, add_chapter_marker, chapters_from_segments,
+    detect_silences_from_pyramid, non_silent_ranges, strip_markup_tags,
 };
 use media_engine::{
     AudioPlayer, ExportMode, ExportProgress, ExportRequest, HwAccelMode, MasterClock,
@@ -52,6 +53,8 @@ pub struct ExportSnapshot {
     pub export_mode: ExportMode,
     pub export_container: String,
     pub subtitle_export: SubtitleExportMode,
+    pub metadata: ContainerMetadata,
+    pub write_chapters: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -122,6 +125,7 @@ pub enum Message {
 struct LoadedSession {
     info: MediaInfo,
     cut_list: CutList,
+    chapters: Vec<Chapter>,
     subtitles: Option<SubtitleTrack>,
     subtitle_issues: Vec<SubtitleIssue>,
     subtitle_issue_ids: HashSet<u64>,
@@ -224,6 +228,8 @@ pub struct AppState {
     export_open: bool,
     export_mode: ExportMode,
     export_container: String,
+    export_metadata: ContainerMetadata,
+    export_write_chapters: bool,
     subtitle_export: SubtitleExportMode,
     export_phase: ExportPhase,
     export_progress_rx: Option<mpsc::UnboundedReceiver<ExportProgress>>,
@@ -308,6 +314,8 @@ impl AppState {
             export_open: false,
             export_mode: ExportMode::Merge,
             export_container: "mp4".to_string(),
+            export_metadata: ContainerMetadata::default(),
+            export_write_chapters: true,
             subtitle_export: SubtitleExportMode::None,
             export_phase: ExportPhase::Ready,
             export_progress_rx: None,
@@ -557,6 +565,8 @@ impl AppState {
                         selected_streams: sess.selected_streams.iter().copied().collect(),
                         cut_list: sess.cut_list.clone(),
                         subtitles: sess.subtitles.clone(),
+                        metadata: self.export_metadata.clone(),
+                        chapters: sess.chapters.clone(),
                     };
                     match project.to_json_pretty() {
                         Ok(json) => match std::fs::write(&dest, json) {
@@ -657,7 +667,10 @@ impl AppState {
                     info.default_selected_streams().into_iter().collect();
                 let duration = info.duration.max(TimestampUs(1));
                 let mut cut_list = CutList::new(duration);
+                let mut chapters = info.chapters.clone();
                 let mut restored_subtitles: Option<SubtitleTrack> = None;
+                self.export_metadata = ContainerMetadata::default();
+                self.export_write_chapters = true;
 
                 // Restore pending `.snipmux.json` project state paired with this exact open sequence.
                 if let Some((proj_seq, proj)) = self.pending_project.take()
@@ -666,6 +679,10 @@ impl AppState {
                     cut_list = proj.cut_list;
                     cut_list.sanitize_for_duration(duration);
                     restored_subtitles = proj.subtitles;
+                    self.export_metadata = proj.metadata;
+                    if !proj.chapters.is_empty() {
+                        chapters = proj.chapters;
+                    }
                     self.cut_mode = proj.cut_mode;
                     if let Some(c) = proj.export_container
                         && export_modal::CONTAINERS.contains(&c.as_str())
@@ -768,6 +785,7 @@ impl AppState {
                 self.session = Some(LoadedSession {
                     info,
                     cut_list,
+                    chapters,
                     subtitles: restored_subtitles,
                     subtitle_issues,
                     subtitle_issue_ids,
@@ -1589,8 +1607,8 @@ impl AppState {
                     }
                     SegmentAction::LoadChapters => {
                         if let Some(ref mut sess) = self.session {
-                            let count = sess.info.chapters.len();
-                            match sess.cut_list.load_from_chapters(&sess.info.chapters) {
+                            let count = sess.chapters.len();
+                            match sess.cut_list.load_from_chapters(&sess.chapters) {
                                 Ok(()) => {
                                     sess.invalidate_timeline_cache();
                                     self.renaming_segment = None;
@@ -1856,6 +1874,18 @@ impl AppState {
                     self.subtitle_export = sub_mode;
                     Task::none()
                 }
+                ExportModalAction::SetRotation(rot) => {
+                    self.export_metadata.rotation = rot;
+                    Task::none()
+                }
+                ExportModalAction::SetMetadataTitle(title) => {
+                    self.export_metadata.title = title;
+                    Task::none()
+                }
+                ExportModalAction::ToggleWriteChapters(enabled) => {
+                    self.export_write_chapters = enabled;
+                    Task::none()
+                }
                 ExportModalAction::Close => {
                     if !matches!(
                         self.export_phase,
@@ -1895,6 +1925,8 @@ impl AppState {
                         export_mode: self.export_mode,
                         export_container: self.export_container.clone(),
                         subtitle_export: self.subtitle_export,
+                        metadata: self.export_metadata.clone(),
+                        write_chapters: self.export_write_chapters,
                     };
                     let stem = sess
                         .info
@@ -1991,6 +2023,12 @@ impl AppState {
                         snapshot.subtitle_export
                     } else {
                         SubtitleExportMode::None
+                    },
+                    metadata: snapshot.metadata,
+                    chapters: if snapshot.write_chapters {
+                        sess.chapters.clone()
+                    } else {
+                        Vec::new()
                     },
                 };
 
@@ -2294,6 +2332,58 @@ impl AppState {
                     }
                     MenuCommand::LoadChapters => {
                         self.update(Message::Segment(SegmentAction::LoadChapters))
+                    }
+                    MenuCommand::AddChapterAtPlayhead => {
+                        if let Some(ref mut sess) = self.session {
+                            let idx = sess.chapters.len() + 1;
+                            let ph = sess.playhead;
+                            let dur = sess.info.duration;
+                            add_chapter_marker(
+                                &mut sess.chapters,
+                                ph,
+                                dur,
+                                format!("Chapter {idx}"),
+                            );
+                            sess.invalidate_timeline_cache();
+                            self.status_message = Some(format!(
+                                "Added chapter marker at {} ({} total)",
+                                ph.format_hms_ms(),
+                                sess.chapters.len()
+                            ));
+                        }
+                        Task::none()
+                    }
+                    MenuCommand::ChaptersFromClips => {
+                        let snap = self.effective_snap_mode();
+                        if let Some(ref mut sess) = self.session {
+                            let eff = sess
+                                .cut_list
+                                .effective_cut_ranges(&sess.info.keyframes, snap);
+                            let generated = chapters_from_segments(&eff);
+                            let count = generated.len();
+                            sess.chapters = generated;
+                            sess.invalidate_timeline_cache();
+                            self.status_message = Some(format!(
+                                "Generated {count} chapter marker(s) from kept clips"
+                            ));
+                        }
+                        Task::none()
+                    }
+                    MenuCommand::ClearChapters => {
+                        if let Some(ref mut sess) = self.session {
+                            sess.chapters.clear();
+                            sess.invalidate_timeline_cache();
+                            self.status_message = Some("Cleared all chapter markers".into());
+                        }
+                        Task::none()
+                    }
+                    MenuCommand::RotateLosslessCw => {
+                        self.export_metadata.rotation = self.export_metadata.rotation.next_cw();
+                        self.status_message = Some(format!(
+                            "Lossless export rotation set to {}",
+                            self.export_metadata.rotation.label()
+                        ));
+                        Task::none()
                     }
                     MenuCommand::ResetClips => {
                         self.update(Message::Segment(SegmentAction::ResetAll))
@@ -3273,7 +3363,7 @@ impl AppState {
                     .session
                     .as_ref()
                     .is_some_and(|s| s.latest_waveform.is_some()),
-                chapter_count: self.session.as_ref().map_or(0, |s| s.info.chapters.len()),
+                chapter_count: self.session.as_ref().map_or(0, |s| s.chapters.len()),
                 has_subtitles: self
                     .session
                     .as_ref()
@@ -3339,6 +3429,9 @@ impl AppState {
                 &self.export_container,
                 has_subtitles,
                 self.subtitle_export,
+                &self.export_metadata,
+                sess.chapters.len(),
+                self.export_write_chapters,
                 &self.export_phase,
                 Message::ExportModal,
             );
@@ -4147,7 +4240,7 @@ impl AppState {
                 playhead: sess.playhead,
                 cut_list: &sess.cut_list,
                 keyframes: &sess.info.keyframes,
-                chapters: &sess.info.chapters,
+                chapters: &sess.chapters,
                 snap_mode: self.effective_snap_mode(),
                 waveform: sess.latest_waveform.as_ref(),
                 thumbnails: &sess.thumbnails,
@@ -4241,7 +4334,7 @@ impl AppState {
                 &sess.cut_list,
                 &sess.info.keyframes,
                 self.cut_mode,
-                sess.info.chapters.len(),
+                sess.chapters.len(),
                 has_video,
                 sess.latest_waveform.is_some(),
                 self.detect_busy,

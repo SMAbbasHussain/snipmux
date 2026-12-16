@@ -2,7 +2,8 @@ use crate::MediaEngineError;
 use crate::discovery::{ToolPaths, configure_command};
 use crate::subtitles::{SubtitleExportMode, apply_subtitle_to_clip_with_video_flag, replace_file};
 use media_core::{
-    EffectiveSegment, MediaInfo, SmartCutPlan, SubtitleTrack, TimeRange, TimestampUs, TrackKind,
+    Chapter, ContainerMetadata, EffectiveSegment, MediaInfo, Rotation, SmartCutPlan, SubtitleTrack,
+    TimeRange, TimestampUs, TrackKind, remap_chapters_for_merged_ranges, serialize_ffmetadata,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -254,6 +255,10 @@ pub struct ExportRequest {
     /// Optional edited/transcribed subtitle track remapped automatically to match exported cuts.
     pub subtitles: Option<SubtitleTrack>,
     pub subtitle_export: SubtitleExportMode,
+    /// Optional lossless container tags & header display-matrix rotation (zero re-encode).
+    pub metadata: ContainerMetadata,
+    /// Optional chapter markers (in source timeline coordinates; remapped for merged exports).
+    pub chapters: Vec<Chapter>,
 }
 
 #[derive(Debug, Clone)]
@@ -357,6 +362,46 @@ pub async fn run_lossless_export(
     };
 
     // Remap and apply subtitles (Sidecar, SoftMux, or BurnIn) to each produced output clip.
+    let has_meta_step = req.metadata.has_overrides() || !req.chapters.is_empty();
+    let has_video_stream = req
+        .smart_cut_hints
+        .has_selected_video(&req.selected_streams)
+        || req.smart_cut_hints.stream_kinds.is_empty();
+
+    if has_meta_step {
+        let cut_ranges = extract_export_ranges(&req);
+        let is_merge = produced_clips.len() == 1;
+        let remapped_chapters = if is_merge && !req.chapters.is_empty() {
+            remap_chapters_for_merged_ranges(&req.chapters, &cut_ranges)
+        } else {
+            Vec::new()
+        };
+        if req.metadata.has_overrides() || !remapped_chapters.is_empty() {
+            let _ = progress_tx.send(ExportProgress {
+                fraction: 0.96,
+                current_segment: produced_clips.len().max(1),
+                total_segments: produced_clips.len().max(1),
+                status: "Applying lossless metadata, rotation & chapters…".into(),
+            });
+            for clip_path in &produced_clips {
+                let chs = if is_merge {
+                    remapped_chapters.as_slice()
+                } else {
+                    &[]
+                };
+                apply_metadata_rotation_and_chapters(
+                    tools,
+                    clip_path,
+                    &req.metadata,
+                    chs,
+                    has_video_stream,
+                    &mut cancel_rx,
+                )
+                .await?;
+            }
+        }
+    }
+
     // Separate clips are processed in parallel with bounded concurrency for fast multi-clip Burn-In/Soft-Mux.
     if has_sub_step && let Some(ref sub_track) = req.subtitles {
         let cut_ranges = extract_export_ranges(&req);
@@ -484,6 +529,96 @@ pub async fn run_lossless_export(
         },
     });
     Ok(produced_clips)
+}
+
+async fn apply_metadata_rotation_and_chapters(
+    tools: &ToolPaths,
+    clip_path: &Path,
+    metadata: &ContainerMetadata,
+    chapters: &[Chapter],
+    has_video: bool,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<(), MediaEngineError> {
+    let mut tmp_out = TempFileGuard::new(sibling_temp_output(clip_path));
+    let mut meta_guard: Option<TempFileGuard> = None;
+
+    let mut cmd = configure_command(&tools.ffmpeg);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
+    if has_video && metadata.rotation != Rotation::Deg0 {
+        cmd.args([
+            "-display_rotation:v:0",
+            &metadata.rotation.degrees().to_string(),
+        ]);
+    }
+    cmd.arg("-i").arg(clip_path);
+
+    let need_ffmeta = metadata.has_text_tags() || !chapters.is_empty();
+    if need_ffmeta {
+        let uid = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let meta_path =
+            std::env::temp_dir().join(format!("snipmux_ffmeta_{}_{uid}.txt", std::process::id()));
+        let body = serialize_ffmetadata(metadata, chapters);
+        tokio::fs::write(&meta_path, body.as_bytes()).await?;
+        cmd.arg("-i").arg(&meta_path);
+        meta_guard = Some(TempFileGuard::new(meta_path));
+    }
+
+    cmd.args(["-map", "0"]);
+    if need_ffmeta {
+        cmd.args(["-map_metadata", "1"]);
+        if !chapters.is_empty() {
+            cmd.args(["-map_chapters", "1"]);
+        }
+    }
+    cmd.args(["-c", "copy"]);
+    let ext = output_ext(clip_path);
+    if matches!(ext, "mp4" | "mov" | "m4v") {
+        cmd.args(["-movflags", "+faststart"]);
+    }
+
+    let mut child = cmd
+        .arg(tmp_out.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stderr_handle = child.stderr.take().map(|mut err_pipe| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut err_pipe, &mut buf).await;
+            String::from_utf8_lossy(&buf).trim().to_string()
+        })
+    });
+
+    let status = tokio::select! {
+        biased;
+        _ = cancel_rx.changed() => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            drop(meta_guard);
+            return Err(MediaEngineError::Cancelled);
+        }
+        res = child.wait() => res?,
+    };
+    drop(meta_guard);
+
+    if !status.success() {
+        let stderr = match stderr_handle {
+            Some(h) => h.await.unwrap_or_default(),
+            None => String::new(),
+        };
+        return Err(MediaEngineError::ProcessFailed {
+            tool: "ffmpeg",
+            message: if stderr.is_empty() {
+                "lossless metadata/rotation remux failed".into()
+            } else {
+                stderr
+            },
+        });
+    }
+
+    replace_file(tmp_out.path(), clip_path).await?;
+    tmp_out.disarm();
+    Ok(())
 }
 
 fn subtitle_status_label(mode: SubtitleExportMode) -> &'static str {
