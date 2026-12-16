@@ -21,6 +21,8 @@ pub enum SegmentAction {
     CancelRename,
     SetSilenceDb(f32),
     AutoSplitSilence,
+    DetectScenes,
+    TrimBlackFrames,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -29,7 +31,9 @@ pub fn view<'a, Message: Clone + 'a>(
     keyframes: &'a KeyframeIndex,
     cut_mode: CutMode,
     chapter_count: usize,
+    has_video: bool,
     has_waveform: bool,
+    detect_busy: bool,
     silence_cfg: SilenceConfig,
     renaming: Option<(u64, &'a str)>,
     on_action: impl Fn(SegmentAction) -> Message + Copy + 'a,
@@ -165,6 +169,42 @@ pub fn view<'a, Message: Clone + 'a>(
         ),
     ]
     .spacing(6)
+    .align_y(Alignment::Center);
+
+    let visual_detect_bar = row![
+        icons::icon(icons::FILM, 12.5, theme::TEXT_MUTED),
+        text(if detect_busy {
+            "Analyzing video…"
+        } else {
+            "Visual Auto-Cut"
+        })
+        .size(10.5)
+        .color(theme::TEXT_MUTED),
+        container(text("")).width(Length::Fill),
+        hint::tip_left(
+            button(text("Scenes").size(10.5).font(theme::FONT_UI_MEDIUM))
+                .padding([3, 8])
+                .style(theme::secondary_button)
+                .on_press_maybe(
+                    (has_video && !detect_busy).then(|| on_action(SegmentAction::DetectScenes)),
+                ),
+            "Auto-Split Scene Changes",
+            "Scan video frames for hard visual cuts and split the timeline into per-scene clips.",
+            None,
+        ),
+        hint::tip_left(
+            button(text("Trim Black").size(10.5).font(theme::FONT_UI_MEDIUM))
+                .padding([3, 8])
+                .style(theme::secondary_button)
+                .on_press_maybe(
+                    (has_video && !detect_busy).then(|| on_action(SegmentAction::TrimBlackFrames)),
+                ),
+            "Auto-Trim Black Frames",
+            "Detect black intros, outros, and dead transitions (>=0.4s) and keep only non-black clips.",
+            None,
+        ),
+    ]
+    .spacing(5)
     .align_y(Alignment::Center);
 
     let mut list = column![].spacing(6);
@@ -367,6 +407,7 @@ pub fn view<'a, Message: Clone + 'a>(
             quick_actions,
             rule::horizontal(1).style(theme::hairline_rule),
             silence_bar,
+            visual_detect_bar,
             rule::horizontal(1).style(theme::hairline_rule),
             scrollable(list)
                 .height(Length::Fill)

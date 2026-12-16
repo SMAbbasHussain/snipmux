@@ -400,3 +400,67 @@ async fn test_progressive_thumbnail_extraction_and_nearest_lookup() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn test_detect_black_frames_and_scene_changes() {
+    let tools = ToolPaths::discover(None).expect("ffmpeg/ffprobe must be available");
+    let dir = std::env::temp_dir().join("snipmux_test_scene_black");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1.5s black -> 1.5s bright red -> 1.5s testsrc2 checkerboard (hard scene cut at ~1.5s & ~3.0s).
+    let clip = dir.join("black_and_scenes.mp4");
+    let status = Command::new(&tools.ffmpeg)
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=320x180:d=1.5:r=24",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=320x180:d=1.5:r=24",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=320x180:d=1.5:r=24",
+            "-filter_complex",
+            "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]",
+            "-map",
+            "[v]",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            clip.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let info = probe_media(&tools, &clip).await.unwrap();
+    let vid_idx = info.primary_video_track().unwrap().index;
+
+    let blacks = media_engine::detect_black_frames(&tools, &clip, vid_idx, 0.4, 0.1)
+        .await
+        .unwrap();
+    assert!(
+        !blacks.is_empty(),
+        "expected black intro [0..1.5s] to be detected"
+    );
+    assert!(blacks[0].start <= TimestampUs::from_millis(200));
+    assert!(blacks[0].end >= TimestampUs::from_millis(1_200));
+
+    let cuts = media_engine::detect_scene_changes(&tools, &clip, vid_idx, 0.25)
+        .await
+        .unwrap();
+    assert!(
+        !cuts.is_empty(),
+        "expected at least one hard scene change at 1.5s / 3.0s"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

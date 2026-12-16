@@ -13,16 +13,16 @@ use iced::widget::{button, canvas, column, container, image, row, rule, slider, 
 use iced::{Alignment, Color, Element, Event, Font, Length, Padding, Subscription, Task, window};
 use media_core::{
     CutList, CutMode, MediaInfo, PeakPyramid, ProbeSource, ProjectFile, SilenceConfig, SnapMode,
-    SubtitleFormat, SubtitleIssue, SubtitleLintConfig, SubtitleTrack, TimestampUs, TrackKind,
-    detect_silences_from_pyramid, non_silent_ranges, strip_markup_tags,
+    SubtitleFormat, SubtitleIssue, SubtitleLintConfig, SubtitleTrack, TimeRange, TimestampUs,
+    TrackKind, detect_silences_from_pyramid, non_silent_ranges, strip_markup_tags,
 };
 use media_engine::{
     AudioPlayer, ExportMode, ExportProgress, ExportRequest, MasterClock, SmartCutCodecHints,
     SubtitleExportMode, ThumbnailStrip, ToolPaths, TranscribeProgress, TranscribeRequest,
     VideoDecoderHandle, WhisperModelPreset, Yuv420Frame, capture_frame_snapshot,
-    default_snapshot_filename, discover_local_models, extract_embedded_subtitle, probe_media,
-    run_lossless_export, run_whisper_transcription, spawn_thumbnail_extraction,
-    spawn_waveform_extraction,
+    default_snapshot_filename, detect_black_frames, detect_scene_changes, discover_local_models,
+    extract_embedded_subtitle, probe_media, ranges_from_split_points, run_lossless_export,
+    run_whisper_transcription, spawn_thumbnail_extraction, spawn_waveform_extraction,
 };
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
@@ -88,6 +88,8 @@ pub enum Message {
     SelectSidebarTab(SidebarTab),
     Timeline(TimelineEvent),
     Segment(SegmentAction),
+    SceneDetectFinished(u64, Result<Vec<TimestampUs>, String>),
+    BlackDetectFinished(u64, Result<Vec<TimeRange>, String>),
     Subtitle(SubtitleAction),
     SubtitleFilePicked(u64, Option<PathBuf>),
     SubtitleExportPicked(u64, Option<PathBuf>, SubtitleFormat),
@@ -190,6 +192,8 @@ pub struct AppState {
     export_job_id: u64,
     transcribe_job_id: u64,
     extract_sub_job_id: u64,
+    detect_job_id: u64,
+    detect_busy: bool,
     export_dialog_open: bool,
     loading_path: Option<PathBuf>,
     pending_project: Option<(u64, ProjectFile)>,
@@ -258,6 +262,8 @@ impl AppState {
             export_job_id: 0,
             transcribe_job_id: 0,
             extract_sub_job_id: 0,
+            detect_job_id: 0,
+            detect_busy: false,
             export_dialog_open: false,
             loading_path: None,
             pending_project: None,
@@ -1368,6 +1374,62 @@ impl AppState {
                             }
                         }
                     }
+                    SegmentAction::DetectScenes => {
+                        if self.detect_busy {
+                            return Task::none();
+                        }
+                        let (Some(tools), Some(sess)) = (self.tools.clone(), self.session.as_ref())
+                        else {
+                            return Task::none();
+                        };
+                        let Some(vid) = sess.info.primary_video_track() else {
+                            self.status_message =
+                                Some("Scene detection requires a video stream.".into());
+                            return Task::none();
+                        };
+                        self.detect_job_id = self.detect_job_id.saturating_add(1);
+                        let job_id = self.detect_job_id;
+                        self.detect_busy = true;
+                        let input = sess.info.path.clone();
+                        let vid_idx = vid.index;
+                        self.status_message = Some("Scanning video for scene changes…".into());
+                        return Task::perform(
+                            async move {
+                                detect_scene_changes(&tools, &input, vid_idx, 0.30)
+                                    .await
+                                    .map_err(|e| e.to_string())
+                            },
+                            move |res| Message::SceneDetectFinished(job_id, res),
+                        );
+                    }
+                    SegmentAction::TrimBlackFrames => {
+                        if self.detect_busy {
+                            return Task::none();
+                        }
+                        let (Some(tools), Some(sess)) = (self.tools.clone(), self.session.as_ref())
+                        else {
+                            return Task::none();
+                        };
+                        let Some(vid) = sess.info.primary_video_track() else {
+                            self.status_message =
+                                Some("Black-frame detection requires a video stream.".into());
+                            return Task::none();
+                        };
+                        self.detect_job_id = self.detect_job_id.saturating_add(1);
+                        let job_id = self.detect_job_id;
+                        self.detect_busy = true;
+                        let input = sess.info.path.clone();
+                        let vid_idx = vid.index;
+                        self.status_message = Some("Scanning video for black frames…".into());
+                        return Task::perform(
+                            async move {
+                                detect_black_frames(&tools, &input, vid_idx, 0.40, 0.10)
+                                    .await
+                                    .map_err(|e| e.to_string())
+                            },
+                            move |res| Message::BlackDetectFinished(job_id, res),
+                        );
+                    }
                     SegmentAction::Select(id) => {
                         let is_double_tap =
                             self.last_segment_click.is_some_and(|(prev_id, prev_at)| {
@@ -1479,6 +1541,99 @@ impl AppState {
                             self.renaming_segment = None;
                             self.last_segment_click = None;
                         }
+                    }
+                }
+                Task::none()
+            }
+
+            Message::SceneDetectFinished(job_id, res) => {
+                if job_id != self.detect_job_id {
+                    return Task::none();
+                }
+                self.detect_busy = false;
+                match res {
+                    Ok(cuts) => {
+                        if let Some(ref mut sess) = self.session {
+                            let ranges = ranges_from_split_points(
+                                &cuts,
+                                sess.info.duration,
+                                TimestampUs::from_millis(500),
+                            );
+                            if ranges.len() <= 1 {
+                                self.status_message =
+                                    Some("No distinct scene changes detected.".into());
+                            } else {
+                                let labeled: Vec<_> = ranges
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, r)| (r, format!("Scene {}", i + 1)))
+                                    .collect();
+                                match sess.cut_list.replace_with_ranges(&labeled) {
+                                    Ok(()) => {
+                                        sess.invalidate_timeline_cache();
+                                        self.renaming_segment = None;
+                                        self.last_segment_click = None;
+                                        self.status_message = Some(format!(
+                                            "Detected {} scene(s) (Ctrl+Z to undo)",
+                                            labeled.len()
+                                        ));
+                                    }
+                                    Err(e) => self.status_message = Some(e.to_string()),
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => self.status_message = Some(format!("Scene detection failed: {e}")),
+                }
+                Task::none()
+            }
+
+            Message::BlackDetectFinished(job_id, res) => {
+                if job_id != self.detect_job_id {
+                    return Task::none();
+                }
+                self.detect_busy = false;
+                match res {
+                    Ok(blacks) => {
+                        if let Some(ref mut sess) = self.session {
+                            if blacks.is_empty() {
+                                self.status_message =
+                                    Some("No black-frame gaps (>=0.4s) detected.".into());
+                            } else {
+                                let keeps = non_silent_ranges(
+                                    &blacks,
+                                    sess.info.duration,
+                                    TimestampUs::ZERO,
+                                );
+                                if keeps.is_empty() {
+                                    self.status_message = Some(
+                                        "Entire video appears black — kept existing clips.".into(),
+                                    );
+                                } else {
+                                    let labeled: Vec<_> = keeps
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(i, r)| (r, format!("Clip {}", i + 1)))
+                                        .collect();
+                                    match sess.cut_list.replace_with_ranges(&labeled) {
+                                        Ok(()) => {
+                                            sess.invalidate_timeline_cache();
+                                            self.renaming_segment = None;
+                                            self.last_segment_click = None;
+                                            self.status_message = Some(format!(
+                                                "Trimmed {} black gap(s) -> {} clip(s) (Ctrl+Z to undo)",
+                                                blacks.len(),
+                                                labeled.len()
+                                            ));
+                                        }
+                                        Err(e) => self.status_message = Some(e.to_string()),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.status_message = Some(format!("Black-frame detection failed: {e}"))
                     }
                 }
                 Task::none()
@@ -1844,6 +1999,12 @@ impl AppState {
                     MenuCommand::AutoCutSilences => {
                         self.update(Message::Segment(SegmentAction::AutoSplitSilence))
                     }
+                    MenuCommand::DetectScenes => {
+                        self.update(Message::Segment(SegmentAction::DetectScenes))
+                    }
+                    MenuCommand::TrimBlackFrames => {
+                        self.update(Message::Segment(SegmentAction::TrimBlackFrames))
+                    }
                     MenuCommand::LoadChapters => {
                         self.update(Message::Segment(SegmentAction::LoadChapters))
                     }
@@ -1926,6 +2087,8 @@ impl AppState {
                 self.transcribe_progress_rx = None;
                 self.transcribe_phase = TranscribePhase::Idle;
                 self.extract_sub_job_id = self.extract_sub_job_id.saturating_add(1);
+                self.detect_job_id = self.detect_job_id.saturating_add(1);
+                self.detect_busy = false;
                 self.session = None;
                 self.status_message = Some("Closed media — drop or open a new file.".into());
                 Task::none()
@@ -2028,6 +2191,8 @@ impl AppState {
         self.transcribe_phase = TranscribePhase::Idle;
 
         self.extract_sub_job_id = self.extract_sub_job_id.saturating_add(1);
+        self.detect_job_id = self.detect_job_id.saturating_add(1);
+        self.detect_busy = false;
 
         Task::perform(
             async move { probe_media(&tools, &path).await.map_err(|e| e.to_string()) },
@@ -3758,7 +3923,9 @@ impl AppState {
                 &sess.info.keyframes,
                 self.cut_mode,
                 sess.info.chapters.len(),
+                has_video,
                 sess.latest_waveform.is_some(),
+                self.detect_busy,
                 self.silence_cfg,
                 renaming_ref,
                 Message::Segment,

@@ -8,6 +8,7 @@ pub mod discovery;
 pub mod export;
 pub mod ffprobe;
 pub mod probe_pipeline;
+pub mod scene;
 pub mod snapshot;
 pub mod subtitles;
 pub mod thumbnails;
@@ -23,6 +24,7 @@ pub use export::{
 };
 pub use ffprobe::probe_with_ffprobe;
 pub use probe_pipeline::probe_media;
+pub use scene::{detect_black_frames, detect_scene_changes, ranges_from_split_points};
 pub use snapshot::{capture_frame_snapshot, default_snapshot_filename};
 pub use subtitles::{
     SubtitleExportMode, apply_subtitle_to_clip, escape_ffmpeg_filter_path,
