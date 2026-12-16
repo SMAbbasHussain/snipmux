@@ -18,9 +18,9 @@ use media_core::{
     TimestampUs, TrackKind, detect_silences_from_pyramid, non_silent_ranges, strip_markup_tags,
 };
 use media_engine::{
-    AudioPlayer, ExportMode, ExportProgress, ExportRequest, MasterClock, SmartCutCodecHints,
-    SubtitleExportMode, ThumbnailStrip, ToolPaths, TranscribeProgress, TranscribeRequest,
-    VideoDecoderHandle, WhisperModelPreset, Yuv420Frame, capture_frame_snapshot,
+    AudioPlayer, ExportMode, ExportProgress, ExportRequest, HwAccelMode, MasterClock,
+    SmartCutCodecHints, SubtitleExportMode, ThumbnailStrip, ToolPaths, TranscribeProgress,
+    TranscribeRequest, VideoDecoderHandle, WhisperModelPreset, Yuv420Frame, capture_frame_snapshot,
     default_snapshot_filename, detect_black_frames, detect_scene_changes, discover_local_models,
     extract_embedded_subtitle, probe_media, ranges_from_split_points, run_batch_join,
     run_lossless_export, run_whisper_transcription, spawn_thumbnail_extraction,
@@ -69,6 +69,7 @@ pub enum Message {
     Tick,
     TogglePlayPause,
     ToggleMute,
+    ToggleHwAccel,
     SetVolume(f32),
     SetPlaybackRate(f64),
     CyclePlaybackRate,
@@ -211,6 +212,7 @@ pub struct AppState {
     volume: f32,
     muted: bool,
     playback_rate: f64,
+    hw_accel: HwAccelMode,
     show_timeline_thumbnails: bool,
     sidebar_tab: SidebarTab,
     open_menu: Option<TopMenu>,
@@ -294,6 +296,7 @@ impl AppState {
             volume: 1.0,
             muted: false,
             playback_rate: 1.0,
+            hw_accel: HwAccelMode::Off,
             show_timeline_thumbnails: true,
             sidebar_tab: SidebarTab::Segments,
             open_menu: None,
@@ -721,6 +724,7 @@ impl AppState {
                 let tools = self.tools.clone().expect("tools checked before probe");
                 let decoder = if info.primary_video_track().is_some() {
                     let dec = VideoDecoderHandle::spawn(tools.clone(), &info, clock.clone());
+                    dec.set_hw_accel(self.hw_accel);
                     dec.request_scrub_frame(TimestampUs::ZERO);
                     Some(dec)
                 } else {
@@ -964,6 +968,28 @@ impl AppState {
                 if let Some(ref mut sess) = self.session {
                     sess.audio.set_muted(self.muted);
                 }
+                Task::none()
+            }
+
+            Message::ToggleHwAccel => {
+                self.hw_accel = match self.hw_accel {
+                    HwAccelMode::Off => HwAccelMode::Auto,
+                    HwAccelMode::Auto => HwAccelMode::Off,
+                };
+                if let Some(ref sess) = self.session
+                    && let Some(ref dec) = sess.decoder
+                {
+                    dec.set_hw_accel(self.hw_accel);
+                }
+                self.status_message = Some(match self.hw_accel {
+                    HwAccelMode::Auto => {
+                        "Hardware decode enabled (D3D11VA / VAAPI / VideoToolbox for 4K HEVC/AV1)."
+                            .into()
+                    }
+                    HwAccelMode::Off => {
+                        "Hardware decode disabled (low-latency CPU decode active).".into()
+                    }
+                });
                 Task::none()
             }
 
@@ -2276,6 +2302,7 @@ impl AppState {
                     MenuCommand::CycleCutMode => self.update(Message::CycleCutMode),
                     MenuCommand::TogglePlayPause => self.update(Message::TogglePlayPause),
                     MenuCommand::ToggleMute => self.update(Message::ToggleMute),
+                    MenuCommand::ToggleHwAccel => self.update(Message::ToggleHwAccel),
                     MenuCommand::SetPlaybackRate(r) => self.update(Message::SetPlaybackRate(r)),
                     MenuCommand::StepFrame(d) => self.update(Message::StepFrames(d)),
                     MenuCommand::StepKeyframe(d) => self.update(Message::StepKeyframe(d)),
@@ -3257,6 +3284,7 @@ impl AppState {
                 can_redo,
                 playing: self.session.as_ref().is_some_and(|s| s.playing),
                 muted: self.muted,
+                hw_accel_enabled: self.hw_accel == HwAccelMode::Auto,
                 playback_rate: self.playback_rate,
                 cut_mode: self.cut_mode,
                 sidebar_tab: self.sidebar_tab,

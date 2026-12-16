@@ -4,7 +4,7 @@ use media_core::{ColorSpace, MediaInfo, TimestampUs};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::sync::watch;
@@ -27,6 +27,16 @@ pub struct Yuv420Frame {
     pub y: Arc<[u8]>,
     pub u: Arc<[u8]>,
     pub v: Arc<[u8]>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HwAccelMode {
+    /// Software CPU decoding (lowest cold-start latency on 720p/1080p H.264).
+    #[default]
+    Off,
+    /// Platform GPU decoding (`-hwaccel auto`: D3D11VA / VAAPI / VideoToolbox) for heavy 4K HEVC/AV1,
+    /// with automatic CPU fallback if the GPU rejects a codec or pixel format.
+    Auto,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +71,7 @@ pub struct VideoDecoderHandle {
     completed_scrub_seq: Arc<AtomicU64>,
     active_workers: Arc<AtomicUsize>,
     peak_active_workers: Arc<AtomicUsize>,
+    hw_accel: Arc<AtomicBool>,
     preview_width: u32,
     preview_height: u32,
 }
@@ -90,6 +101,7 @@ impl VideoDecoderHandle {
         let completed_scrub_seq = Arc::new(AtomicU64::new(0));
         let active_workers = Arc::new(AtomicUsize::new(0));
         let peak_active_workers = Arc::new(AtomicUsize::new(0));
+        let hw_accel = Arc::new(AtomicBool::new(false));
 
         if let Some(vid_idx) = video_stream_idx {
             tokio::spawn(decoder_actor_loop(
@@ -107,6 +119,7 @@ impl VideoDecoderHandle {
                 completed_scrub_seq.clone(),
                 active_workers.clone(),
                 peak_active_workers.clone(),
+                hw_accel.clone(),
             ));
         }
 
@@ -118,8 +131,22 @@ impl VideoDecoderHandle {
             completed_scrub_seq,
             active_workers,
             peak_active_workers,
+            hw_accel,
             preview_width: preview_w,
             preview_height: preview_h,
+        }
+    }
+
+    pub fn set_hw_accel(&self, mode: HwAccelMode) {
+        self.hw_accel
+            .store(mode == HwAccelMode::Auto, Ordering::Relaxed);
+    }
+
+    pub fn hw_accel(&self) -> HwAccelMode {
+        if self.hw_accel.load(Ordering::Relaxed) {
+            HwAccelMode::Auto
+        } else {
+            HwAccelMode::Off
         }
     }
 
@@ -215,6 +242,7 @@ async fn decoder_actor_loop(
     completed_scrub_seq: Arc<AtomicU64>,
     active_workers: Arc<AtomicUsize>,
     peak_active_workers: Arc<AtomicUsize>,
+    hw_accel: Arc<AtomicBool>,
 ) {
     let frame_step_us = (1_000_000.0 / fps).round() as i64;
     let y_len = (width as usize) * (height as usize);
@@ -241,10 +269,18 @@ async fn decoder_actor_loop(
                     requested_pts
                 };
                 let _guard = WorkerGuard::enter(active_workers.clone(), &peak_active_workers);
+                let use_hw = hw_accel.load(Ordering::Relaxed);
+                let mut attempts = if use_hw {
+                    [true, false].as_slice()
+                } else {
+                    [false].as_slice()
+                };
+                let mut decoded_ok = false;
 
-                let mut command = configure_command(&tools.ffmpeg);
-                command
-                    .args([
+                while let Some((&try_hw, rest)) = attempts.split_first() {
+                    attempts = rest;
+                    let mut command = configure_command(&tools.ffmpeg);
+                    command.args([
                         "-hide_banner",
                         "-loglevel",
                         "error",
@@ -252,62 +288,68 @@ async fn decoder_actor_loop(
                         "524288",
                         "-analyzeduration",
                         "500000",
-                        "-ss",
-                        &seek_pts.format_ffmpeg_secs(),
-                        "-i",
-                    ])
-                    .arg(&path)
-                    .args([
-                        "-map",
-                        &map_spec,
-                        "-an",
-                        "-sn",
-                        "-dn",
-                        "-frames:v",
-                        "1",
-                        "-vf",
-                        &format!("scale={width}:{height}:flags=fast_bilinear"),
-                        "-pix_fmt",
-                        "yuv420p",
-                        "-f",
-                        "rawvideo",
-                        "pipe:1",
-                    ])
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null());
-
-                let Ok(mut child) = command.spawn() else {
-                    completed_scrub_seq.fetch_max(seq, Ordering::SeqCst);
-                    if !cmd_rx.has_changed().unwrap_or(false) && cmd_rx.changed().await.is_err() {
-                        break 'actor;
+                    ]);
+                    if try_hw {
+                        command.args(["-hwaccel", "auto"]);
                     }
-                    continue 'actor;
-                };
-                let Some(mut stdout) = child.stdout.take() else {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    completed_scrub_seq.fetch_max(seq, Ordering::SeqCst);
-                    continue 'actor;
-                };
+                    command
+                        .args(["-ss", &seek_pts.format_ffmpeg_secs(), "-i"])
+                        .arg(&path)
+                        .args([
+                            "-map",
+                            &map_spec,
+                            "-an",
+                            "-sn",
+                            "-dn",
+                            "-frames:v",
+                            "1",
+                            "-vf",
+                            &format!("scale={width}:{height}:flags=fast_bilinear"),
+                            "-pix_fmt",
+                            "yuv420p",
+                            "-f",
+                            "rawvideo",
+                            "pipe:1",
+                        ])
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null());
 
-                let read_result = tokio::select! {
-                    biased;
-                    changed = cmd_rx.changed() => {
+                    let Ok(mut child) = command.spawn() else {
+                        continue;
+                    };
+                    let Some(mut stdout) = child.stdout.take() else {
                         let _ = child.kill().await;
                         let _ = child.wait().await;
-                        if changed.is_err() {
-                            break 'actor;
+                        continue;
+                    };
+
+                    let read_result = tokio::select! {
+                        biased;
+                        changed = cmd_rx.changed() => {
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            if changed.is_err() {
+                                break 'actor;
+                            }
+                            continue 'actor;
                         }
-                        continue 'actor;
+                        res = stdout.read_exact(&mut buf) => {
+                            let _ = child.wait().await;
+                            res
+                        }
+                    };
+
+                    if read_result.is_ok() {
+                        decoded_ok = true;
+                        break;
                     }
-                    res = stdout.read_exact(&mut buf) => {
-                        let _ = child.wait().await;
-                        res
+                    if try_hw {
+                        tracing::warn!("hardware scrub decode failed; falling back to CPU");
                     }
-                };
+                }
 
                 if !cmd_rx.has_changed().unwrap_or(true) {
-                    if read_result.is_ok() {
+                    if decoded_ok {
                         let gen_id = GLOBAL_FRAME_GEN.fetch_add(1, Ordering::Relaxed);
                         let frame = build_yuv_frame(
                             gen_id,
@@ -334,21 +376,23 @@ async fn decoder_actor_loop(
             DecoderCommand::Play { from, epoch, .. } => {
                 let start_pts = from.clamp(TimestampUs::ZERO, duration);
                 let _guard = WorkerGuard::enter(active_workers.clone(), &peak_active_workers);
+                let try_hw = hw_accel.load(Ordering::Relaxed);
 
                 let mut command = configure_command(&tools.ffmpeg);
+                command.args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-probesize",
+                    "524288",
+                    "-analyzeduration",
+                    "500000",
+                ]);
+                if try_hw {
+                    command.args(["-hwaccel", "auto"]);
+                }
                 command
-                    .args([
-                        "-hide_banner",
-                        "-loglevel",
-                        "error",
-                        "-probesize",
-                        "524288",
-                        "-analyzeduration",
-                        "500000",
-                        "-ss",
-                        &start_pts.format_ffmpeg_secs(),
-                        "-i",
-                    ])
+                    .args(["-ss", &start_pts.format_ffmpeg_secs(), "-i"])
                     .arg(&path)
                     .args([
                         "-map",

@@ -17,7 +17,9 @@ pub mod transcribe;
 pub mod waveform_job;
 
 pub use audio::{AudioPlayer, MasterClock};
-pub use decoder::{DecoderStats, VideoDecoderHandle, Yuv420Frame, compute_even_preview_dims};
+pub use decoder::{
+    DecoderStats, HwAccelMode, VideoDecoderHandle, Yuv420Frame, compute_even_preview_dims,
+};
 pub use discovery::ToolPaths;
 pub use export::{
     ExportMode, ExportProgress, ExportRequest, SmartCutCodecHints, format_concat_manifest,
