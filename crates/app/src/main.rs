@@ -1,3 +1,4 @@
+mod icons;
 mod state;
 mod theme;
 mod widgets;

@@ -1,5 +1,5 @@
 use crate::theme;
-use iced::widget::{checkbox, column, container, row, scrollable, text};
+use iced::widget::{checkbox, column, container, row, rule, scrollable, text};
 use iced::{Alignment, Element, Font, Length};
 use media_core::{TrackInfo, TrackKind};
 use std::collections::BTreeSet;
@@ -10,16 +10,19 @@ pub fn view<'a, Message: Clone + 'a>(
     on_toggle: impl Fn(usize) -> Message + Copy + 'a,
 ) -> Element<'a, Message> {
     let header = row![
-        text("STREAMS").size(11).color(theme::TEXT_MUTED),
-        text(format!("{}/{}", selected.len(), tracks.len()))
+        text("STREAMS")
+            .size(10.5)
+            .font(theme::FONT_MONO_SEMIBOLD)
+            .color(theme::TEXT_MUTED),
+        container(text("")).width(Length::Fill),
+        text(format!("{} / {} mapped", selected.len(), tracks.len()))
             .size(11)
-            .font(Font::MONOSPACE)
-            .color(theme::ACCENT_CYAN),
+            .font(theme::FONT_MONO_MEDIUM)
+            .color(theme::ACCENT_TEAL),
     ]
-    .spacing(8)
     .align_y(Alignment::Center);
 
-    let mut body = column![header].spacing(8);
+    let mut body = column![header, rule::horizontal(1).style(theme::hairline_rule)].spacing(8);
     if selected.is_empty() {
         body = body.push(
             container(
@@ -27,9 +30,9 @@ pub fn view<'a, Message: Clone + 'a>(
                     .size(11)
                     .color(theme::ACCENT_AMBER),
             )
-            .padding([5, 8])
+            .padding([6, 9])
             .width(Length::Fill)
-            .style(theme::pill_badge(theme::ACCENT_AMBER)),
+            .style(theme::callout_banner(theme::ACCENT_AMBER)),
         );
     }
 
@@ -37,8 +40,8 @@ pub fn view<'a, Message: Clone + 'a>(
     for t in tracks {
         let is_selected = selected.contains(&t.index);
         let (kind_tag, badge_color) = match t.kind {
-            TrackKind::Video => ("VID", theme::ACCENT_CYAN),
-            TrackKind::Audio => ("AUD", theme::ACCENT_BLUE),
+            TrackKind::Video => ("VID", theme::ACCENT_TEAL),
+            TrackKind::Audio => ("AUD", theme::ACCENT_ICE),
             TrackKind::Subtitle => ("SUB", theme::ACCENT_AMBER),
             TrackKind::Data => ("DAT", theme::TEXT_MUTED),
             TrackKind::Other => ("OTH", theme::TEXT_MUTED),
@@ -46,7 +49,7 @@ pub fn view<'a, Message: Clone + 'a>(
 
         let mut details = vec![t.codec_name.to_ascii_uppercase()];
         if let (Some(w), Some(h)) = (t.width, t.height) {
-            details.push(format!("{w}x{h}"));
+            details.push(format!("{w}×{h}"));
         }
         if let (Some(n), Some(d)) = (t.fps_num, t.fps_den)
             && d > 0
@@ -63,9 +66,9 @@ pub fn view<'a, Message: Clone + 'a>(
             details.push(lang.to_ascii_uppercase());
         }
 
-        let badge = container(text(kind_tag).size(10).font(Font::MONOSPACE))
+        let badge = container(text(kind_tag).size(9.5).font(theme::FONT_MONO_SEMIBOLD))
             .padding([2, 5])
-            .style(theme::pill_badge(badge_color));
+            .style(theme::micro_badge(badge_color));
 
         let mut info_col = column![
             text(format!("#{}  {}", t.index, details.join(" · ")))
@@ -91,26 +94,30 @@ pub fn view<'a, Message: Clone + 'a>(
             row![
                 checkbox(is_selected)
                     .on_toggle(move |_| on_toggle(idx))
-                    .size(15),
+                    .size(14)
+                    .style(theme::studio_checkbox),
                 badge,
                 info_col,
             ]
             .spacing(8)
             .align_y(Alignment::Center),
         )
-        .padding([6, 8])
+        .padding([8, 10])
         .width(Length::Fill)
-        .style(theme::panel_card);
+        .style(theme::flat_row_card(false, is_selected));
 
         list = list.push(row_widget);
     }
 
-    body = body.push(scrollable(list).height(Length::Fill));
+    body = body.push(
+        scrollable(list)
+            .height(Length::Fill)
+            .style(theme::studio_scrollable),
+    );
 
     container(body)
-        .padding(10)
+        .padding([10, 12])
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(theme::panel_card)
         .into()
 }

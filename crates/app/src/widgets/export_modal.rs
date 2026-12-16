@@ -1,5 +1,6 @@
+use crate::icons;
 use crate::theme;
-use iced::widget::{button, column, container, opaque, progress_bar, row, scrollable, text};
+use iced::widget::{button, column, container, opaque, progress_bar, row, rule, scrollable, text};
 use iced::{Alignment, Element, Font, Length};
 use media_core::{CutMode, EffectiveSegment, SubtitleFormat, TimestampUs};
 use media_engine::{ExportMode, ExportProgress, SubtitleExportMode};
@@ -49,35 +50,53 @@ pub fn view<'a, Message: Clone + 'a>(
 
     let (title_label, badge_text, badge_color) = if is_burn_in {
         (
-            "Burn-In Subtitle Export",
+            "Export with Burned-In Subtitles",
             "VIDEO RE-ENCODE · AUDIO COPY".to_string(),
-            theme::ACCENT_BLUE,
+            theme::ACCENT_ICE,
         )
     } else {
         match cut_mode {
             CutMode::SmartCut if smart_reencode_edges > 0 => (
                 "Smart Cut Export",
-                format!("SMART CUT · {smart_reencode_edges} PARTIAL GOP"),
-                theme::ACCENT_BLUE,
+                format!("{smart_reencode_edges} PARTIAL GOP"),
+                theme::ACCENT_ICE,
             ),
             CutMode::SmartCut => (
                 "Smart Cut Export",
-                "100% STREAM COPY (ALIGNED)".to_string(),
-                theme::ACCENT_CYAN,
+                "100% STREAM COPY".to_string(),
+                theme::ACCENT_TEAL,
             ),
             CutMode::KeyframeSnap(_) => (
-                "Lossless Export (-c copy)",
+                "Lossless Stream Copy Export",
                 "ZERO RE-ENCODE".to_string(),
-                theme::ACCENT_CYAN,
+                theme::ACCENT_TEAL,
             ),
         }
     };
 
+    let close_x = button(icons::icon(
+        icons::CLOSE,
+        14.0,
+        if is_running {
+            theme::TEXT_DISABLED
+        } else {
+            theme::TEXT_MUTED
+        },
+    ))
+    .padding([5, 6])
+    .style(theme::ghost_button)
+    .on_press_maybe((!is_running).then(|| on_action(ExportModalAction::Close)));
+
     let title_row = row![
-        text(title_label).size(17).color(theme::TEXT_PRIMARY),
-        container(text(badge_text).size(10).font(Font::MONOSPACE))
+        text(title_label)
+            .size(16.5)
+            .font(theme::FONT_UI_SEMIBOLD)
+            .color(theme::TEXT_PRIMARY),
+        container(text(badge_text).size(9.5).font(theme::FONT_MONO_SEMIBOLD))
             .padding([3, 7])
-            .style(theme::pill_badge(badge_color)),
+            .style(theme::micro_badge(badge_color)),
+        container(text("")).width(Length::Fill),
+        close_x,
     ]
     .spacing(10)
     .align_y(Alignment::Center);
@@ -88,61 +107,103 @@ pub fn view<'a, Message: Clone + 'a>(
         TimestampUs(total_us).format_hms_ms(),
         stream_count
     ))
-    .size(12)
+    .size(11.5)
     .font(Font::MONOSPACE)
     .color(theme::TEXT_MUTED);
 
-    let mut body = column![title_row, summary].spacing(10);
+    let mut body = column![
+        column![title_row, summary].spacing(4),
+        rule::horizontal(1).style(theme::hairline_rule),
+    ]
+    .spacing(14);
 
     if has_keyframe_warning {
         body = body.push(
             container(
-                text("Warning: One or more segments start between keyframes (Exact mode). Stream copy may freeze briefly until the next IDR keyframe. Switch to Previous Keyframe snap or Smart Cut for instant clean playback.")
-                    .size(11.0)
+                text("One or more segments start between keyframes (Exact mode). Stream copy may freeze briefly until the next IDR frame — use Prev KF or Smart Cut for clean playback.")
+                    .size(11.5)
                     .color(theme::ACCENT_AMBER),
             )
-            .padding(8)
+            .padding([8, 10])
             .width(Length::Fill)
-            .style(theme::pill_badge(theme::ACCENT_AMBER)),
+            .style(theme::callout_banner(theme::ACCENT_AMBER)),
         );
     }
 
-    // Export mode toggle
-    let mode_row = row![
-        text("Multi-segment:").size(12).color(theme::TEXT_MUTED),
-        button(text("Merge into 1 file").size(11.5))
-            .padding([5, 11])
-            .style(theme::active_pill_button(mode == ExportMode::Merge))
+    // Aligned 2-column settings grid
+    let setting_row = |label: &'static str, control: Element<'a, Message>| {
+        row![
+            text(label)
+                .size(12)
+                .font(theme::FONT_UI_MEDIUM)
+                .color(theme::TEXT_SECONDARY)
+                .width(Length::Fixed(108.0)),
+            control,
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center)
+    };
+
+    let mode_control = container(
+        row![
+            button(
+                text("Merge into 1 file")
+                    .size(11.5)
+                    .font(if mode == ExportMode::Merge {
+                        theme::FONT_UI_SEMIBOLD
+                    } else {
+                        theme::FONT_UI_MEDIUM
+                    }),
+            )
+            .padding([5, 12])
+            .style(theme::segmented_item(mode == ExportMode::Merge))
             .on_press_maybe(
                 (!is_running).then(|| on_action(ExportModalAction::SetMode(ExportMode::Merge)))
             ),
-        button(text("Separate clips").size(11.5))
-            .padding([5, 11])
-            .style(theme::active_pill_button(mode == ExportMode::Separate))
+            button(
+                text("Separate clips")
+                    .size(11.5)
+                    .font(if mode == ExportMode::Separate {
+                        theme::FONT_UI_SEMIBOLD
+                    } else {
+                        theme::FONT_UI_MEDIUM
+                    }),
+            )
+            .padding([5, 12])
+            .style(theme::segmented_item(mode == ExportMode::Separate))
             .on_press_maybe(
                 (!is_running).then(|| on_action(ExportModalAction::SetMode(ExportMode::Separate)))
             ),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
+        ]
+        .spacing(2),
+    )
+    .padding(2)
+    .style(theme::segmented_track);
 
-    // Container format selector
-    let mut container_row = row![text("Container:").size(12).color(theme::TEXT_MUTED)]
-        .spacing(8)
-        .align_y(Alignment::Center);
+    let mut container_btns = row![].spacing(2);
     for &ext in CONTAINERS {
+        let active = container_ext == ext;
         let ext_owned = ext.to_string();
-        container_row = container_row.push(
-            button(text(format!(".{ext}")).size(11.5).font(Font::MONOSPACE))
-                .padding([5, 10])
-                .style(theme::active_pill_button(container_ext == ext))
-                .on_press_maybe(
-                    (!is_running).then(|| on_action(ExportModalAction::SetContainer(ext_owned))),
-                ),
+        container_btns = container_btns.push(
+            button(text(format!(".{ext}")).size(11.5).font(if active {
+                theme::FONT_MONO_SEMIBOLD
+            } else {
+                Font::MONOSPACE
+            }))
+            .padding([5, 12])
+            .style(theme::segmented_item(active))
+            .on_press_maybe(
+                (!is_running).then(|| on_action(ExportModalAction::SetContainer(ext_owned))),
+            ),
         );
     }
+    let container_control = container(container_btns)
+        .padding(2)
+        .style(theme::segmented_track);
 
-    body = body.push(mode_row).push(container_row);
+    body = body
+        .push(setting_row("Output mode", mode_control.into()))
+        .push(setting_row("Container", container_control.into()));
 
     if has_subtitles {
         let sub_options: &[(&str, SubtitleExportMode, bool)] = &[
@@ -160,31 +221,36 @@ pub fn view<'a, Message: Clone + 'a>(
             ("Soft-Mux", SubtitleExportMode::SoftMux, true),
             ("Burn-In", SubtitleExportMode::BurnIn, has_video_stream),
         ];
-        let mut sub_row = row![text("Subtitles:").size(12).color(theme::TEXT_MUTED)]
-            .spacing(6)
-            .align_y(Alignment::Center);
+        let mut sub_btns = row![].spacing(2);
         for &(label, opt, enabled) in sub_options {
-            sub_row = sub_row.push(
-                button(text(label).size(11.0).font(Font::MONOSPACE))
-                    .padding([5, 9])
-                    .style(theme::active_pill_button(subtitle_mode == opt))
-                    .on_press_maybe(
-                        (!is_running && enabled)
-                            .then(|| on_action(ExportModalAction::SetSubtitleExport(opt))),
-                    ),
+            let active = subtitle_mode == opt;
+            sub_btns = sub_btns.push(
+                button(text(label).size(11).font(if active {
+                    theme::FONT_MONO_SEMIBOLD
+                } else {
+                    Font::MONOSPACE
+                }))
+                .padding([5, 9])
+                .style(theme::segmented_item(active))
+                .on_press_maybe(
+                    (!is_running && enabled)
+                        .then(|| on_action(ExportModalAction::SetSubtitleExport(opt))),
+                ),
             );
         }
-        body = body.push(sub_row);
+        let sub_control = container(sub_btns).padding(2).style(theme::segmented_track);
+        body = body.push(setting_row("Subtitles", sub_control.into()));
+
         if subtitle_mode == SubtitleExportMode::BurnIn {
             body = body.push(
                 container(
                     text("Burn-In hardcodes remapped ASS captions into video pixels (re-encodes video, stream-copies audio).")
-                        .size(11.0)
-                        .color(theme::ACCENT_BLUE),
+                        .size(11)
+                        .color(theme::ACCENT_ICE),
                 )
-                .padding(8)
+                .padding([8, 10])
                 .width(Length::Fill)
-                .style(theme::pill_badge(theme::ACCENT_BLUE)),
+                .style(theme::callout_banner(theme::ACCENT_ICE)),
             );
         }
     }
@@ -194,15 +260,18 @@ pub fn view<'a, Message: Clone + 'a>(
         ExportPhase::Running(prog) => {
             body = body.push(
                 column![
-                    progress_bar(0.0..=1.0, prog.fraction).girth(8),
+                    progress_bar(0.0..=1.0, prog.fraction)
+                        .girth(7)
+                        .style(theme::studio_progress_bar),
                     row![
-                        text(&prog.status).size(12).color(theme::TEXT_PRIMARY),
+                        text(&prog.status).size(11.5).color(theme::TEXT_SECONDARY),
+                        container(text("")).width(Length::Fill),
                         text(format!("{:.0}%", prog.fraction * 100.0))
-                            .size(12)
-                            .font(Font::MONOSPACE)
-                            .color(theme::ACCENT_CYAN),
+                            .size(11.5)
+                            .font(theme::FONT_MONO_SEMIBOLD)
+                            .color(theme::ACCENT_TEAL),
                     ]
-                    .spacing(10),
+                    .align_y(Alignment::Center),
                 ]
                 .spacing(6),
             );
@@ -210,13 +279,13 @@ pub fn view<'a, Message: Clone + 'a>(
         ExportPhase::Cancelling => {
             body = body.push(
                 container(
-                    text("Cancelling export and cleaning up temporary files...")
-                        .size(12)
+                    text("Cancelling export and cleaning up temporary files…")
+                        .size(11.5)
                         .color(theme::ACCENT_AMBER),
                 )
-                .padding(8)
+                .padding([8, 10])
                 .width(Length::Fill)
-                .style(theme::pill_badge(theme::ACCENT_AMBER)),
+                .style(theme::callout_banner(theme::ACCENT_AMBER)),
             );
         }
         ExportPhase::Done(paths) => {
@@ -236,26 +305,30 @@ pub fn view<'a, Message: Clone + 'a>(
                 text(label)
                     .size(11.5)
                     .font(Font::MONOSPACE)
-                    .color(theme::ACCENT_CYAN),
+                    .color(theme::ACCENT_TEAL),
             ]
             .spacing(8);
             if let Some(p) = first
                 && let Some(dir) = p.parent()
             {
                 done_col = done_col.push(
-                    button(text("Open Output Folder").size(11.5))
-                        .padding([6, 12])
-                        .style(theme::secondary_button)
-                        .on_press(on_action(ExportModalAction::OpenOutputFolder(
-                            dir.to_path_buf(),
-                        ))),
+                    button(
+                        text("Open Output Folder")
+                            .size(11.5)
+                            .font(theme::FONT_UI_MEDIUM),
+                    )
+                    .padding([6, 12])
+                    .style(theme::secondary_button)
+                    .on_press(on_action(ExportModalAction::OpenOutputFolder(
+                        dir.to_path_buf(),
+                    ))),
                 );
             }
             body = body.push(
                 container(done_col)
                     .padding(10)
                     .width(Length::Fill)
-                    .style(theme::pill_badge(theme::ACCENT_CYAN)),
+                    .style(theme::callout_banner(theme::ACCENT_TEAL)),
             );
         }
         ExportPhase::Failed(err) => {
@@ -263,51 +336,84 @@ pub fn view<'a, Message: Clone + 'a>(
                 container(
                     text(format!("Export failed: {err}"))
                         .size(11.5)
-                        .color(theme::ACCENT_CORAL),
+                        .color(theme::ACCENT_RAZOR),
                 )
                 .padding(10)
                 .width(Length::Fill)
-                .style(theme::pill_badge(theme::ACCENT_CORAL)),
+                .style(theme::callout_banner(theme::ACCENT_RAZOR)),
             );
         }
     }
 
     let footer = match phase {
         ExportPhase::Running(_) => row![
-            button(text("Cancel Export").size(12))
-                .padding([8, 16])
+            container(text("")).width(Length::Fill),
+            button(text("Cancel Export").size(12).font(theme::FONT_UI_MEDIUM))
+                .padding([7, 16])
                 .style(theme::danger_button)
                 .on_press(on_action(ExportModalAction::CancelExport)),
         ]
-        .spacing(10),
+        .align_y(Alignment::Center),
         ExportPhase::Cancelling => row![
-            button(text("Cancelling...").size(12))
-                .padding([8, 16])
+            container(text("")).width(Length::Fill),
+            button(text("Cancelling…").size(12).font(theme::FONT_UI_MEDIUM))
+                .padding([7, 16])
                 .style(theme::danger_button),
         ]
-        .spacing(10),
+        .align_y(Alignment::Center),
         _ => {
             let can_start = !segments.is_empty() && stream_count > 0;
             row![
-                button(text("Close").size(12))
-                    .padding([8, 16])
-                    .style(theme::secondary_button)
+                container(text("")).width(Length::Fill),
+                button(text("Close").size(12).font(theme::FONT_UI_MEDIUM))
+                    .padding([7, 16])
+                    .style(theme::ghost_button)
                     .on_press(on_action(ExportModalAction::Close)),
-                button(text("Choose Output & Export").size(12))
-                    .padding([8, 18])
-                    .style(theme::primary_button)
-                    .on_press_maybe(can_start.then(|| on_action(ExportModalAction::StartExport))),
+                button(
+                    row![
+                        icons::icon(
+                            icons::EXPORT,
+                            13.5,
+                            if can_start {
+                                theme::TEXT_ON_ACCENT
+                            } else {
+                                theme::TEXT_MUTED
+                            },
+                        ),
+                        text("Choose Output & Export")
+                            .size(12)
+                            .font(theme::FONT_UI_SEMIBOLD),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([7, 18])
+                .style(theme::primary_button)
+                .on_press_maybe(can_start.then(|| on_action(ExportModalAction::StartExport))),
             ]
-            .spacing(10)
+            .spacing(8)
+            .align_y(Alignment::Center)
         }
     };
 
-    let scrollable_body = container(scrollable(body).height(Length::Shrink)).max_height(360);
+    let scrollable_body = container(
+        scrollable(body)
+            .height(Length::Shrink)
+            .style(theme::studio_scrollable),
+    )
+    .max_height(380);
 
-    let card = container(column![scrollable_body, footer].spacing(14))
-        .padding(20)
-        .width(530)
-        .style(theme::modal_card);
+    let card = container(
+        column![
+            scrollable_body,
+            rule::horizontal(1).style(theme::hairline_rule),
+            footer,
+        ]
+        .spacing(16),
+    )
+    .padding(22)
+    .width(548)
+    .style(theme::modal_card);
 
     opaque(
         container(card)

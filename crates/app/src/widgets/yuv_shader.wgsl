@@ -63,7 +63,7 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let letterbox_srgb = vec3<f32>(0.051, 0.059, 0.075);
+    let letterbox_srgb = vec3<f32>(0.035, 0.037, 0.043);
     if uniforms.has_frame == 0u {
         return encode_target(letterbox_srgb);
     }

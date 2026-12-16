@@ -27,7 +27,7 @@ Desktop video trimmers typically force an uncomfortable trade-off: **Electron wr
 
 | Capability | SnipMux (Pure Rust + `wgpu`) | Typical Electron Trimmer | Legacy Native GUI |
 |---|---|---|---|
-| **Binary Footprint** | **~12.9 MB** single native executable | 150–250+ MB Chromium bundle | 30–100 MB |
+| **Binary Footprint** | **~15.3 MB** single native executable | 150–250+ MB Chromium bundle | 30–100 MB |
 | **MP4 / MKV Open & Keyframes** | **< 1 ms** pure-Rust zero-scan parser | Spawns `ffprobe` / media scans | Slow full-file index |
 | **Idle CPU (Paused Session)** | **0.0%** (0 wakeups/sec adaptive timer) | Continuous Chromium + renderer ticks | Polled timers |
 | **Video Rendering** | **GPU WGSL YUV420p shader** (`BT.709/601/2020`, sRGB-accurate) | Browser `<video>` / codec limits | CPU blit / dated UI |
@@ -52,7 +52,7 @@ Measured on an 8-thread Windows 11 laptop (`Intel Iris Xe` via Vulkan/DX12) usin
 | **10,000× `active_cues_at` (5,000 cues)** | **1.06 ms** | `30.76 ms` linear scan (**29.0× faster**) |
 | **5,000-cue subtitle CPS/overlap lint** | **0.72 ms** | `2.43 ms` baseline (**3.38× faster**, zero-alloc) |
 | **Paused/idle CPU (720p video + waveform + subs)** | **0.0 ms / 2.5 s** | **0 wakeups/sec** adaptive subscription |
-| **Stripped release binary** (`snipmux.exe`) | **12.92 MB** | Single native executable |
+| **Stripped release binary** (`snipmux.exe`) | **15.30 MB** | Single native executable (embedded SVG icons) |
 | **Orphan FFmpeg processes** (rapid scrub / close) | **0** | `kill_on_drop` + latest-wins actor |
 
 Reproduce both benchmarks locally:
@@ -156,6 +156,7 @@ You can also launch `snipmux` without arguments and drag-and-drop any media file
 | `Home` / `End` | Jump to start / end of media |
 | `I` / `O` | Set active segment In / Out point at playhead |
 | `S` | Split segment at playhead |
+| `M` | Cycle cut mode (`Prev KF` / `Nearest` / `Exact` / `Smart Cut`) |
 | `Ctrl + Z` / `Ctrl + Shift + Z` (`Ctrl + Y`) | Context-aware Undo / Redo (Cuts or Subtitles) |
 | `+` / `-` / `0` | Zoom timeline in / out / fit |
 | `Mouse Wheel` / `Middle Drag` | Cursor-anchored zoom / horizontal pan |

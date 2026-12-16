@@ -1,6 +1,7 @@
+use crate::icons;
 use crate::theme;
-use iced::widget::{button, checkbox, column, container, row, scrollable, text, text_input};
-use iced::{Alignment, Color, Element, Font, Length};
+use iced::widget::{button, checkbox, column, container, row, rule, scrollable, text, text_input};
+use iced::{Alignment, Element, Font, Length};
 use media_core::{CutList, CutMode, KeyframeIndex, SilenceConfig, SnapMode, TimestampUs};
 
 #[derive(Debug, Clone)]
@@ -44,73 +45,109 @@ pub fn view<'a, Message: Clone + 'a>(
     let can_delete = cut_list.segments().len() > 1;
 
     let header = row![
-        text("SEGMENTS").size(11).color(theme::TEXT_MUTED),
+        text("SEGMENTS")
+            .size(10.5)
+            .font(theme::FONT_MONO_SEMIBOLD)
+            .color(theme::TEXT_MUTED),
+        container(text("")).width(Length::Fill),
         text(format!(
             "{enabled_count} kept · {}",
-            TimestampUs(total_kept_us).format_hms_ms()
+            compact_ts(TimestampUs(total_kept_us))
         ))
         .size(11)
-        .font(Font::MONOSPACE)
-        .color(theme::ACCENT_CYAN),
+        .font(theme::FONT_MONO_MEDIUM)
+        .color(theme::ACCENT_TEAL),
     ]
-    .spacing(8)
     .align_y(Alignment::Center);
 
     let mut quick_actions = row![
-        button(text("Split").size(11))
-            .padding([4, 8])
-            .style(theme::secondary_button)
-            .on_press(on_action(SegmentAction::SplitAtPlayhead)),
-        button(text("+ Add").size(11))
-            .padding([4, 8])
-            .style(theme::secondary_button)
-            .on_press(on_action(SegmentAction::AddAtPlayhead)),
-        button(text("Invert").size(11))
-            .padding([4, 8])
-            .style(theme::secondary_button)
+        button(
+            row![
+                icons::icon(icons::SCISSORS, 12.0, theme::TEXT_SECONDARY),
+                text("Split").size(11.5).font(theme::FONT_UI_MEDIUM),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center),
+        )
+        .padding([4, 7])
+        .style(theme::ghost_button)
+        .on_press(on_action(SegmentAction::SplitAtPlayhead)),
+        button(
+            row![
+                icons::icon(icons::PLUS, 12.0, theme::TEXT_SECONDARY),
+                text("Add").size(11.5).font(theme::FONT_UI_MEDIUM),
+            ]
+            .spacing(3)
+            .align_y(Alignment::Center),
+        )
+        .padding([4, 7])
+        .style(theme::ghost_button)
+        .on_press(on_action(SegmentAction::AddAtPlayhead)),
+        button(text("Invert").size(11.5).font(theme::FONT_UI_MEDIUM))
+            .padding([4, 7])
+            .style(theme::ghost_button)
             .on_press(on_action(SegmentAction::InvertAll)),
-        button(text("Reset").size(11))
-            .padding([4, 8])
-            .style(theme::secondary_button)
+        button(text("Reset").size(11.5).font(theme::FONT_UI_MEDIUM))
+            .padding([4, 7])
+            .style(theme::ghost_button)
             .on_press(on_action(SegmentAction::ResetAll)),
     ]
-    .spacing(5);
+    .spacing(2)
+    .align_y(Alignment::Center);
 
     if chapter_count > 0 {
-        quick_actions = quick_actions.push(
-            button(text(format!("Ch({chapter_count})")).size(11))
+        quick_actions = quick_actions
+            .push(container(text("")).width(Length::Fill))
+            .push(
+                button(
+                    row![
+                        icons::icon(icons::BOOKMARK, 11.5, theme::ACCENT_TEAL),
+                        text(format!("{chapter_count}"))
+                            .size(11)
+                            .font(theme::FONT_MONO_MEDIUM),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
                 .padding([4, 8])
-                .style(theme::active_pill_button(true))
+                .style(theme::tonal_toggle(true))
                 .on_press(on_action(SegmentAction::LoadChapters)),
-        );
+            );
     }
 
-    // Compact pure-Rust silence auto-split controls (instant over PeakPyramid).
-    let silence_bar = container(
+    // Recessed silence auto-cut strip (no nested outer box soup)
+    let db_track = container(
         row![
-            text("Silence:").size(10.5).color(theme::TEXT_MUTED),
             db_preset_btn(-40.0, silence_cfg.threshold_db, on_action),
             db_preset_btn(-32.0, silence_cfg.threshold_db, on_action),
             db_preset_btn(-24.0, silence_cfg.threshold_db, on_action),
-            button(text("Auto-Cut").size(10.5))
-                .padding([3, 8])
-                .style(theme::secondary_button)
-                .on_press_maybe(has_waveform.then(|| on_action(SegmentAction::AutoSplitSilence))),
         ]
-        .spacing(4)
-        .align_y(Alignment::Center),
+        .spacing(2),
     )
-    .padding([5, 7])
-    .width(Length::Fill)
-    .style(theme::panel_card);
+    .padding(2)
+    .style(theme::segmented_track);
+
+    let silence_bar = row![
+        icons::icon(icons::WAVEFORM, 13.0, theme::TEXT_MUTED),
+        db_track,
+        container(text("")).width(Length::Fill),
+        button(text("Auto-Cut").size(11).font(theme::FONT_UI_MEDIUM))
+            .padding([4, 10])
+            .style(theme::secondary_button)
+            .on_press_maybe(has_waveform.then(|| on_action(SegmentAction::AutoSplitSilence))),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
 
     let mut list = column![].spacing(6);
     for seg in cut_list.segments() {
         let is_active = Some(seg.id) == active_id;
         let eff = effective.iter().find(|e| e.source_id == seg.id);
-        let warn_keyframe =
-            cut_mode != CutMode::SmartCut && eff.is_some_and(|e| e.requires_keyframe_warning);
-        let smart_edge = cut_mode == CutMode::SmartCut
+        let warn_keyframe = seg.enabled
+            && cut_mode != CutMode::SmartCut
+            && eff.is_some_and(|e| e.requires_keyframe_warning);
+        let smart_edge = seg.enabled
+            && cut_mode == CutMode::SmartCut
             && !keyframes.is_empty()
             && !keyframes.is_keyframe(seg.start, media_core::timeline::KEYFRAME_MATCH_TOLERANCE_US);
         let id = seg.id;
@@ -118,99 +155,152 @@ pub fn view<'a, Message: Clone + 'a>(
 
         let is_renaming = renaming.is_some_and(|(rid, _)| rid == id);
 
-        let label_widget: Element<'a, Message> = if let Some((_, draft)) = renaming
+        let header_line: Element<'a, Message> = if let Some((_, draft)) = renaming
             && is_renaming
         {
             row![
-                text_input("Segment name...", draft)
-                    .size(11.5)
-                    .padding([3, 6])
+                text_input("Segment name…", draft)
+                    .size(12)
+                    .padding([4, 7])
+                    .style(theme::studio_text_input)
                     .on_input(move |s| on_action(SegmentAction::RenameChanged(s)))
                     .on_submit(on_action(SegmentAction::CommitRename)),
-                button(text("OK").size(10))
-                    .padding([3, 6])
+                button(text("Save").size(11).font(theme::FONT_UI_SEMIBOLD))
+                    .padding([4, 8])
                     .style(theme::primary_button)
                     .on_press(on_action(SegmentAction::CommitRename)),
-                button(text("×").size(10))
-                    .padding([3, 6])
-                    .style(theme::secondary_button)
+                button(icons::icon(icons::CLOSE, 12.0, theme::TEXT_SECONDARY))
+                    .padding([5, 6])
+                    .style(theme::ghost_button)
                     .on_press(on_action(SegmentAction::CancelRename)),
             ]
             .spacing(4)
             .align_y(Alignment::Center)
             .into()
         } else {
-            let short_label = truncate_label(&seg.label, 18);
-            row![
-                button(text(short_label).size(11.5))
-                    .padding([2, 6])
-                    .style(theme::active_pill_button(is_active))
-                    .on_press(on_action(SegmentAction::Select(id))),
-                button(text("Ren").size(9.5))
-                    .padding([2, 5])
-                    .style(theme::secondary_button)
-                    .on_press(on_action(SegmentAction::StartRename(id))),
+            let short_label = truncate_label(&seg.label, 19);
+            let mut left_group = row![
+                checkbox(seg.enabled)
+                    .on_toggle(move |_| on_action(SegmentAction::Toggle(id)))
+                    .size(14)
+                    .style(theme::studio_checkbox),
+                button(
+                    text(short_label)
+                        .size(12.5)
+                        .font(if is_active {
+                            theme::FONT_UI_SEMIBOLD
+                        } else {
+                            theme::FONT_UI_MEDIUM
+                        })
+                        .color(if seg.enabled {
+                            theme::TEXT_PRIMARY
+                        } else {
+                            theme::TEXT_MUTED
+                        }),
+                )
+                .padding([1, 4])
+                .style(theme::ghost_button)
+                .on_press(on_action(SegmentAction::Select(id))),
             ]
-            .spacing(4)
-            .align_y(Alignment::Center)
-            .into()
+            .spacing(6)
+            .align_y(Alignment::Center);
+
+            if warn_keyframe {
+                left_group = left_group.push(
+                    container(text("MID-GOP").size(9).font(theme::FONT_MONO_SEMIBOLD))
+                        .padding([2, 5])
+                        .style(theme::micro_badge(theme::ACCENT_AMBER)),
+                );
+            } else if smart_edge {
+                left_group = left_group.push(
+                    container(text("SMART").size(9).font(theme::FONT_MONO_SEMIBOLD))
+                        .padding([2, 5])
+                        .style(theme::micro_badge(theme::ACCENT_ICE)),
+                );
+            }
+
+            let rename_btn = button(icons::icon(icons::EDIT, 12.0, theme::TEXT_MUTED))
+                .padding([4, 5])
+                .style(theme::ghost_button)
+                .on_press(on_action(SegmentAction::StartRename(id)));
+
+            let mut del_btn = button(icons::icon(
+                icons::CLOSE,
+                12.5,
+                if can_delete {
+                    theme::TEXT_MUTED
+                } else {
+                    theme::TEXT_DISABLED
+                },
+            ))
+            .padding([4, 5])
+            .style(theme::ghost_danger_button);
+            if can_delete {
+                del_btn = del_btn.on_press(on_action(SegmentAction::Delete(id)));
+            }
+
+            row![left_group.width(Length::Fill), rename_btn, del_btn,]
+                .spacing(2)
+                .align_y(Alignment::Center)
+                .into()
         };
 
-        let mut top_row = row![
-            checkbox(seg.enabled)
-                .on_toggle(move |_| on_action(SegmentAction::Toggle(id)))
-                .size(15),
-            label_widget,
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center);
-
-        if warn_keyframe {
-            top_row = top_row.push(
-                container(text("MID-GOP").size(9.5).font(Font::MONOSPACE))
-                    .padding([1, 4])
-                    .style(theme::pill_badge(theme::ACCENT_AMBER)),
-            );
-        } else if smart_edge {
-            top_row = top_row.push(
-                container(text("SMART").size(9.5).font(Font::MONOSPACE))
-                    .padding([1, 4])
-                    .style(theme::pill_badge(theme::ACCENT_BLUE)),
-            );
-        }
-
-        let mut del_btn = button(text("×").size(13))
-            .padding([1, 7])
-            .style(theme::danger_button);
-        if can_delete {
-            del_btn = del_btn.on_press(on_action(SegmentAction::Delete(id)));
-        }
-
-        let header_line = row![top_row.width(Length::Fill), del_btn].align_y(Alignment::Center);
-
+        // Clean borderless clickable timecode footer (proper en-dash, right-aligned duration)
+        let tc_color = if seg.enabled {
+            theme::TEXT_SECONDARY
+        } else {
+            theme::TEXT_DISABLED
+        };
+        let dur_secs = seg.duration().as_secs_f64();
         let range_line = button(
-            text(format!(
-                "{} -> {} ({})",
-                compact_ts(seg.start),
-                compact_ts(seg.end),
-                compact_ts(seg.duration())
-            ))
-            .size(10.0)
-            .font(Font::MONOSPACE)
-            .color(if seg.enabled {
-                theme::TEXT_MUTED
-            } else {
-                Color::from_rgba(0.55, 0.58, 0.62, 0.45)
-            }),
+            row![
+                text(format!(
+                    "{} – {}",
+                    compact_ts(seg.start),
+                    compact_ts(seg.end)
+                ))
+                .size(10.5)
+                .font(Font::MONOSPACE)
+                .color(tc_color),
+                container(text("")).width(Length::Fill),
+                text(format!("{dur_secs:.2}s"))
+                    .size(10.5)
+                    .font(Font::MONOSPACE)
+                    .color(theme::TEXT_MUTED),
+            ]
+            .align_y(Alignment::Center),
         )
         .padding([2, 4])
-        .style(theme::secondary_button)
+        .width(Length::Fill)
+        .style(theme::ghost_button)
         .on_press(on_action(SegmentAction::JumpTo(seg_start)));
 
-        let card = container(column![header_line, range_line].spacing(5))
+        let rail_color = if is_active && seg.enabled {
+            theme::ACCENT_TEAL
+        } else if seg.enabled {
+            theme::ACCENT_TEAL_BORDER
+        } else {
+            theme::BORDER_SUBTLE
+        };
+
+        let rail = container(text(""))
+            .width(Length::Fixed(3.0))
+            .height(Length::Fixed(38.0))
+            .style(theme::accent_rail(rail_color));
+
+        let card_inner = row![
+            rail,
+            column![header_line, range_line]
+                .spacing(4)
+                .width(Length::Fill),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let card = container(card_inner)
             .padding([7, 8])
             .width(Length::Fill)
-            .style(theme::panel_card);
+            .style(theme::flat_row_card(is_active, seg.enabled));
 
         list = list.push(card);
     }
@@ -219,15 +309,18 @@ pub fn view<'a, Message: Clone + 'a>(
         column![
             header,
             quick_actions,
+            rule::horizontal(1).style(theme::hairline_rule),
             silence_bar,
-            scrollable(list).height(Length::Fill),
+            rule::horizontal(1).style(theme::hairline_rule),
+            scrollable(list)
+                .height(Length::Fill)
+                .style(theme::studio_scrollable),
         ]
-        .spacing(7),
+        .spacing(8),
     )
-    .padding(10)
+    .padding([10, 12])
     .width(Length::Fill)
     .height(Length::Fill)
-    .style(theme::panel_card)
     .into()
 }
 
@@ -237,13 +330,13 @@ fn db_preset_btn<'a, Message: Clone + 'a>(
     on_action: impl Fn(SegmentAction) -> Message + Copy + 'a,
 ) -> Element<'a, Message> {
     let active = (db - current_db).abs() < 1.0;
-    button(
-        text(format!("{}dB", db as i32))
-            .size(10)
-            .font(Font::MONOSPACE),
-    )
-    .padding([3, 5])
-    .style(theme::active_pill_button(active))
+    button(text(format!("{} dB", db as i32)).size(10).font(if active {
+        theme::FONT_MONO_SEMIBOLD
+    } else {
+        Font::MONOSPACE
+    }))
+    .padding([3, 6])
+    .style(theme::segmented_item(active))
     .on_press(on_action(SegmentAction::SetSilenceDb(db)))
     .into()
 }

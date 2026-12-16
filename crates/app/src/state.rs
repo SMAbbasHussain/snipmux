@@ -1,3 +1,4 @@
+use crate::icons;
 use crate::theme;
 use crate::widgets::export_modal::{self, ExportModalAction, ExportPhase};
 use crate::widgets::segment_list::{self, SegmentAction};
@@ -6,7 +7,7 @@ use crate::widgets::timeline_canvas::{TimelineCanvas, TimelineEvent};
 use crate::widgets::track_panel;
 use crate::widgets::video_viewport::VideoViewport;
 use iced::keyboard::{self, Key, Modifiers, key::Named};
-use iced::widget::{button, canvas, column, container, row, stack, text};
+use iced::widget::{button, canvas, column, container, row, rule, stack, text};
 use iced::{Alignment, Color, Element, Event, Font, Length, Padding, Subscription, Task, window};
 use media_core::{
     CutList, CutMode, MediaInfo, PeakPyramid, ProbeSource, ProjectFile, SilenceConfig, SnapMode,
@@ -62,6 +63,7 @@ pub enum Message {
     SetInAtPlayhead,
     SetOutAtPlayhead,
     CycleCutMode,
+    SetCutMode(CutMode),
     Undo,
     Redo,
     ZoomFit,
@@ -796,6 +798,16 @@ impl AppState {
                 };
                 if let Some(ref sess) = self.session {
                     sess.invalidate_timeline_cache();
+                }
+                Task::none()
+            }
+
+            Message::SetCutMode(mode) => {
+                if self.cut_mode != mode {
+                    self.cut_mode = mode;
+                    if let Some(ref sess) = self.session {
+                        sess.invalidate_timeline_cache();
+                    }
                 }
                 Task::none()
             }
@@ -2094,6 +2106,7 @@ impl AppState {
                 "i" if !ctrl => self.update(Message::SetInAtPlayhead),
                 "o" if !ctrl => self.update(Message::SetOutAtPlayhead),
                 "s" if !ctrl => self.update(Message::Segment(SegmentAction::SplitAtPlayhead)),
+                "m" if !ctrl => self.update(Message::CycleCutMode),
                 "=" | "+" => self.update(Message::ZoomBy(0.75)),
                 "-" => self.update(Message::ZoomBy(1.33)),
                 "0" => self.update(Message::ZoomFit),
@@ -2163,10 +2176,19 @@ impl AppState {
         };
         let status_bar = self.view_status_bar();
 
-        let base = container(column![top_bar, main_content, status_bar].height(Length::Fill))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(theme::canvas_backdrop);
+        let base = container(
+            column![
+                top_bar,
+                rule::horizontal(1).style(theme::hairline_rule),
+                main_content,
+                rule::horizontal(1).style(theme::hairline_rule),
+                status_bar,
+            ]
+            .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(theme::app_shell);
 
         if self.export_open
             && let Some(ref sess) = self.session
@@ -2208,71 +2230,155 @@ impl AppState {
             .status_message
             .as_deref()
             .or(self.tool_error.as_deref())
-            .unwrap_or(
-                "Ready — drop any MP4, MKV, MOV, WebM, TS, .snipmux.json, or .srt/.vtt/.ass",
-            );
+            .unwrap_or("Ready — drop MP4, MKV, MOV, WebM, TS, .snipmux.json, or .srt/.vtt/.ass");
         let single_line = raw_status.replace(['\r', '\n'], " ");
-        let display_status = if single_line.chars().count() > 140 {
-            let mut s: String = single_line.chars().take(138).collect();
+        let display_status = if single_line.chars().count() > 110 {
+            let mut s: String = single_line.chars().take(108).collect();
             s.push('…');
             s
         } else {
             single_line
         };
 
-        container(text(display_status).size(10.5).font(Font::MONOSPACE).color(
-            if self.tool_error.is_some() {
-                theme::ACCENT_CORAL
+        let status_dot = container(text(""))
+            .width(Length::Fixed(6.0))
+            .height(Length::Fixed(6.0))
+            .style(theme::accent_rail(if self.tool_error.is_some() {
+                theme::ACCENT_RAZOR
+            } else if self.loading_path.is_some() {
+                theme::ACCENT_AMBER
+            } else if self.session.is_some() {
+                theme::ACCENT_TEAL
             } else {
                 theme::TEXT_MUTED
-            },
-        ))
-        .padding([4, 12])
-        .width(Length::Fill)
-        .style(theme::toolbar_bar)
-        .into()
+            }));
+
+        let mut bar = row![
+            status_dot,
+            text(display_status)
+                .size(11)
+                .color(if self.tool_error.is_some() {
+                    theme::ACCENT_RAZOR
+                } else {
+                    theme::TEXT_MUTED
+                }),
+            container(text("")).width(Length::Fill),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        if let Some(ref sess) = self.session {
+            let mut specs = Vec::new();
+            if let Some(v) = sess.info.primary_video_track() {
+                specs.push(v.codec_name.to_ascii_uppercase());
+                if let (Some(w), Some(h)) = (v.width, v.height) {
+                    specs.push(format!("{w}×{h}"));
+                }
+                let fps = sess.info.fps();
+                if fps > 0.0 {
+                    specs.push(format!("{fps:.2} fps"));
+                }
+            } else if let Some(a) = sess.info.primary_audio_track() {
+                specs.push(a.codec_name.to_ascii_uppercase());
+                if let Some(sr) = a.sample_rate {
+                    specs.push(format!("{:.1} kHz", sr as f64 / 1000.0));
+                }
+            }
+            let src_tag = match sess.info.probe_source {
+                ProbeSource::PureRustMp4 => "MP4 Native",
+                ProbeSource::PureRustMkv => "MKV Native",
+                ProbeSource::Ffprobe => "ffprobe",
+            };
+            specs.push(src_tag.to_string());
+
+            bar = bar.push(
+                text(specs.join(" · "))
+                    .size(10.5)
+                    .font(Font::MONOSPACE)
+                    .color(theme::TEXT_MUTED),
+            );
+        }
+
+        container(bar)
+            .padding([5, 14])
+            .width(Length::Fill)
+            .style(theme::status_footer)
+            .into()
     }
 
     fn view_top_bar(&self) -> Element<'_, Message> {
         let brand = row![
-            text("SNIPMUX")
-                .size(13.5)
-                .font(Font::MONOSPACE)
-                .color(theme::ACCENT_CYAN),
-            container(text("RUST").size(9).font(Font::MONOSPACE))
-                .padding([2, 5])
-                .style(theme::pill_badge(theme::ACCENT_BLUE)),
+            icons::icon(icons::BRAND_MARK, 18.0, theme::ACCENT_TEAL),
+            text("SnipMux")
+                .size(14)
+                .font(theme::FONT_UI_SEMIBOLD)
+                .color(theme::TEXT_PRIMARY),
         ]
-        .spacing(5)
+        .spacing(8)
         .align_y(Alignment::Center);
 
-        let open_btn = button(text("Open").size(11.5))
-            .padding([5, 9])
-            .style(theme::secondary_button)
-            .on_press(Message::OpenFileDialog);
+        let open_btn = button(
+            row![
+                icons::icon(icons::FOLDER_OPEN, 13.5, theme::TEXT_SECONDARY),
+                text("Open").size(12).font(theme::FONT_UI_MEDIUM),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([5, 9])
+        .style(theme::ghost_button)
+        .on_press(Message::OpenFileDialog);
 
-        let proj_save_btn = button(text("Save Proj").size(11))
-            .padding([5, 8])
-            .style(theme::secondary_button)
-            .on_press_maybe(self.session.is_some().then_some(Message::SaveProjectDialog));
+        let save_color = if self.session.is_some() {
+            theme::TEXT_SECONDARY
+        } else {
+            theme::TEXT_DISABLED
+        };
+        let proj_save_btn = button(
+            row![
+                icons::icon(icons::SAVE, 13.0, save_color),
+                text("Save").size(12).font(theme::FONT_UI_MEDIUM),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
+        )
+        .padding([5, 9])
+        .style(theme::ghost_button)
+        .on_press_maybe(self.session.is_some().then_some(Message::SaveProjectDialog));
 
-        let proj_load_btn = button(text("Load Proj").size(11))
+        let proj_load_btn = button(text("Load").size(12).font(theme::FONT_UI_MEDIUM))
             .padding([5, 8])
-            .style(theme::secondary_button)
+            .style(theme::ghost_button)
             .on_press(Message::LoadProjectDialog);
 
-        let cut_mode_label = match self.cut_mode {
-            CutMode::KeyframeSnap(SnapMode::PreviousKeyframe) => "Prev KF",
-            CutMode::KeyframeSnap(SnapMode::NearestKeyframe) => "Nearest KF",
-            CutMode::KeyframeSnap(SnapMode::Exact) => "Exact Copy",
-            CutMode::SmartCut => "Smart Cut",
-        };
-        let cut_mode_btn = button(text(format!("Mode: {cut_mode_label}")).size(11))
-            .padding([5, 9])
-            .style(theme::active_pill_button(
-                self.cut_mode != CutMode::KeyframeSnap(SnapMode::Exact),
-            ))
-            .on_press(Message::CycleCutMode);
+        // Direct 4-way segmented cut-mode control (one click to switch between Keyframe Snap & Smart Cut).
+        let mode_options: &[(&str, CutMode)] = &[
+            ("Prev KF", CutMode::KeyframeSnap(SnapMode::PreviousKeyframe)),
+            ("Nearest", CutMode::KeyframeSnap(SnapMode::NearestKeyframe)),
+            ("Exact", CutMode::KeyframeSnap(SnapMode::Exact)),
+            ("Smart Cut", CutMode::SmartCut),
+        ];
+        let mut mode_row = row![].spacing(2).align_y(Alignment::Center);
+        for &(label, mode) in mode_options {
+            let active = self.cut_mode == mode;
+            mode_row = mode_row.push(
+                button(text(label).size(11.5).font(if active {
+                    theme::FONT_UI_SEMIBOLD
+                } else {
+                    theme::FONT_UI_MEDIUM
+                }))
+                .padding([4, 9])
+                .style(move |t, s| {
+                    if active && mode == CutMode::SmartCut {
+                        theme::tonal_toggle(true)(t, s)
+                    } else {
+                        theme::segmented_item(active)(t, s)
+                    }
+                })
+                .on_press(Message::SetCutMode(mode)),
+            );
+        }
+        let mode_switcher = container(mode_row).padding(2).style(theme::segmented_track);
 
         let is_sub_undo = self.sidebar_tab == SidebarTab::Subtitles
             && self.session.as_ref().is_some_and(|s| s.subtitles.is_some());
@@ -2284,73 +2390,119 @@ impl AppState {
             Some(s) => (s.cut_list.can_undo(), s.cut_list.can_redo()),
             None => (false, false),
         };
-        let undo_label = if is_sub_undo { "Undo Sub" } else { "Undo" };
-        let redo_label = if is_sub_undo { "Redo Sub" } else { "Redo" };
 
-        let undo_btn = button(text(undo_label).size(11))
-            .padding([5, 8])
-            .style(theme::secondary_button)
-            .on_press_maybe(can_undo.then_some(Message::Undo));
-        let redo_btn = button(text(redo_label).size(11))
-            .padding([5, 8])
-            .style(theme::secondary_button)
-            .on_press_maybe(can_redo.then_some(Message::Redo));
+        let undo_btn = button(icons::icon(
+            icons::UNDO,
+            14.0,
+            if can_undo {
+                theme::TEXT_SECONDARY
+            } else {
+                theme::TEXT_DISABLED
+            },
+        ))
+        .padding([6, 7])
+        .style(theme::ghost_button)
+        .on_press_maybe(can_undo.then_some(Message::Undo));
 
-        let export_btn = button(text("Export (Ctrl+E)").size(11.5))
-            .padding([5, 12])
-            .style(theme::primary_button)
-            .on_press_maybe(self.session.is_some().then_some(Message::OpenExportModal));
+        let redo_btn = button(icons::icon(
+            icons::REDO,
+            14.0,
+            if can_redo {
+                theme::TEXT_SECONDARY
+            } else {
+                theme::TEXT_DISABLED
+            },
+        ))
+        .padding([6, 7])
+        .style(theme::ghost_button)
+        .on_press_maybe(can_redo.then_some(Message::Redo));
 
-        container(
+        let export_icon_color = if self.session.is_some() {
+            theme::TEXT_ON_ACCENT
+        } else {
+            theme::TEXT_MUTED
+        };
+        let export_btn = button(
             row![
-                brand,
-                open_btn,
-                proj_save_btn,
-                proj_load_btn,
-                cut_mode_btn,
-                undo_btn,
-                redo_btn,
-                container(text("")).width(Length::Fill),
-                export_btn,
+                icons::icon(icons::EXPORT, 13.5, export_icon_color),
+                text("Export").size(12).font(theme::FONT_UI_SEMIBOLD),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
         )
-        .padding([7, 12])
+        .padding([6, 14])
+        .style(theme::primary_button)
+        .on_press_maybe(self.session.is_some().then_some(Message::OpenExportModal));
+
+        let vsep_a = container(rule::vertical(1).style(theme::inset_rule)).height(20);
+        let vsep_b = container(rule::vertical(1).style(theme::inset_rule)).height(20);
+
+        container(
+            row![
+                brand,
+                vsep_a,
+                row![open_btn, proj_save_btn, proj_load_btn]
+                    .spacing(2)
+                    .align_y(Alignment::Center),
+                container(text("")).width(Length::Fill),
+                mode_switcher,
+                vsep_b,
+                row![undo_btn, redo_btn]
+                    .spacing(2)
+                    .align_y(Alignment::Center),
+                container(text("")).width(Length::Fill),
+                export_btn,
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .padding([7, 14])
         .width(Length::Fill)
-        .style(theme::toolbar_bar)
+        .style(theme::top_chrome)
         .into()
     }
 
     fn view_welcome_screen(&self) -> Element<'_, Message> {
-        let mut inner = column![
-            text("SnipMux").size(34).color(theme::TEXT_PRIMARY),
-            text("Pure-Rust GPU Lossless Video Trimmer, Smart Cutter & Subtitle Workbench")
-                .size(14)
-                .color(theme::ACCENT_CYAN),
-            text(
-                "Drop any MP4, MKV, MOV, WebM, MPEG-TS, .snipmux.json project, or .srt/.vtt/.ass subtitle file."
-            )
-            .size(12.5)
-            .color(theme::TEXT_MUTED),
+        let mut drop_content = column![
+            container(icons::icon(icons::FILM, 26.0, theme::ACCENT_TEAL))
+                .padding(12)
+                .style(theme::micro_badge(theme::ACCENT_TEAL)),
+            column![
+                text("Drop a media file to begin")
+                    .size(16)
+                    .font(theme::FONT_UI_SEMIBOLD)
+                    .color(theme::TEXT_PRIMARY),
+                text("Or open a video, audio track, .snipmux.json project, or .srt / .vtt / .ass subtitle file.")
+                    .size(12.5)
+                    .color(theme::TEXT_MUTED),
+            ]
+            .spacing(5)
+            .align_x(Alignment::Center),
             row![
-                button(text("Open Video File").size(14))
-                    .padding([10, 22])
-                    .style(theme::primary_button)
-                    .on_press(Message::OpenFileDialog),
-                button(text("Load Project").size(14))
-                    .padding([10, 18])
+                button(
+                    row![
+                        icons::icon(icons::FOLDER_OPEN, 14.0, theme::TEXT_ON_ACCENT),
+                        text("Open Media").size(13).font(theme::FONT_UI_SEMIBOLD),
+                    ]
+                    .spacing(7)
+                    .align_y(Alignment::Center),
+                )
+                .padding([9, 20])
+                .style(theme::primary_button)
+                .on_press(Message::OpenFileDialog),
+                button(text("Load Project").size(13).font(theme::FONT_UI_MEDIUM))
+                    .padding([9, 18])
                     .style(theme::secondary_button)
                     .on_press(Message::LoadProjectDialog),
             ]
             .spacing(10),
         ]
-        .spacing(14)
+        .spacing(16)
         .align_x(Alignment::Center);
 
         if let Some(ref loading) = self.loading_path {
-            inner = inner.push(
-                text(format!("Loading {}...", loading.display()))
+            drop_content = drop_content.push(
+                text(format!("Indexing {}…", loading.display()))
                     .size(12)
                     .font(Font::MONOSPACE)
                     .color(theme::ACCENT_AMBER),
@@ -2358,24 +2510,72 @@ impl AppState {
         }
 
         if let Some(ref err) = self.tool_error {
-            inner = inner.push(
-                container(text(err).size(12).color(theme::ACCENT_CORAL))
-                    .padding(10)
-                    .style(theme::pill_badge(theme::ACCENT_CORAL)),
+            drop_content = drop_content.push(
+                container(text(err).size(11.5).color(theme::ACCENT_RAZOR))
+                    .padding([8, 12])
+                    .width(Length::Fill)
+                    .style(theme::callout_banner(theme::ACCENT_RAZOR)),
             );
         }
 
-        container(
-            container(inner)
-                .padding(36)
-                .max_width(600)
-                .style(theme::panel_card),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .center_x(Length::Fill)
-        .center_y(Length::Fill)
-        .into()
+        let spec_col = |kicker: &'static str, detail: &'static str| {
+            column![
+                text(kicker)
+                    .size(10)
+                    .font(theme::FONT_MONO_SEMIBOLD)
+                    .color(theme::TEXT_MUTED),
+                text(detail)
+                    .size(11.5)
+                    .font(Font::MONOSPACE)
+                    .color(theme::TEXT_SECONDARY),
+            ]
+            .spacing(4)
+            .width(Length::Fill)
+        };
+
+        let specs_strip = row![
+            spec_col("CONTAINERS", "MP4 · MKV · MOV · WebM · TS"),
+            spec_col("SUBTITLES & PROJECTS", "SRT · VTT · ASS · JSON"),
+            spec_col("EDIT SHORTCUTS", "Space · I / O · S · Ctrl+E"),
+        ]
+        .spacing(20)
+        .width(Length::Fill);
+
+        let hero = column![
+            column![
+                row![
+                    icons::icon(icons::BRAND_MARK, 28.0, theme::ACCENT_TEAL),
+                    text("SnipMux")
+                        .size(28)
+                        .font(theme::FONT_UI_SEMIBOLD)
+                        .color(theme::TEXT_PRIMARY),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                text("Lossless stream-copy trimmer, frame-accurate Smart Cutter & offline subtitle studio.")
+                    .size(13.5)
+                    .color(theme::TEXT_SECONDARY),
+            ]
+            .spacing(8)
+            .align_x(Alignment::Center),
+            container(drop_content)
+                .padding([32, 36])
+                .width(Length::Fill)
+                .style(theme::welcome_drop_zone),
+            rule::horizontal(1).style(theme::hairline_rule),
+            specs_strip,
+        ]
+        .spacing(22)
+        .max_width(640)
+        .align_x(Alignment::Center);
+
+        container(hero)
+            .padding(32)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .into()
     }
 
     fn view_workspace<'a>(&'a self, sess: &'a LoadedSession) -> Element<'a, Message> {
@@ -2391,16 +2591,22 @@ impl AppState {
                 .unwrap_or("Audio Track");
             container(
                 column![
-                    text("AUDIO-ONLY MEDIA")
-                        .size(11)
-                        .font(Font::MONOSPACE)
-                        .color(theme::ACCENT_BLUE),
-                    text(fname).size(18).color(theme::TEXT_PRIMARY),
-                    text("Use Space to play/pause and waveform timeline below to trim losslessly.")
+                    container(icons::icon(icons::WAVEFORM, 24.0, theme::ACCENT_TEAL))
+                        .padding(12)
+                        .style(theme::micro_badge(theme::ACCENT_TEAL)),
+                    text("AUDIO TRACK")
+                        .size(10.5)
+                        .font(theme::FONT_MONO_SEMIBOLD)
+                        .color(theme::TEXT_MUTED),
+                    text(fname)
+                        .size(18)
+                        .font(theme::FONT_UI_SEMIBOLD)
+                        .color(theme::TEXT_PRIMARY),
+                    text("Press Space to play or pause and trim directly on the waveform below.")
                         .size(12)
                         .color(theme::TEXT_MUTED),
                 ]
-                .spacing(6)
+                .spacing(8)
                 .align_x(Alignment::Center),
             )
             .width(Length::Fill)
@@ -2409,39 +2615,6 @@ impl AppState {
             .center_y(Length::Fill)
             .into()
         };
-
-        let mut hud_row = row![
-            text(format!(
-                "{} / {}",
-                sess.playhead.format_hms_ms(),
-                sess.info.duration.format_hms_ms()
-            ))
-            .size(12)
-            .font(Font::MONOSPACE)
-            .color(theme::TEXT_PRIMARY),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
-
-        if has_video {
-            let is_on_kf = sess.info.keyframes.is_keyframe(
-                sess.playhead,
-                media_core::timeline::KEYFRAME_MATCH_TOLERANCE_US,
-            );
-            let kf_badge = if is_on_kf {
-                container(text("KEYFRAME").size(10).font(Font::MONOSPACE))
-                    .padding([2, 6])
-                    .style(theme::pill_badge(theme::ACCENT_AMBER))
-            } else {
-                container(text("INTER-FRAME").size(10).font(Font::MONOSPACE))
-                    .padding([2, 6])
-                    .style(theme::pill_badge(theme::TEXT_MUTED))
-            };
-            hud_row = hud_row.push(kf_badge);
-        }
-
-        let hud_top =
-            container(container(hud_row).padding([5, 9]).style(theme::hud_pill)).padding(10);
 
         let active_captions: String = sess
             .subtitles
@@ -2456,17 +2629,19 @@ impl AppState {
             })
             .unwrap_or_default();
 
-        let viewport_stack: Element<'a, Message> = if active_captions.trim().is_empty() {
-            stack![video, hud_top].into()
+        // Keep the video viewport 100% pure & unobstructed — only show live broadcast captions when active.
+        let viewport_content: Element<'a, Message> = if active_captions.trim().is_empty() {
+            video
         } else {
             let caption_overlay = container(
                 container(
                     text(active_captions)
-                        .size(16)
+                        .size(15.5)
+                        .font(theme::FONT_UI_MEDIUM)
                         .color(Color::WHITE)
                         .align_x(Alignment::Center),
                 )
-                .padding([6, 14])
+                .padding([7, 16])
                 .style(theme::caption_pill),
             )
             .width(Length::Fill)
@@ -2475,105 +2650,193 @@ impl AppState {
             .align_y(Alignment::End)
             .padding(Padding {
                 top: 0.0,
-                right: 24.0,
-                bottom: 18.0,
-                left: 24.0,
+                right: 28.0,
+                bottom: 20.0,
+                left: 28.0,
             });
-            stack![video, hud_top, caption_overlay].into()
+            stack![video, caption_overlay].into()
         };
 
-        let viewport_box = container(viewport_stack)
+        let viewport_box = container(viewport_content)
             .width(Length::Fill)
             .height(Length::FillPortion(3))
-            .style(theme::panel_card);
+            .style(theme::video_well);
 
-        let mut transport_row = row![
-            button(
-                text(if sess.playing { "Pause" } else { "Play" })
-                    .size(11.5)
-                    .font(Font::MONOSPACE)
-            )
-            .padding([5, 11])
-            .style(theme::primary_button)
-            .on_press(Message::TogglePlayPause),
+        // --- NLE Transport Deck (3 balanced zones: Timecode | Playback & Cut | Zoom) ---
+        let show_hours = sess.info.duration.0 >= 3_600_000_000;
+        let fmt_tc = |t: TimestampUs| {
+            let full = t.format_hms_ms();
+            if show_hours {
+                full
+            } else {
+                full.strip_prefix("00:").unwrap_or(&full).to_string()
+            }
+        };
+
+        let mut tc_zone = row![
+            text(fmt_tc(sess.playhead))
+                .size(12)
+                .font(theme::FONT_MONO_SEMIBOLD)
+                .color(theme::TEXT_PRIMARY),
+            text(format!("/ {}", fmt_tc(sess.info.duration)))
+                .size(11)
+                .font(Font::MONOSPACE)
+                .color(theme::TEXT_MUTED),
         ]
-        .spacing(5)
+        .spacing(4)
         .align_y(Alignment::Center);
 
         if has_video {
-            transport_row = transport_row
+            let is_on_kf = sess.info.keyframes.is_keyframe(
+                sess.playhead,
+                media_core::timeline::KEYFRAME_MATCH_TOLERANCE_US,
+            );
+            let kf_badge = if is_on_kf {
+                container(text("KF").size(9).font(theme::FONT_MONO_SEMIBOLD))
+                    .padding([1, 4])
+                    .style(theme::micro_badge(theme::ACCENT_AMBER))
+            } else {
+                container(text("INT").size(9).font(Font::MONOSPACE))
+                    .padding([1, 4])
+                    .style(theme::micro_badge(theme::TEXT_MUTED))
+            };
+            tc_zone = tc_zone.push(kf_badge);
+        }
+
+        let play_btn = button(
+            row![
+                icons::icon(
+                    if sess.playing {
+                        icons::PAUSE
+                    } else {
+                        icons::PLAY
+                    },
+                    12.0,
+                    theme::TEXT_ON_ACCENT,
+                ),
+                text(if sess.playing { "Pause" } else { "Play" })
+                    .size(11.5)
+                    .font(theme::FONT_UI_SEMIBOLD),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center),
+        )
+        .padding([5, 10])
+        .style(theme::primary_button)
+        .on_press(Message::TogglePlayPause);
+
+        let mut playback_cluster = row![].spacing(1).align_y(Alignment::Center);
+        if has_video {
+            playback_cluster = playback_cluster
                 .push(
-                    button(text("«KF").size(11).font(Font::MONOSPACE))
-                        .padding([5, 7])
-                        .style(theme::secondary_button)
+                    button(icons::icon(icons::PREV_KF, 13.0, theme::TEXT_SECONDARY))
+                        .padding([5, 5])
+                        .style(theme::ghost_button)
                         .on_press(Message::StepKeyframe(-1)),
                 )
                 .push(
-                    button(text("‹1f").size(11).font(Font::MONOSPACE))
-                        .padding([5, 7])
-                        .style(theme::secondary_button)
+                    button(icons::icon(icons::STEP_BACK, 13.5, theme::TEXT_SECONDARY))
+                        .padding([5, 4])
+                        .style(theme::ghost_button)
                         .on_press(Message::StepFrames(-1)),
-                )
+                );
+        }
+        playback_cluster = playback_cluster.push(play_btn);
+        if has_video {
+            playback_cluster = playback_cluster
                 .push(
-                    button(text("1f›").size(11).font(Font::MONOSPACE))
-                        .padding([5, 7])
-                        .style(theme::secondary_button)
+                    button(icons::icon(icons::STEP_FWD, 13.5, theme::TEXT_SECONDARY))
+                        .padding([5, 4])
+                        .style(theme::ghost_button)
                         .on_press(Message::StepFrames(1)),
                 )
                 .push(
-                    button(text("KF»").size(11).font(Font::MONOSPACE))
-                        .padding([5, 7])
-                        .style(theme::secondary_button)
+                    button(icons::icon(icons::NEXT_KF, 13.0, theme::TEXT_SECONDARY))
+                        .padding([5, 5])
+                        .style(theme::ghost_button)
                         .on_press(Message::StepKeyframe(1)),
                 );
         }
 
-        transport_row = transport_row
-            .push(
-                button(text("In (I)").size(11))
-                    .padding([5, 8])
-                    .style(theme::secondary_button)
-                    .on_press(Message::SetInAtPlayhead),
+        let edit_cluster = row![
+            button(
+                row![
+                    icons::icon(icons::MARK_IN, 12.5, theme::TEXT_SECONDARY),
+                    text("In").size(11).font(theme::FONT_UI_MEDIUM),
+                ]
+                .spacing(3)
+                .align_y(Alignment::Center),
             )
-            .push(
-                button(text("Out (O)").size(11))
-                    .padding([5, 8])
-                    .style(theme::secondary_button)
-                    .on_press(Message::SetOutAtPlayhead),
+            .padding([4, 6])
+            .style(theme::ghost_button)
+            .on_press(Message::SetInAtPlayhead),
+            button(
+                row![
+                    icons::icon(icons::MARK_OUT, 12.5, theme::TEXT_SECONDARY),
+                    text("Out").size(11).font(theme::FONT_UI_MEDIUM),
+                ]
+                .spacing(3)
+                .align_y(Alignment::Center),
             )
-            .push(
-                button(text("Split (S)").size(11))
-                    .padding([5, 8])
-                    .style(theme::secondary_button)
-                    .on_press(Message::Segment(SegmentAction::SplitAtPlayhead)),
+            .padding([4, 6])
+            .style(theme::ghost_button)
+            .on_press(Message::SetOutAtPlayhead),
+            button(
+                row![
+                    icons::icon(icons::SCISSORS, 12.5, theme::TEXT_SECONDARY),
+                    text("Split").size(11).font(theme::FONT_UI_MEDIUM),
+                ]
+                .spacing(3)
+                .align_y(Alignment::Center),
             )
-            .push(container(text("")).width(Length::Fill))
-            .push(
-                button(text("−").size(12.5))
-                    .padding([3, 8])
-                    .style(theme::secondary_button)
-                    .on_press(Message::ZoomBy(1.33)),
-            )
-            .push(
-                button(text("Fit").size(11))
-                    .padding([5, 8])
-                    .style(theme::secondary_button)
-                    .on_press(Message::ZoomFit),
-            )
-            .push(
-                button(text("+").size(12.5))
-                    .padding([3, 8])
-                    .style(theme::secondary_button)
-                    .on_press(Message::ZoomBy(0.75)),
-            );
+            .padding([4, 6])
+            .style(theme::ghost_button)
+            .on_press(Message::Segment(SegmentAction::SplitAtPlayhead)),
+        ]
+        .spacing(1)
+        .align_y(Alignment::Center);
 
-        let transport = container(transport_row)
-            .padding([6, 8])
-            .width(Length::Fill)
-            .style(theme::panel_card);
+        let zoom_cluster = container(
+            row![
+                button(icons::icon(icons::MINUS, 11.5, theme::TEXT_SECONDARY))
+                    .padding([4, 5])
+                    .style(theme::segmented_item(false))
+                    .on_press(Message::ZoomBy(1.33)),
+                button(text("Fit").size(10.5).font(theme::FONT_UI_MEDIUM))
+                    .padding([4, 6])
+                    .style(theme::segmented_item(false))
+                    .on_press(Message::ZoomFit),
+                button(icons::icon(icons::PLUS, 11.5, theme::TEXT_SECONDARY))
+                    .padding([4, 5])
+                    .style(theme::segmented_item(false))
+                    .on_press(Message::ZoomBy(0.75)),
+            ]
+            .spacing(1)
+            .align_y(Alignment::Center),
+        )
+        .padding(2)
+        .style(theme::segmented_track);
+
+        let deck_sep = container(rule::vertical(1).style(theme::inset_rule)).height(18);
+        let transport = container(
+            row![
+                tc_zone,
+                container(text("")).width(Length::Fill),
+                playback_cluster,
+                deck_sep,
+                edit_cluster,
+                container(text("")).width(Length::Fill),
+                zoom_cluster,
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([6, 10])
+        .width(Length::Fill)
+        .style(theme::transport_deck);
 
         let has_non_empty_subs = sess.subtitles.as_ref().is_some_and(|t| !t.is_empty());
-        let timeline_height = if has_non_empty_subs { 206 } else { 168 };
+        let timeline_height = if has_non_empty_subs { 228 } else { 176 };
         let timeline = container(
             TimelineCanvas {
                 duration: sess.info.duration,
@@ -2593,13 +2856,19 @@ impl AppState {
         )
         .width(Length::Fill)
         .height(timeline_height)
-        .style(theme::panel_card);
+        .style(theme::video_well);
 
-        let left_stage = column![viewport_box, transport, timeline]
-            .spacing(8)
-            .width(Length::FillPortion(3))
-            .height(Length::Fill);
+        let left_stage = column![
+            viewport_box,
+            rule::horizontal(1).style(theme::hairline_rule),
+            transport,
+            rule::horizontal(1).style(theme::hairline_rule),
+            timeline,
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill);
 
+        // --- Right Studio Inspector Pane (Flush, 326px, Segmented Tabs) ---
         let renaming_ref = self
             .renaming_segment
             .as_ref()
@@ -2608,42 +2877,45 @@ impl AppState {
         let sub_count = sess.subtitles.as_ref().map_or(0, SubtitleTrack::len);
         let embedded_sub_stream = sess.text_subtitle_stream();
 
-        let tab_bar = row![
+        let tab_btn = |label: String, tab: SidebarTab| {
+            let active = self.sidebar_tab == tab;
             button(
-                text(format!("Cuts ({})", sess.cut_list.segments().len()))
-                    .size(10.5)
-                    .font(Font::MONOSPACE),
+                text(label)
+                    .size(11.5)
+                    .font(if active {
+                        theme::FONT_UI_SEMIBOLD
+                    } else {
+                        theme::FONT_UI_MEDIUM
+                    })
+                    .align_x(Alignment::Center)
+                    .width(Length::Fill),
             )
             .padding([5, 6])
             .width(Length::Fill)
-            .style(theme::active_pill_button(
-                self.sidebar_tab == SidebarTab::Segments
-            ))
-            .on_press(Message::SelectSidebarTab(SidebarTab::Segments)),
-            button(
-                text(format!("Subs ({sub_count})"))
-                    .size(10.5)
-                    .font(Font::MONOSPACE),
+            .style(theme::segmented_item(active))
+            .on_press(Message::SelectSidebarTab(tab))
+        };
+
+        let tab_bar = container(
+            container(
+                row![
+                    tab_btn(
+                        format!("Segments ({})", sess.cut_list.segments().len()),
+                        SidebarTab::Segments,
+                    ),
+                    tab_btn(format!("Subtitles ({sub_count})"), SidebarTab::Subtitles),
+                    tab_btn(
+                        format!("Streams ({})", sess.info.tracks.len()),
+                        SidebarTab::Streams,
+                    ),
+                ]
+                .spacing(2),
             )
-            .padding([5, 6])
+            .padding(2)
             .width(Length::Fill)
-            .style(theme::active_pill_button(
-                self.sidebar_tab == SidebarTab::Subtitles
-            ))
-            .on_press(Message::SelectSidebarTab(SidebarTab::Subtitles)),
-            button(
-                text(format!("Streams ({})", sess.info.tracks.len()))
-                    .size(10.5)
-                    .font(Font::MONOSPACE),
-            )
-            .padding([5, 6])
-            .width(Length::Fill)
-            .style(theme::active_pill_button(
-                self.sidebar_tab == SidebarTab::Streams
-            ))
-            .on_press(Message::SelectSidebarTab(SidebarTab::Streams)),
-        ]
-        .spacing(5);
+            .style(theme::segmented_track),
+        )
+        .padding([10, 12]);
 
         let tab_body: Element<'a, Message> = match self.sidebar_tab {
             SidebarTab::Segments => segment_list::view(
@@ -2659,6 +2931,7 @@ impl AppState {
             SidebarTab::Subtitles => subtitle_panel::view(
                 sess.subtitles.as_ref(),
                 &sess.subtitle_issues,
+                &sess.subtitle_issue_ids,
                 embedded_sub_stream,
                 sess.info.primary_audio_track().is_some(),
                 editing_cue_ref,
@@ -2677,17 +2950,23 @@ impl AppState {
             ),
         };
 
-        let right_sidebar = column![tab_bar, container(tab_body).height(Length::Fill)]
-            .spacing(8)
-            .width(308)
-            .height(Length::Fill);
-
-        container(
-            row![left_stage, right_sidebar]
-                .spacing(8)
-                .height(Length::Fill),
+        let right_sidebar = container(
+            column![
+                tab_bar,
+                rule::horizontal(1).style(theme::hairline_rule),
+                container(tab_body).height(Length::Fill),
+            ]
+            .height(Length::Fill),
         )
-        .padding(8)
+        .width(314)
+        .height(Length::Fill)
+        .style(theme::inspector_pane);
+
+        row![
+            left_stage,
+            rule::vertical(1).style(theme::hairline_rule),
+            right_sidebar,
+        ]
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
