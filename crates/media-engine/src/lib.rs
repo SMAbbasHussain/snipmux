@@ -3,6 +3,7 @@
 //! subtitle muxing/burn-in, and offline Whisper AI transcription.
 
 pub mod audio;
+pub mod batch_queue;
 pub mod decoder;
 pub mod discovery;
 pub mod export;
@@ -19,6 +20,9 @@ pub mod transcribe;
 pub mod waveform_job;
 
 pub use audio::{AudioPlayer, MasterClock};
+pub use batch_queue::{
+    BatchItemResult, BatchJobRequest, BatchOperation, BatchQueueProgress, run_batch_queue,
+};
 pub use decoder::{
     DecoderStats, HwAccelMode, VideoDecoderHandle, Yuv420Frame, compute_even_preview_dims,
 };

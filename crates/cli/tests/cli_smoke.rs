@@ -131,5 +131,27 @@ fn test_snipmux_cli_probe_export_cutlist_render_and_join() {
     );
     assert!(std::fs::metadata(&joined_mp4).unwrap().len() > 2_000);
 
+    // 5. `snipmux-cli batch <clip_a> <clip_b> -o batch_out --preset wav`
+    let batch_dir = dir.join("batch_out");
+    let batch_out = Command::new(cli_bin)
+        .args([
+            "batch",
+            clip_a.to_str().unwrap(),
+            clip_b.to_str().unwrap(),
+            "-o",
+            batch_dir.to_str().unwrap(),
+            "--preset",
+            "wav",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        batch_out.status.success(),
+        "batch failed: {}",
+        String::from_utf8_lossy(&batch_out.stderr)
+    );
+    assert!(batch_dir.join("clip_a.wav").is_file());
+    assert!(batch_dir.join("clip_b.wav").is_file());
+
     let _ = std::fs::remove_dir_all(&dir);
 }

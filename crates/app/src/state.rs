@@ -1,5 +1,6 @@
 use crate::icons;
 use crate::theme;
+use crate::widgets::batch_modal::{self, BatchModalAction, BatchPhase};
 use crate::widgets::crop_guide::{self, ViewportOverlayMode};
 use crate::widgets::export_modal::{self, ExportModalAction, ExportPhase};
 use crate::widgets::hint;
@@ -25,13 +26,14 @@ use media_core::{
     non_silent_ranges, strip_markup_tags,
 };
 use media_engine::{
-    AudioPlayer, DetectedHwEncoders, ExportMode, ExportProgress, ExportRequest, HwAccelMode,
-    MasterClock, ModelDownloadProgress, SmartCutCodecHints, SubtitleExportMode, ThumbnailStrip,
-    ToolPaths, TranscribeProgress, TranscribeRequest, VideoDecoderHandle, WhisperModelPreset,
-    Yuv420Frame, capture_frame_snapshot, default_snapshot_filename, detect_black_frames,
-    detect_hw_encoders, detect_scene_changes, discover_local_models, discover_whisper_cli,
-    download_whisper_preset, extract_embedded_subtitle, install_whisper_cli, probe_media,
-    ranges_from_split_points, run_batch_join, run_lossless_export, run_whisper_transcription,
+    AudioPlayer, BatchItemResult, BatchJobRequest, BatchOperation, BatchQueueProgress,
+    DetectedHwEncoders, ExportMode, ExportProgress, ExportRequest, HwAccelMode, MasterClock,
+    ModelDownloadProgress, SmartCutCodecHints, SubtitleExportMode, ThumbnailStrip, ToolPaths,
+    TranscribeProgress, TranscribeRequest, VideoDecoderHandle, WhisperModelPreset, Yuv420Frame,
+    capture_frame_snapshot, default_snapshot_filename, detect_black_frames, detect_hw_encoders,
+    detect_scene_changes, discover_local_models, discover_whisper_cli, download_whisper_preset,
+    extract_embedded_subtitle, install_whisper_cli, probe_media, ranges_from_split_points,
+    run_batch_join, run_batch_queue, run_lossless_export, run_whisper_transcription,
     spawn_thumbnail_extraction, spawn_waveform_extraction,
 };
 use std::collections::{BTreeSet, HashSet};
@@ -143,6 +145,11 @@ pub enum Message {
     JoinItemProbed(u64, Result<MediaInfo, String>),
     JoinDestinationPicked(u64, Option<PathBuf>),
     JoinFinished(u64, Result<PathBuf, String>),
+    OpenBatchModal,
+    BatchModal(BatchModalAction),
+    BatchFilesPicked(Option<Vec<PathBuf>>),
+    BatchOutputDirPicked(u64, Option<PathBuf>),
+    BatchFinished(u64, PathBuf, Result<Vec<BatchItemResult>, String>),
     MenuToggle(TopMenu),
     MenuHover(TopMenu),
     MenuClose,
@@ -296,6 +303,15 @@ pub struct AppState {
     join_phase: ExportPhase,
     join_progress_rx: Option<mpsc::UnboundedReceiver<ExportProgress>>,
     join_cancel_tx: Option<watch::Sender<bool>>,
+    batch_open: bool,
+    batch_job_id: u64,
+    batch_files: Vec<PathBuf>,
+    batch_operation: BatchOperation,
+    batch_normalize_lufs: bool,
+    batch_use_hw_encode: bool,
+    batch_phase: BatchPhase,
+    batch_progress_rx: Option<mpsc::UnboundedReceiver<BatchQueueProgress>>,
+    batch_cancel_tx: Option<watch::Sender<bool>>,
     whisper_expanded: bool,
     whisper_cli_available: bool,
     whisper_preset: WhisperModelPreset,
@@ -317,6 +333,9 @@ impl Drop for AppState {
             let _ = tx.send(true);
         }
         if let Some(tx) = self.join_cancel_tx.take() {
+            let _ = tx.send(true);
+        }
+        if let Some(tx) = self.batch_cancel_tx.take() {
             let _ = tx.send(true);
         }
         if let Some(tx) = self.transcribe_cancel_tx.take() {
@@ -430,6 +449,17 @@ impl AppState {
             join_phase: ExportPhase::Ready,
             join_progress_rx: None,
             join_cancel_tx: None,
+            batch_open: false,
+            batch_job_id: 0,
+            batch_files: Vec::new(),
+            batch_operation: BatchOperation::Remux {
+                container: "mp4".into(),
+            },
+            batch_normalize_lufs: false,
+            batch_use_hw_encode: prefs.hw_encode,
+            batch_phase: BatchPhase::Ready,
+            batch_progress_rx: None,
+            batch_cancel_tx: None,
             whisper_expanded: true,
             whisper_cli_available: if cfg!(test) {
                 true
@@ -518,6 +548,10 @@ impl AppState {
             || matches!(
                 self.join_phase,
                 ExportPhase::Running(_) | ExportPhase::Cancelling
+            )
+            || matches!(
+                self.batch_phase,
+                BatchPhase::Running(_) | BatchPhase::Cancelling
             )
             || matches!(self.transcribe_phase, TranscribePhase::Running(_))
             || matches!(
@@ -1194,6 +1228,13 @@ impl AppState {
                     while let Ok(prog) = rx.try_recv() {
                         if matches!(self.join_phase, ExportPhase::Running(_)) {
                             self.join_phase = ExportPhase::Running(prog);
+                        }
+                    }
+                }
+                if let Some(ref mut rx) = self.batch_progress_rx {
+                    while let Ok(prog) = rx.try_recv() {
+                        if matches!(self.batch_phase, BatchPhase::Running(_)) {
+                            self.batch_phase = BatchPhase::Running(prog);
                         }
                     }
                 }
@@ -2846,6 +2887,208 @@ impl AppState {
                 Task::none()
             }
 
+            Message::OpenBatchModal => {
+                self.open_menu = None;
+                self.shortcuts_open = false;
+                self.export_open = false;
+                self.join_open = false;
+                self.batch_open = true;
+                if !matches!(
+                    self.batch_phase,
+                    BatchPhase::Running(_) | BatchPhase::Cancelling
+                ) {
+                    self.batch_phase = BatchPhase::Ready;
+                }
+                Task::none()
+            }
+
+            Message::BatchModal(action) => match action {
+                BatchModalAction::AddFilesDialog => Task::perform(
+                    async {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Add Media Files to Batch Queue")
+                            .add_filter(
+                                "Media Files",
+                                &[
+                                    "mp4", "mkv", "mov", "webm", "ts", "m2ts", "avi", "m4v", "flv",
+                                    "mp3", "wav", "flac",
+                                ],
+                            )
+                            .pick_files()
+                            .await
+                            .map(|handles| {
+                                handles
+                                    .into_iter()
+                                    .map(|h| h.path().to_path_buf())
+                                    .collect()
+                            })
+                    },
+                    Message::BatchFilesPicked,
+                ),
+                BatchModalAction::RemoveFile(idx) => {
+                    if idx < self.batch_files.len() {
+                        self.batch_files.remove(idx);
+                    }
+                    Task::none()
+                }
+                BatchModalAction::ClearFiles => {
+                    self.batch_files.clear();
+                    Task::none()
+                }
+                BatchModalAction::SetOperation(op) => {
+                    self.batch_operation = op;
+                    Task::none()
+                }
+                BatchModalAction::ToggleNormalizeLufs(v) => {
+                    self.batch_normalize_lufs = v;
+                    if let BatchOperation::Preset {
+                        ref mut normalize_lufs,
+                        ..
+                    } = self.batch_operation
+                    {
+                        *normalize_lufs = v;
+                    }
+                    Task::none()
+                }
+                BatchModalAction::ToggleHwEncode(v) => {
+                    self.batch_use_hw_encode = v;
+                    if let BatchOperation::Preset {
+                        ref mut use_hw_encode,
+                        ..
+                    } = self.batch_operation
+                    {
+                        *use_hw_encode = v;
+                    }
+                    Task::none()
+                }
+                BatchModalAction::StartBatch => {
+                    if self.batch_files.is_empty()
+                        || matches!(
+                            self.batch_phase,
+                            BatchPhase::Running(_) | BatchPhase::Cancelling
+                        )
+                    {
+                        return Task::none();
+                    }
+                    self.batch_job_id = self.batch_job_id.saturating_add(1);
+                    let job_id = self.batch_job_id;
+                    let start_dir = self
+                        .batch_files
+                        .first()
+                        .and_then(|p| p.parent())
+                        .map(PathBuf::from);
+                    Task::perform(
+                        async move {
+                            let mut dlg = rfd::AsyncFileDialog::new()
+                                .set_title("Choose Output Folder for Batch Queue");
+                            if let Some(d) = start_dir {
+                                dlg = dlg.set_directory(d);
+                            }
+                            dlg.pick_folder().await.map(|h| h.path().to_path_buf())
+                        },
+                        move |opt| Message::BatchOutputDirPicked(job_id, opt),
+                    )
+                }
+                BatchModalAction::CancelBatch => {
+                    if let Some(tx) = self.batch_cancel_tx.take() {
+                        let _ = tx.send(true);
+                        self.batch_phase = BatchPhase::Cancelling;
+                    }
+                    Task::none()
+                }
+                BatchModalAction::Close => {
+                    if !matches!(
+                        self.batch_phase,
+                        BatchPhase::Running(_) | BatchPhase::Cancelling
+                    ) {
+                        self.batch_open = false;
+                    }
+                    Task::none()
+                }
+                BatchModalAction::OpenOutputFolder(dir) => {
+                    open_folder_in_os(&dir);
+                    Task::none()
+                }
+            },
+
+            Message::BatchFilesPicked(None) => Task::none(),
+
+            Message::BatchFilesPicked(Some(paths)) => {
+                for p in paths {
+                    if !self.batch_files.contains(&p) {
+                        self.batch_files.push(p);
+                    }
+                }
+                Task::none()
+            }
+
+            Message::BatchOutputDirPicked(_, None) => Task::none(),
+
+            Message::BatchOutputDirPicked(job_id, Some(out_dir)) => {
+                if job_id != self.batch_job_id {
+                    return Task::none();
+                }
+                let Some(tools) = self.tools.clone() else {
+                    self.batch_phase = BatchPhase::Failed("FFmpeg/ffprobe not available".into());
+                    return Task::none();
+                };
+                let (ptx, prx) = mpsc::unbounded_channel();
+                let (ctx, crx) = watch::channel(false);
+                self.batch_progress_rx = Some(prx);
+                self.batch_cancel_tx = Some(ctx);
+                let total = self.batch_files.len().max(1);
+                self.batch_phase = BatchPhase::Running(BatchQueueProgress {
+                    completed: 0,
+                    total,
+                    current_file: format!("Starting batch ({total} file(s))…"),
+                    fraction: 0.0,
+                });
+                let mut op = self.batch_operation.clone();
+                if let BatchOperation::Preset {
+                    ref mut normalize_lufs,
+                    ref mut use_hw_encode,
+                    ..
+                } = op
+                {
+                    *normalize_lufs = self.batch_normalize_lufs;
+                    *use_hw_encode = self.batch_use_hw_encode;
+                }
+                let req = BatchJobRequest {
+                    inputs: self.batch_files.clone(),
+                    output_dir: out_dir.clone(),
+                    operation: op,
+                };
+                Task::perform(
+                    async move {
+                        let res = run_batch_queue(&tools, req, ptx, crx)
+                            .await
+                            .map_err(|e| e.to_string());
+                        (out_dir, res)
+                    },
+                    move |(dir, res)| Message::BatchFinished(job_id, dir, res),
+                )
+            }
+
+            Message::BatchFinished(job_id, out_dir, res) => {
+                if job_id != self.batch_job_id {
+                    return Task::none();
+                }
+                self.batch_cancel_tx = None;
+                self.batch_progress_rx = None;
+                match res {
+                    Ok(results) => {
+                        self.batch_phase = BatchPhase::Done {
+                            output_dir: out_dir,
+                            results,
+                        };
+                    }
+                    Err(e) => {
+                        self.batch_phase = BatchPhase::Failed(e);
+                    }
+                }
+                Task::none()
+            }
+
             Message::MenuToggle(menu) => {
                 if self.open_menu == Some(menu) {
                     self.open_menu = None;
@@ -2880,6 +3123,7 @@ impl AppState {
                         self.update(Message::ExportCutListDialog(fmt))
                     }
                     MenuCommand::OpenBatchJoin => self.update(Message::OpenJoinModal),
+                    MenuCommand::OpenBatchQueue => self.update(Message::OpenBatchModal),
                     MenuCommand::Export => self.update(Message::OpenExportModal),
                     MenuCommand::CloseMedia => self.update(Message::CloseMedia),
                     MenuCommand::Undo => self.update(Message::Undo),
@@ -3076,6 +3320,15 @@ impl AppState {
 
             Message::GlobalEvent(ev) => match ev {
                 Event::Window(window::Event::FileDropped(path)) => {
+                    if self.batch_open {
+                        if !matches!(
+                            self.batch_phase,
+                            BatchPhase::Running(_) | BatchPhase::Cancelling
+                        ) {
+                            return self.update(Message::BatchFilesPicked(Some(vec![path])));
+                        }
+                        return Task::none();
+                    }
                     if self.join_open {
                         if !matches!(
                             self.join_phase,
@@ -3893,6 +4146,12 @@ impl AppState {
             }
             return Task::none();
         }
+        if self.batch_open {
+            if key == Key::Named(Named::Escape) {
+                return self.update(Message::BatchModal(BatchModalAction::Close));
+            }
+            return Task::none();
+        }
         if key == Key::Named(Named::F1) {
             return self.update(Message::OpenShortcutsModal);
         }
@@ -4409,6 +4668,17 @@ impl AppState {
             ));
         }
 
+        if self.batch_open {
+            layers.push(batch_modal::view(
+                &self.batch_files,
+                &self.batch_operation,
+                self.batch_normalize_lufs,
+                self.batch_use_hw_encode,
+                &self.batch_phase,
+                Message::BatchModal,
+            ));
+        }
+
         if self.export_open
             && let Some(ref sess) = self.session
         {
@@ -4840,10 +5110,14 @@ impl AppState {
                     .padding([9, 18])
                     .style(theme::secondary_button)
                     .on_press(Message::LoadProjectDialog),
-                button(text("Batch Join Files").size(13).font(theme::FONT_UI_MEDIUM))
-                    .padding([9, 18])
+                button(text("Batch Join").size(13).font(theme::FONT_UI_MEDIUM))
+                    .padding([9, 16])
                     .style(theme::secondary_button)
                     .on_press(Message::OpenJoinModal),
+                button(text("Batch Queue").size(13).font(theme::FONT_UI_MEDIUM))
+                    .padding([9, 16])
+                    .style(theme::secondary_button)
+                    .on_press(Message::OpenBatchModal),
             ]
             .spacing(10),
         ]
@@ -6803,5 +7077,18 @@ mod tests {
         assert!((app.export_speed_factor - 4.0).abs() < 0.01);
         assert!(app.export_reverse);
         assert!(app.export_embed_cover);
+
+        // Batch Folder Queue modal open/add/remove/Escape close.
+        let _ = app.update(Message::OpenBatchModal);
+        assert!(app.batch_open);
+        let _ = app.update(Message::BatchFilesPicked(Some(vec![
+            PathBuf::from("a.mp4"),
+            PathBuf::from("b.mp4"),
+        ])));
+        assert_eq!(app.batch_files.len(), 2);
+        let _ = app.update(Message::BatchModal(BatchModalAction::RemoveFile(0)));
+        assert_eq!(app.batch_files, vec![PathBuf::from("b.mp4")]);
+        let _ = app.handle_shortcut(Key::Named(Named::Escape), Modifiers::empty());
+        assert!(!app.batch_open);
     }
 }

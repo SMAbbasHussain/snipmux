@@ -80,6 +80,7 @@ pub enum MenuCommand {
     SaveSnapshot,
     ExportCutList(CutListExportFormat),
     OpenBatchJoin,
+    OpenBatchQueue,
     Export,
     CloseMedia,
     Undo,
@@ -331,6 +332,13 @@ pub fn view_dropdown_overlay<'a, Message: Clone + 'a>(
                     true,
                     false,
                     on_command(MenuCommand::OpenBatchJoin),
+                ),
+                menu_item(
+                    "Batch Folder Queue Processor…",
+                    None,
+                    true,
+                    false,
+                    on_command(MenuCommand::OpenBatchQueue),
                 ),
                 menu_sep(),
                 menu_item(

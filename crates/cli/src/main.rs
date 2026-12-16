@@ -3,8 +3,9 @@ use media_core::{
     export_cut_list,
 };
 use media_engine::{
-    ExportMode, ExportProgress, ExportRequest, SmartCutCodecHints, SubtitleExportMode, ToolPaths,
-    probe_media, run_batch_join, run_lossless_export,
+    BatchJobRequest, BatchOperation, BatchQueueProgress, ExportMode, ExportProgress, ExportRequest,
+    SmartCutCodecHints, SubtitleExportMode, ToolPaths, probe_media, run_batch_join,
+    run_batch_queue, run_lossless_export,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -34,6 +35,15 @@ COMMANDS:
     join <file1> <file2> [...] -o <output> [--reencode]
         Concatenate multiple media files losslessly (or normalize & re-encode with --reencode).
 
+    batch <file1> <file2> [...] -o <output-dir> [OPTIONS]
+        Batch-process multiple files in parallel (remux, quick-share presets, audio extraction, or black-frame trim).
+        Options:
+          --preset lossless|discord|gif|webp|hevc|9x16|mp3|wav|flac|m4a
+          --container mp4|mkv|mov                Target container for lossless remux / trim-black (default: mp4)
+          --trim-black                           Auto-trim black intro/outro gaps losslessly
+          --normalize-lufs                       Apply -14 LUFS loudness normalization
+          --hw-encode                            Use GPU hardware encoder (with CPU fallback)
+
     export-cutlist <project.snipmux.json> --format edl|youtube|csv|fcpxml [-o <output>]
         Export a saved project's cut list as CMX 3600 EDL, YouTube chapters, CSV, or FCPXML v1.10.
 ";
@@ -54,6 +64,7 @@ async fn main() -> ExitCode {
         "probe" => cmd_probe(&args[1..]).await,
         "render" => cmd_render(&args[1..]).await,
         "join" => cmd_join(&args[1..]).await,
+        "batch" => cmd_batch(&args[1..]).await,
         "export-cutlist" => cmd_export_cutlist(&args[1..]).await,
         other => Err(format!(
             "unknown subcommand `{other}`. Run `snipmux-cli --help` for usage."
@@ -416,4 +427,108 @@ async fn cmd_export_cutlist(args: &[String]) -> Result<(), String> {
         print!("{body}");
     }
     Ok(())
+}
+
+async fn cmd_batch(args: &[String]) -> Result<(), String> {
+    let mut inputs: Vec<PathBuf> = Vec::new();
+    let mut output_dir: Option<PathBuf> = None;
+    let mut preset: Option<ExportPreset> = None;
+    let mut container = "mp4".to_string();
+    let mut trim_black = false;
+    let mut normalize_lufs = false;
+    let mut use_hw_encode = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                return Ok(());
+            }
+            "-o" | "--output" | "--output-dir" => {
+                i += 1;
+                let val = args.get(i).ok_or("missing value after -o/--output-dir")?;
+                output_dir = Some(PathBuf::from(val));
+            }
+            "--preset" => {
+                i += 1;
+                let val = args.get(i).ok_or("missing value after --preset")?;
+                preset = Some(ExportPreset::parse_cli(val).ok_or_else(|| {
+                    format!(
+                        "invalid --preset `{val}` (use lossless|discord|gif|webp|hevc|9x16|mp3|wav|flac|m4a)"
+                    )
+                })?);
+            }
+            "--container" => {
+                i += 1;
+                let val = args.get(i).ok_or("missing value after --container")?;
+                container = val.trim_start_matches('.').to_ascii_lowercase();
+            }
+            "--trim-black" => trim_black = true,
+            "--normalize-lufs" => normalize_lufs = true,
+            "--hw-encode" => use_hw_encode = true,
+            s if s.starts_with('-') => return Err(format!("unknown flag `{s}`")),
+            s => inputs.push(PathBuf::from(s)),
+        }
+        i += 1;
+    }
+
+    if inputs.is_empty() {
+        return Err("batch requires at least one input media file".into());
+    }
+    let output_dir = output_dir.ok_or("missing required -o <output-dir> directory")?;
+    let operation = if trim_black {
+        BatchOperation::AutoTrimBlack { container }
+    } else if let Some(p) = preset {
+        if p == ExportPreset::LosslessCopy && !normalize_lufs {
+            BatchOperation::Remux { container }
+        } else {
+            BatchOperation::Preset {
+                preset: p,
+                normalize_lufs,
+                use_hw_encode,
+            }
+        }
+    } else {
+        BatchOperation::Remux { container }
+    };
+
+    let tools = ToolPaths::discover(None).map_err(|e| e.to_string())?;
+    let (tx, mut rx) = mpsc::unbounded_channel::<BatchQueueProgress>();
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let drain_task = tokio::spawn(async move {
+        while let Some(prog) = rx.recv().await {
+            eprintln!("[{:>3.0}%] {}", prog.fraction * 100.0, prog.current_file);
+        }
+    });
+
+    let results = run_batch_queue(
+        &tools,
+        BatchJobRequest {
+            inputs,
+            output_dir,
+            operation,
+        },
+        tx,
+        cancel_rx,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let _ = drain_task.await;
+
+    let mut failed = 0usize;
+    for item in results {
+        match item.output {
+            Ok(p) => println!("{}", p.display()),
+            Err(e) => {
+                failed += 1;
+                eprintln!("FAILED {}: {e}", item.input.display());
+            }
+        }
+    }
+    if failed > 0 {
+        Err(format!("{failed} batch item(s) failed"))
+    } else {
+        Ok(())
+    }
 }

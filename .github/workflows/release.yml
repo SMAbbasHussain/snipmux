@@ -3,62 +3,113 @@ name: Release
 on:
   push:
     tags:
-      - "v*"
+      - 'v*'
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  build:
-    name: Build Release (${{ matrix.target_name }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            target_name: windows-x86_64
-            bin_name: snipmux.exe
-          - os: ubuntu-latest
-            target_name: linux-x86_64
-            bin_name: snipmux
-    runs-on: ${{ matrix.os }}
+  build-windows:
+    name: Build Windows (x86_64)
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Linux desktop build dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config libasound2-dev libgtk-3-dev \
-            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev
-
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build stripped release binary
-        run: cargo build --release -p snipmux
+      - name: Build release binaries
+        run: cargo build --release --workspace
 
-      - name: Package Windows archive
-        if: runner.os == 'Windows'
+      - name: Package Windows ZIP archive
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target\release\snipmux.exe dist\
-          Copy-Item README.md,LICENSE-MIT,LICENSE-APACHE dist\
-          Compress-Archive -Path dist\* -DestinationPath "snipmux-${{ github.ref_name }}-${{ matrix.target_name }}.zip" -Force
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { 'dev' }
+          $stage = "dist/snipmux-$tag-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item target/release/snipmux.exe $stage/
+          Copy-Item target/release/snipmux-cli.exe $stage/
+          Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE $stage/ -ErrorAction SilentlyContinue
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/snipmux-$tag-windows-x86_64.zip" -Force
 
-      - name: Package Linux archive
-        if: runner.os == 'Linux'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
+          path: dist/*.zip
+
+  build-linux:
+    name: Build Linux (x86_64 + .deb)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux desktop build dependencies
         run: |
-          mkdir -p dist
-          cp target/release/snipmux README.md LICENSE-MIT LICENSE-APACHE dist/
-          tar -czf "snipmux-${{ github.ref_name }}-${{ matrix.target_name }}.tar.gz" -C dist .
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libgtk-3-dev \
+            pkg-config
 
-      - name: Upload release asset
+      - name: Build release binaries
+        run: cargo build --release --workspace
+
+      - name: Package Linux tar.gz and .deb
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME:-dev}"
+          VER="${TAG#v}"
+          if ! [[ "$VER" =~ ^[0-9] ]]; then VER="0.1.0"; fi
+          mkdir -p "dist/snipmux-${TAG}-linux-x86_64"
+          cp target/release/snipmux target/release/snipmux-cli "dist/snipmux-${TAG}-linux-x86_64/"
+          cp README.md "dist/snipmux-${TAG}-linux-x86_64/"
+          tar -czf "dist/snipmux-${TAG}-linux-x86_64.tar.gz" -C dist "snipmux-${TAG}-linux-x86_64"
+
+          DEB_ROOT="dist/deb_pkg"
+          mkdir -p "$DEB_ROOT/DEBIAN" "$DEB_ROOT/usr/bin" "$DEB_ROOT/usr/share/doc/snipmux"
+          install -m 755 target/release/snipmux "$DEB_ROOT/usr/bin/snipmux"
+          install -m 755 target/release/snipmux-cli "$DEB_ROOT/usr/bin/snipmux-cli"
+          cp README.md "$DEB_ROOT/usr/share/doc/snipmux/README.md"
+          cat > "$DEB_ROOT/DEBIAN/control" <<EOF
+          Package: snipmux
+          Version: ${VER}
+          Section: video
+          Priority: optional
+          Architecture: amd64
+          Depends: ffmpeg, libasound2 | libasound2t64, libgtk-3-0 | libgtk-3-0t64
+          Maintainer: SnipMux Contributors
+          Description: Pure-Rust GPU lossless video trimmer, Smart Cutter & offline subtitle studio
+          EOF
+          dpkg-deb --build "$DEB_ROOT" "dist/snipmux_${VER}_amd64.deb"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux
+          path: |
+            dist/*.tar.gz
+            dist/*.deb
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: release-assets
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            snipmux-*.zip
-            snipmux-*.tar.gz
           generate_release_notes: true
+          files: release-assets/*

@@ -75,26 +75,27 @@ cargo run --release -p media-engine --example perf_bench
 - **Automatic `ffprobe` Fallback:** Transparently handles MPEG-TS, AVI, fragmented MP4 (`mvex`), or live-streamed MKV files lacking `Cues`, normalizing shifted `start_time` PTS offsets to a zero-based integer microsecond timeline.
 
 ### GPU Video Viewport & 2-Layer Cached Timeline (`app`)
-- **Color-Accurate WGSL YUV420p Shader:** Hardware studio-swing `BT.709`, `BT.601`, and `BT.2020` conversion with automatic sRGB target linearization (`format.is_srgb()`), letterboxed aspect-ratio preservation, toggleable **4K GPU Hardware Decode** (`-hwaccel auto` with CPU fallback), and toggleable **9:16 Vertical Shorts/Reels Safe-Zone Crop Guide**.
-- **Synchronized A/V Playback & NLE Shuttle:** Prerolled Frame-0 + audio clock sync gate, variable playback speed (`0.5×`–`2.0×`) with pitch-preserving `atempo`, `J/K/L` shuttle controls, preview volume/mute, and instant full-resolution frame snapshot capture (`Ctrl+Shift+S`, PNG/JPG/WebP).
+- **Color-Accurate WGSL YUV420p Shader:** Hardware studio-swing `BT.709`, `BT.601`, and `BT.2020` conversion with automatic sRGB target linearization (`format.is_srgb()`), letterboxed aspect-ratio preservation, toggleable **4K GPU Hardware Decode** (`-hwaccel auto` with CPU fallback), draggable **9:16 Vertical Shorts/Reels Reframe Guide**, and interactive **Freeform Crop & Privacy Blur / Pixelate** masks.
+- **Synchronized A/V Playback & Preview Cuts Only:** Prerolled Frame-0 + audio clock sync gate, **Preview Cuts Only** mode (`P`) that jumps seamlessly over cut-out segments live, variable playback speed (`0.5×`–`2.0×`) with pitch-preserving `atempo`, `J/K/L` shuttle controls, preview volume/mute, persistent preferences, `Open Recent`, crash-recovery autosave, and full-resolution frame snapshots (`Ctrl+Shift+S`).
 - **Zero-Idle-CPU Architecture:** Adaptive `subscription()` runs at 60 Hz during playback/scrubbing, 20 Hz for background progress bars, and **0 Hz (0% idle CPU)** once paused and settled.
 - **2-Layer Cached Canvas + Hover Filmstrip:** Background, ruler, progressive timeline filmstrip, 1,600-bar `PeakPyramid` waveform, segments, keyframe ticks, chapter markers, and subtitle cues are cached on the GPU (`canvas::Cache`); hovering any point on the timeline pops up an instant framed video thumbnail preview card.
 - **Multi-Track Audio Switcher & Live Loudness Meter:** Switch live monitored audio streams on multi-track recordings (updating playback, waveform, and Whisper input on the fly) with live zero-extra-pass **Integrated LUFS**, **Peak dBFS**, and **CLIP** warning telemetry.
 
 ### Lossless Cutting, Smart Cut, Batch Join & Automation (`media-engine`)
-- **Parallel Multi-Segment `-c copy` Export:** Bounded parallel segment extraction (`Separate` and `Merge`), per-stream track mapping, container remuxing (`.mp4`, `.mkv`, `.mov`, `.webm`), lossless **display-matrix rotation** (`0°/90°/180°/270°`), container title tags & chapter writing, atomic backup-swap file replacement, and cross-platform quote/Unicode-safe concat manifests.
-- **Frame-Accurate Smart Cut:** Re-encodes *only* the leading partial GOP before the next keyframe (matching source codec, pixel format, rational FPS, and per-stream audio hints) while stream-copying the remaining body losslessly—running leading re-encode and body stream copy concurrently with single-pass final concatenation.
-- **Multi-File Lossless Batch Joiner:** Drag-and-drop multiple clips into the Batch Join queue, reorder freely, inspect codec/resolution compatibility automatically, and concatenate losslessly (or optionally normalize & re-encode).
+- **Parallel Multi-Segment `-c copy` Export & Non-Linear Reordering:** Reorder clips (`↑`/`↓`) for non-linear highlight assembly, customize separate-clip filename templates (`{name}_seg{num}_{label}`, `{start}`, `{end}`), inspect live estimated output file size, embed zero-reencode cover art thumbnails (`attached_pic`), apply lossless **display-matrix rotation** (`0°/90°/180°/270°`), and remux to `.mp4`, `.mkv`, `.mov`, or `.webm`.
+- **Frame-Accurate Smart Cut & GPU Hardware Encoding:** Re-encodes *only* the leading partial GOP before the next keyframe while stream-copying the remaining body losslessly; auto-detects verified GPU encoders (**NVENC / QSV / AMF / VideoToolbox**) with transparent CPU fallback for transcoding presets, crop/blur FX, and speed/timelapse (`0.5×–8×`) / reverse exports.
+- **Audio-Only Extraction, Multi-Track Mixdown & `-14 LUFS` Loudness Norm:** Extract `.mp3`, `.wav`, `.flac`, or `.m4a` in one click, mix multi-track OBS recordings (`amix`) with per-track dB gain steppers, and normalize broadcast loudness to **-14 LUFS** (`loudnorm`).
+- **Batch Folder Queue & Multi-File Lossless Joiner:** Drag-and-drop multiple clips to batch remux, auto-trim black frames, or convert to quick-share / audio presets in parallel—or concatenate compatible clips losslessly in the Batch Joiner.
 - **Smart Auto-Cut Automation:** One-click **Silence Auto-Cut** directly from the `PeakPyramid` (`-40 dB` / `-32 dB` / `-24 dB`), **Scene-Change Auto-Split** (`gt(scene,0.35)`), **Black-Frame Auto-Trim**, and editable **Chapter Markers** (`Add`, `From Clips`, `Load as Clips`).
 - **Quick-Share & Target-Size Presets:** One-click delivery presets alongside lossless copy: **Discord <10 MB** (auto-calculated bitrate), **Animated GIF** (palette-optimized), **Animated WebP**, **H.265 Archive**, and **9:16 Vertical Shorts** (`1080×1920`).
 - **Pro NLE Cut-List Exporters:** Export your cut list cleanly to **CMX 3600 EDL** (DaVinci Resolve / Premiere Pro), **FCPXML v1.10**, **YouTube Chapters (`.txt`)**, and **RFC 4180 CSV**.
 
 ### Integrated Subtitle Workbench, Text-Driven Editing & Offline Whisper AI
-- **Native SRT / VTT / ASS Engine:** Full parse/serialize round-trip, `O(log N + k)` active cue lookup, live bottom-center video caption overlay, draggable timeline cue lane with edge resize handles, inline text editor with shortcut focus guards, cue nudge/split/merge/shift, and context-aware Undo/Redo.
+- **Native SRT / VTT / ASS Engine + Live WYSIWYG Preview:** Full parse/serialize round-trip, `O(log N + k)` active cue lookup, live WYSIWYG video caption overlay (Broadcast, Shorts Bold Yellow, word-sweep Karaoke, Minimal Mono), live transcript **Search & Bulk Find/Replace** (`Ctrl+F`), draggable timeline cue lane, inline text editor with focus guards, and named Undo/Redo labels.
 - **Transcript-Driven Video Editing (Local Descript-Style):** Click **Cut Video** on any spoken cue to carve that sentence straight out of the lossless video cut list, **Cut Fillers** to strip `"um"`/`"uh"`/`"erm"` hesitations from both transcript and video, or **Keep Spoken** for instant podcast jump-cuts.
 - **Shorts/Reels Karaoke & Styled Captions:** Burn in captions with **Broadcast**, **Shorts Bold Yellow**, animated word-by-word **Karaoke (`\kf`)**, or **Minimal Mono Box** ASS presets—composed cleanly over 9:16 vertical, Discord 10 MB, or GIF exports.
 - **Real-Time CPS & Overlap Linter:** Flags high reading speed (`>20 CPS`), overlaps, empty text, short/long cues, and `>2` lines directly on the timeline and inspector, with one-click **Fix Overlaps** and chronological **Next Issue** navigation.
-- **100% Local Offline Whisper + One-Click Model Manager:** Built-in streaming model downloader for `tiny.en`, `base.en`, `small`, and `medium` GGML models with live progress, instant cancellation, and verified **SHA-256** checksum validation; orchestrates `whisper-cli` out of the box or optional in-process `--features whisper-vulkan` (`whisper-rs`).
+- **100% Local Offline Whisper + One-Click Engine & Model Installer:** Built-in 1-click `whisper-cli` installer (pure-Rust ZIP extraction) and streaming GGML model downloader (`tiny.en`, `base.en`, `small`, `medium`) with live progress, cancellation, and verified **SHA-256** checksums—plus optional in-process `--features whisper-vulkan` (`whisper-rs`).
 
 ### Headless CLI (`snipmux-cli`)
 Automate probing, rendering saved `.snipmux.json` projects, batch joining, and exporting EDL/YouTube/CSV/FCPXML cut lists in scripts and CI:
@@ -103,7 +104,9 @@ Automate probing, rendering saved `.snipmux.json` projects, batch joining, and e
 snipmux-cli probe video.mp4 --json
 snipmux-cli render edit.snipmux.json -o output.mp4 --preset lossless
 snipmux-cli render edit.snipmux.json -o short.mp4 --preset 9x16 --subtitles burn --caption-style karaoke
+snipmux-cli render edit.snipmux.json -o clips.mp4 --mode separate --template "{num}-{label}_{start}"
 snipmux-cli join part1.mp4 part2.mp4 -o combined.mp4
+snipmux-cli batch raw1.mkv raw2.mkv -o out_dir --preset discord --normalize-lufs --hw-encode
 snipmux-cli export-cutlist edit.snipmux.json --format edl -o timeline.edl
 ```
 
@@ -167,16 +170,20 @@ You can also launch `snipmux` without arguments and drag-and-drop any media file
 | Shortcut | Action |
 |---|---|
 | `Space` | Play / Pause |
+| `P` | Toggle Preview Cuts Only (skip cut-out segments live) |
 | `J` / `K` / `L` | Shuttle slower/back · Pause · Faster (up to `2×`) |
 | `Left` / `Right` | Step 1 frame backward / forward |
 | `Shift + Left` / `Shift + Right` | Jump to previous / next keyframe |
+| `Tab` / `Shift + Tab` | Jump to next / previous clip |
+| `Del` / `Shift + Del` | Toggle active clip keep/cut · Delete active clip |
 | `Home` / `End` | Jump to start / end of media |
 | `I` / `O` | Set active segment In / Out point at playhead |
 | `S` | Split segment at playhead |
 | `M` | Cycle cut mode (`Prev KF` / `Nearest` / `Exact` / `Smart Cut`) |
-| `G` | Toggle 9:16 Shorts / Reels safe-zone guide |
+| `G` | Toggle draggable 9:16 Shorts / Reels reframe guide |
+| `Ctrl + F` | Find & bulk-replace inside transcript subtitles |
 | `1` / `2` / `3` | Switch Segments / Subtitles / Streams inspector tab |
-| `Ctrl + Z` / `Ctrl + Shift + Z` (`Ctrl + Y`) | Context-aware Undo / Redo (Cuts or Subtitles) |
+| `Ctrl + Z` / `Ctrl + Shift + Z` (`Ctrl + Y`) | Named Undo / Redo (Cuts or Subtitles) |
 | `+` / `-` / `0` | Zoom timeline in / out / fit |
 | `Mouse Wheel` / `Middle Drag` | Cursor-anchored zoom / horizontal pan |
 | `Ctrl + O` | Open media file |
@@ -217,6 +224,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for crate boundaries and invari
 - [x] **v0.4 — Daily-Driver NLE Polish:** Synchronized A/V playback clock, variable playback speed (`0.5×–2×`), `J/K/L` shuttle, volume/mute, hover tooltips & top dropdown menu bar (`F1` shortcuts), full-res frame snapshots (`Ctrl+Shift+S`), progressive timeline filmstrip & hover thumbnail preview, scene-change & black-frame auto-cut, multi-file lossless Batch Joiner, and 4K hardware decode toggle.
 - [x] **v0.5 — Power-User & Pro Interop:** Lossless display-matrix rotation (`0°/90°/180°/270°`), container title & chapter editor, multi-track audio monitor switcher with live LUFS/Peak dBFS loudness meter, CMX 3600 EDL / FCPXML v1.10 / YouTube Chapters / CSV cut-list exporters, and one-click SHA-256 verified Whisper model downloader.
 - [x] **v0.6 — Creator & Automation Powerhouse:** Descript-style transcript-driven video cutting (Cut Cue From Video, Cut Fillers, Keep Spoken), Shorts/Reels animated Karaoke (`\kf`) & styled ASS presets, 9:16 vertical safe-zone guide overlay, Quick-Share target-size presets (Discord 10 MB, GIF, WebP, H.265, 9:16 Shorts), and headless `snipmux-cli` workspace binary.
+- [x] **v0.7 — Studio Usability & Hardware Acceleration Wave:** Live Preview Cuts Only (`P`), direct clip shortcuts (`Tab`/`Del`), named Undo/Redo labels, persistent settings (`prefs.json`) + `Open Recent` + crash-recovery autosave, non-linear clip reordering + custom separate-clip filename templates + estimated output size, draggable 9:16 reframe + live WYSIWYG caption styles, transcript Search & Find/Replace (`Ctrl+F`) + 1-click `whisper-cli` installer, interactive Freeform Crop & Privacy Blur/Pixelate masks, Audio-Only export (`.mp3`/`.wav`/`.flac`/`.m4a`) + multi-track `amix` gain mixdown + `-14 LUFS` loudness normalization, GPU hardware encoding auto-detection (`NVENC`/`QSV`/`AMF`/`VideoToolbox`) with CPU fallback, clip speed/timelapse (`0.5×–8×`) & reverse + lossless cover thumbnails, Batch Folder Queue processor (GUI + `snipmux-cli batch`), and automated GitHub Releases (`.zip`, `.tar.gz`, `.deb`, SHA-256).
 
 ---
 
