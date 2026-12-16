@@ -944,3 +944,88 @@ async fn test_reordered_nonlinear_merge_and_custom_filename_template() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn test_freeform_crop_and_privacy_blur_pixelate_export() {
+    let tools = ToolPaths::discover(None).expect("ffmpeg/ffprobe must be installed");
+    let dir = std::env::temp_dir().join("snipmux_video_fx_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let input = dir.join("source_640x360.mp4");
+    let st = Command::new(&tools.ffmpeg)
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=640x360:rate=25:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2",
+            "-c:v",
+            "libx264",
+            "-g",
+            "25",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            input.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    let info = probe_media(&tools, &input).await.unwrap();
+    let cuts = CutList::new(info.duration);
+    let eff = cuts.effective_cut_ranges(&info.keyframes, SnapMode::PreviousKeyframe);
+
+    let out = dir.join("cropped_blurred.mp4");
+    let fx = media_core::VideoEffects {
+        crop: media_core::NormalizedRect::new(0.25, 0.25, 0.5, 0.5), // 320x180
+        blur_regions: vec![
+            media_core::BlurRegion {
+                rect: media_core::NormalizedRect::new(0.30, 0.30, 0.15, 0.15).unwrap(),
+                style: media_core::BlurStyle::Gaussian,
+                strength: 12,
+            },
+            media_core::BlurRegion {
+                rect: media_core::NormalizedRect::new(0.50, 0.45, 0.15, 0.15).unwrap(),
+                style: media_core::BlurStyle::Pixelate,
+                strength: 12,
+            },
+        ],
+    };
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let (_c, crx) = watch::channel(false);
+    run_lossless_export(
+        &tools,
+        ExportRequest {
+            input,
+            output: out.clone(),
+            segments: eff,
+            smart_cut_hints: SmartCutCodecHints::from_media_info(&info),
+            selected_streams: info.default_selected_streams(),
+            mode: ExportMode::Merge,
+            video_effects: fx,
+            ..ExportRequest::default()
+        },
+        tx,
+        crx,
+    )
+    .await
+    .unwrap();
+
+    let out_info = probe_with_ffprobe(&tools, &out).await.unwrap();
+    let v = out_info.primary_video_track().unwrap();
+    assert_eq!(v.width, Some(320));
+    assert_eq!(v.height, Some(180));
+    assert!(out_info.primary_audio_track().is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

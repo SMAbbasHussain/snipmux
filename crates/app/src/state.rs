@@ -1,6 +1,6 @@
 use crate::icons;
 use crate::theme;
-use crate::widgets::crop_guide;
+use crate::widgets::crop_guide::{self, ViewportOverlayMode};
 use crate::widgets::export_modal::{self, ExportModalAction, ExportPhase};
 use crate::widgets::hint;
 use crate::widgets::join_modal::{self, JoinModalAction};
@@ -16,12 +16,13 @@ use iced::widget::{
 };
 use iced::{Alignment, Color, Element, Event, Font, Length, Padding, Subscription, Task, window};
 use media_core::{
-    AppPreferences, CaptionStylePreset, Chapter, ContainerMetadata, CutList, CutListExportFormat,
-    CutMode, ExportPreset, JoinItem, MAX_RECENT_FILES, MediaInfo, PeakPyramid, PreviewCutsAction,
-    ProbeSource, ProjectFile, SilenceConfig, SnapMode, SubtitleFormat, SubtitleIssue,
-    SubtitleLintConfig, SubtitleTrack, TimeRange, TimestampUs, TrackKind, add_chapter_marker,
-    chapters_from_segments, default_autosave_path, detect_silences_from_pyramid,
-    estimate_export_bytes, export_cut_list, non_silent_ranges, strip_markup_tags,
+    AppPreferences, BlurRegion, BlurStyle, CaptionStylePreset, Chapter, ContainerMetadata, CutList,
+    CutListExportFormat, CutMode, ExportPreset, JoinItem, MAX_RECENT_FILES, MediaInfo, PeakPyramid,
+    PreviewCutsAction, ProbeSource, ProjectFile, SilenceConfig, SnapMode, SubtitleFormat,
+    SubtitleIssue, SubtitleLintConfig, SubtitleTrack, TimeRange, TimestampUs, TrackKind,
+    VideoEffects, add_chapter_marker, chapters_from_segments, default_autosave_path,
+    detect_silences_from_pyramid, estimate_export_bytes, export_cut_list, non_silent_ranges,
+    strip_markup_tags,
 };
 use media_engine::{
     AudioPlayer, ExportMode, ExportProgress, ExportRequest, HwAccelMode, MasterClock,
@@ -63,6 +64,7 @@ pub struct ExportSnapshot {
     pub subtitle_export: SubtitleExportMode,
     pub caption_style: CaptionStylePreset,
     pub shorts_crop_x: f32,
+    pub video_effects: VideoEffects,
     pub metadata: ContainerMetadata,
     pub write_chapters: bool,
 }
@@ -107,6 +109,9 @@ pub enum Message {
     ZoomBy(f64),
     ToggleTimelineThumbnails,
     ToggleVerticalGuide,
+    SetOverlayMode(ViewportOverlayMode),
+    CycleBlurStyle,
+    ClearVideoEffects,
     CropGuide(crop_guide::CropGuideEvent),
     Stream(StreamAction),
     SelectSidebarTab(SidebarTab),
@@ -241,7 +246,10 @@ pub struct AppState {
     hw_accel: HwAccelMode,
     show_timeline_thumbnails: bool,
     show_vertical_guide: bool,
+    overlay_mode: ViewportOverlayMode,
     shorts_crop_x: f32,
+    video_effects: VideoEffects,
+    blur_style: BlurStyle,
     sidebar_tab: SidebarTab,
     open_menu: Option<TopMenu>,
     shortcuts_open: bool,
@@ -366,7 +374,10 @@ impl AppState {
             },
             show_timeline_thumbnails: prefs.show_timeline_thumbnails,
             show_vertical_guide: false,
+            overlay_mode: ViewportOverlayMode::Off,
             shorts_crop_x: 0.0,
+            video_effects: VideoEffects::default(),
+            blur_style: BlurStyle::Gaussian,
             sidebar_tab: SidebarTab::Segments,
             open_menu: None,
             shortcuts_open: false,
@@ -945,6 +956,10 @@ impl AppState {
 
                 self.recoverable_autosave = None;
                 self.shorts_crop_x = 0.0;
+                self.video_effects.clear();
+                if self.overlay_mode != ViewportOverlayMode::Guide9x16 {
+                    self.overlay_mode = ViewportOverlayMode::Off;
+                }
                 let opened_path = info.path.clone();
                 self.session = Some(LoadedSession {
                     info,
@@ -1478,12 +1493,60 @@ impl AppState {
             }
 
             Message::ToggleVerticalGuide => {
-                self.show_vertical_guide = !self.show_vertical_guide;
-                self.status_message = Some(if self.show_vertical_guide {
-                    "9:16 Shorts safe-zone guide ON — drag horizontally on video to pan crop (double-click to center)".into()
+                if self.overlay_mode == ViewportOverlayMode::Guide9x16 {
+                    self.overlay_mode = ViewportOverlayMode::Off;
+                    self.show_vertical_guide = false;
+                    self.status_message = Some("9:16 Shorts safe-zone guide hidden".into());
                 } else {
-                    "9:16 Shorts safe-zone guide hidden".into()
-                });
+                    self.overlay_mode = ViewportOverlayMode::Guide9x16;
+                    self.show_vertical_guide = true;
+                    self.status_message = Some(
+                        "9:16 Shorts safe-zone guide ON — drag horizontally on video to pan crop (double-click to center)".into(),
+                    );
+                }
+                Task::none()
+            }
+
+            Message::SetOverlayMode(mode) => {
+                if self.overlay_mode == mode {
+                    self.overlay_mode = ViewportOverlayMode::Off;
+                    self.show_vertical_guide = false;
+                } else {
+                    self.overlay_mode = mode;
+                    self.show_vertical_guide = mode == ViewportOverlayMode::Guide9x16;
+                    self.status_message = Some(match mode {
+                        ViewportOverlayMode::Off => "Viewport overlay hidden".into(),
+                        ViewportOverlayMode::Guide9x16 => {
+                            "9:16 guide ON — drag left/right to reframe portrait Shorts".into()
+                        }
+                        ViewportOverlayMode::FreeCrop => {
+                            "Freeform Crop ON — drag a crop box on the video (double-click to clear)"
+                                .into()
+                        }
+                        ViewportOverlayMode::PrivacyBlur => format!(
+                            "Privacy {} ON — drag boxes over faces/text to redact",
+                            self.blur_style.label()
+                        ),
+                    });
+                }
+                Task::none()
+            }
+
+            Message::CycleBlurStyle => {
+                self.blur_style = self.blur_style.toggle();
+                for reg in &mut self.video_effects.blur_regions {
+                    reg.style = self.blur_style;
+                }
+                self.status_message = Some(format!(
+                    "Privacy redaction style switched to {}",
+                    self.blur_style.label()
+                ));
+                Task::none()
+            }
+
+            Message::ClearVideoEffects => {
+                self.video_effects.clear();
+                self.status_message = Some("Cleared visual crop and privacy blur regions".into());
                 Task::none()
             }
 
@@ -1495,6 +1558,30 @@ impl AppState {
                         } else {
                             0.0
                         };
+                    }
+                    crop_guide::CropGuideEvent::SetFreeCrop(crop) => {
+                        self.video_effects.crop = crop;
+                        self.status_message = Some(if let Some(c) = crop {
+                            format!(
+                                "Set visual crop box ({}% × {}% of frame)",
+                                (c.w * 100.0).round() as u32,
+                                (c.h * 100.0).round() as u32
+                            )
+                        } else {
+                            "Cleared visual crop box".into()
+                        });
+                    }
+                    crop_guide::CropGuideEvent::AddBlurRegion(rect) => {
+                        self.video_effects.blur_regions.push(BlurRegion {
+                            rect,
+                            style: self.blur_style,
+                            strength: 14,
+                        });
+                        self.status_message = Some(format!(
+                            "Added privacy {} mask #{}",
+                            self.blur_style.label().to_lowercase(),
+                            self.video_effects.blur_regions.len()
+                        ));
                     }
                 }
                 Task::none()
@@ -2315,6 +2402,7 @@ impl AppState {
                         subtitle_export: self.subtitle_export,
                         caption_style: self.caption_style,
                         shorts_crop_x: self.shorts_crop_x,
+                        video_effects: self.video_effects.clone(),
                         metadata: self.export_metadata.clone(),
                         write_chapters: self.export_write_chapters,
                     };
@@ -2424,6 +2512,7 @@ impl AppState {
                     },
                     filename_template: snapshot.filename_template,
                     shorts_crop_x: snapshot.shorts_crop_x,
+                    video_effects: snapshot.video_effects,
                 };
 
                 Task::perform(
@@ -2880,6 +2969,9 @@ impl AppState {
                 self.detect_busy = false;
                 self.session = None;
                 self.shorts_crop_x = 0.0;
+                self.video_effects.clear();
+                self.overlay_mode = ViewportOverlayMode::Off;
+                self.show_vertical_guide = false;
                 self.clear_autosave_file();
                 self.status_message = Some("Closed media — drop or open a new file.".into());
                 Task::none()
@@ -4278,6 +4370,7 @@ impl AppState {
                 &self.export_metadata,
                 sess.chapters.len(),
                 self.export_write_chapters,
+                !self.video_effects.is_empty(),
                 &self.export_phase,
                 Message::ExportModal,
             );
@@ -4872,9 +4965,11 @@ impl AppState {
             })
             .unwrap_or_default();
 
-        // Layer optional draggable 9:16 Shorts guide and live WYSIWYG captions cleanly over video.
+        // Layer interactive crop/blur/9:16 overlay and live WYSIWYG captions cleanly over video.
         let mut vp_layers: Vec<Element<'a, Message>> = vec![video];
-        if has_video && self.show_vertical_guide {
+        let show_overlay =
+            self.overlay_mode != ViewportOverlayMode::Off || !self.video_effects.is_empty();
+        if has_video && show_overlay {
             let vid_aspect = sess
                 .info
                 .primary_video_track()
@@ -4883,8 +4978,10 @@ impl AppState {
                 .map(|(w, h)| w as f32 / h as f32)
                 .unwrap_or(16.0 / 9.0);
             vp_layers.push(crop_guide::view(
+                self.overlay_mode,
                 vid_aspect,
                 self.shorts_crop_x,
+                &self.video_effects,
                 Message::CropGuide,
             ));
         }
@@ -5191,17 +5288,58 @@ impl AppState {
         );
 
         let guide_9x16_btn = hint::tip_top(
-            button(
-                text("9:16 Guide")
-                    .size(10.5)
-                    .font(theme::FONT_MONO_SEMIBOLD),
-            )
-            .padding([3, 7])
-            .style(theme::tonal_toggle(self.show_vertical_guide))
-            .on_press_maybe(has_video.then_some(Message::ToggleVerticalGuide)),
+            button(text("9:16").size(10.5).font(theme::FONT_MONO_SEMIBOLD))
+                .padding([3, 6])
+                .style(theme::tonal_toggle(
+                    self.overlay_mode == ViewportOverlayMode::Guide9x16,
+                ))
+                .on_press_maybe(has_video.then_some(Message::ToggleVerticalGuide)),
             "9:16 Shorts Safe-Zone Guide",
-            "Toggle vertical 9:16 crop overlay and TikTok/Reels/Shorts safe margins over the video preview.",
+            "Toggle draggable vertical 9:16 crop overlay and Shorts/Reels/TikTok safe margins.",
             Some("G"),
+        );
+
+        let free_crop_btn = hint::tip_top(
+            button(
+                text(if self.video_effects.crop.is_some() {
+                    "Crop*"
+                } else {
+                    "Crop"
+                })
+                .size(10.5)
+                .font(theme::FONT_UI_MEDIUM),
+            )
+            .padding([3, 6])
+            .style(theme::tonal_toggle(
+                self.overlay_mode == ViewportOverlayMode::FreeCrop
+                    || self.video_effects.crop.is_some(),
+            ))
+            .on_press_maybe(
+                has_video.then_some(Message::SetOverlayMode(ViewportOverlayMode::FreeCrop)),
+            ),
+            "Visual Freeform Crop",
+            "Drag any rectangular crop area directly on the video preview (double-click to clear).",
+            None,
+        );
+
+        let blur_count = self.video_effects.blur_regions.len();
+        let blur_label = if blur_count > 0 {
+            format!("{} ({blur_count})", self.blur_style.label())
+        } else {
+            self.blur_style.label().to_string()
+        };
+        let privacy_blur_btn = hint::tip_top(
+            button(text(blur_label).size(10.5).font(theme::FONT_UI_MEDIUM))
+                .padding([3, 6])
+                .style(theme::tonal_toggle(
+                    self.overlay_mode == ViewportOverlayMode::PrivacyBlur || blur_count > 0,
+                ))
+                .on_press_maybe(
+                    has_video.then_some(Message::SetOverlayMode(ViewportOverlayMode::PrivacyBlur)),
+                ),
+            "Privacy Blur / Pixelate Tool",
+            "Drag boxes over faces, plates, or API keys on the video preview to redact them on export.",
+            None,
         );
 
         let audio_speed_cluster = row![speed_btn, mute_btn, vol_slider]
@@ -5224,10 +5362,10 @@ impl AppState {
         .width(Length::Fill)
         .style(theme::transport_deck);
 
-        // Tier 2: Timeline Edit, Snapshot, Preview Cuts, 9:16 Guide & Zoom Sub-Bar (zero clipping at any DPI!)
+        // Tier 2: Timeline Edit, Snapshot, Preview Cuts, Visual FX & Zoom Sub-Bar (zero clipping at any DPI!)
         let preview_cuts_btn = hint::tip_top(
-            button(text("Preview Cuts").size(10.5).font(theme::FONT_UI_MEDIUM))
-                .padding([3, 7])
+            button(text("Preview").size(10.5).font(theme::FONT_UI_MEDIUM))
+                .padding([3, 6])
                 .style(theme::tonal_toggle(self.preview_cuts_only))
                 .on_press(Message::TogglePreviewCutsOnly),
             "Preview Kept Clips Only",
@@ -5235,21 +5373,50 @@ impl AppState {
             Some("P"),
         );
         let sub_sep = container(rule::vertical(1).style(theme::inset_rule)).height(16);
-        let timeline_toolbar = container(
-            row![
-                edit_cluster,
-                container(text("")).width(Length::Fill),
-                preview_cuts_btn,
-                guide_9x16_btn,
-                sub_sep,
-                zoom_cluster,
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        )
-        .padding([4, 12])
-        .width(Length::Fill)
-        .style(theme::menu_bar_surface);
+        let mut tier2_row = row![
+            edit_cluster,
+            container(text("")).width(Length::Fill),
+            preview_cuts_btn,
+            guide_9x16_btn,
+            free_crop_btn,
+            privacy_blur_btn,
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center);
+        if self.overlay_mode == ViewportOverlayMode::PrivacyBlur || blur_count > 0 {
+            tier2_row = tier2_row.push(hint::tip_top(
+                button(
+                    text(match self.blur_style {
+                        BlurStyle::Gaussian => "Mosaic",
+                        BlurStyle::Pixelate => "Smooth",
+                    })
+                    .size(10)
+                    .font(theme::FONT_MONO_MEDIUM),
+                )
+                .padding([3, 5])
+                .style(theme::ghost_button)
+                .on_press(Message::CycleBlurStyle),
+                "Switch Blur / Pixelate Style",
+                "Toggle redaction regions between smooth Gaussian blur and sharp mosaic pixelation.",
+                None,
+            ));
+        }
+        if !self.video_effects.is_empty() {
+            tier2_row = tier2_row.push(hint::tip_top(
+                button(text("×FX").size(10).font(theme::FONT_MONO_SEMIBOLD))
+                    .padding([3, 5])
+                    .style(theme::ghost_danger_button)
+                    .on_press(Message::ClearVideoEffects),
+                "Clear Crop & Blur Masks",
+                "Remove active visual crop box and all privacy blur regions.",
+                None,
+            ));
+        }
+        tier2_row = tier2_row.push(sub_sep).push(zoom_cluster);
+        let timeline_toolbar = container(tier2_row)
+            .padding([4, 12])
+            .width(Length::Fill)
+            .style(theme::menu_bar_surface);
 
         let has_non_empty_subs = sess.subtitles.as_ref().is_some_and(|t| !t.is_empty());
         let timeline_height = if has_non_empty_subs { 222 } else { 172 };
@@ -6485,5 +6652,24 @@ mod tests {
         // Escape exits search bar cleanly.
         let _ = app.handle_shortcut(Key::Named(Named::Escape), Modifiers::empty());
         assert!(!app.subtitle_search_open);
+
+        // Visual Freeform Crop & Privacy Blur/Pixelate overlay state.
+        let _ = app.update(Message::SetOverlayMode(ViewportOverlayMode::FreeCrop));
+        assert_eq!(app.overlay_mode, ViewportOverlayMode::FreeCrop);
+        let crop_rect = media_core::NormalizedRect::new(0.1, 0.1, 0.8, 0.8).unwrap();
+        let _ = app.update(Message::CropGuide(crop_guide::CropGuideEvent::SetFreeCrop(
+            Some(crop_rect),
+        )));
+        assert_eq!(app.video_effects.crop, Some(crop_rect));
+        let _ = app.update(Message::CropGuide(
+            crop_guide::CropGuideEvent::AddBlurRegion(
+                media_core::NormalizedRect::new(0.2, 0.2, 0.2, 0.2).unwrap(),
+            ),
+        ));
+        assert_eq!(app.video_effects.blur_regions.len(), 1);
+        let _ = app.update(Message::CycleBlurStyle);
+        assert_eq!(app.video_effects.blur_regions[0].style, BlurStyle::Pixelate);
+        let _ = app.update(Message::ClearVideoEffects);
+        assert!(app.video_effects.is_empty());
     }
 }

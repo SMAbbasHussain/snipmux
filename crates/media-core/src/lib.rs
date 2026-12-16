@@ -12,6 +12,7 @@ pub mod silence;
 pub mod subtitle;
 pub mod time;
 pub mod timeline;
+pub mod video_fx;
 pub mod waveform;
 
 pub use container::{ContainerError, probe_fast};
@@ -41,5 +42,8 @@ pub use timeline::{
     CutList, CutMode, DEFAULT_FILENAME_TEMPLATE, EffectiveSegment, PreviewCutsAction, ProjectFile,
     Segment, SmartCutPlan, SnapMode, TimelineError, format_segment_filename,
     plan_smart_cut_segment,
+};
+pub use video_fx::{
+    BlurRegion, BlurStyle, NormalizedRect, VideoEffects, build_video_fx_filter_complex,
 };
 pub use waveform::{PeakBucket, PeakPyramid, PeakStats, WAVEFORM_SAMPLE_RATE};

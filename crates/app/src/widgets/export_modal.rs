@@ -60,6 +60,7 @@ pub fn view<'a, Message: Clone + 'a>(
     metadata: &'a ContainerMetadata,
     chapter_count: usize,
     write_chapters: bool,
+    has_video_fx: bool,
     phase: &'a ExportPhase,
     on_action: impl Fn(ExportModalAction) -> Message + Copy + 'a,
 ) -> Element<'a, Message> {
@@ -74,6 +75,12 @@ pub fn view<'a, Message: Clone + 'a>(
             format!("Export — {}", export_preset.short_label()),
             "QUICK-SHARE PRESET".to_string(),
             theme::ACCENT_ICE,
+        )
+    } else if has_video_fx {
+        (
+            "Export with Visual Crop / Privacy Blur".to_string(),
+            "VIDEO FX · AUDIO COPY".to_string(),
+            theme::ACCENT_AMBER,
         )
     } else if is_burn_in {
         (

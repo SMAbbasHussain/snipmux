@@ -4,8 +4,8 @@ use crate::subtitles::{SubtitleExportMode, apply_subtitle_to_clip_with_video_fla
 use media_core::{
     CaptionStylePreset, Chapter, ContainerMetadata, DEFAULT_FILENAME_TEMPLATE, EffectiveSegment,
     ExportPreset, MediaInfo, Rotation, SmartCutPlan, SubtitleTrack, TimeRange, TimestampUs,
-    TrackKind, compute_target_video_bitrate_kbps, format_segment_filename,
-    remap_chapters_for_merged_ranges, serialize_ffmetadata,
+    TrackKind, VideoEffects, build_video_fx_filter_complex, compute_target_video_bitrate_kbps,
+    format_segment_filename, remap_chapters_for_merged_ranges, serialize_ffmetadata,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -177,6 +177,8 @@ pub struct AudioStreamHint {
 #[derive(Debug, Clone, Default)]
 pub struct SmartCutCodecHints {
     pub video_codec: Option<String>,
+    pub video_width: Option<u32>,
+    pub video_height: Option<u32>,
     pub pix_fmt: Option<String>,
     pub fps: Option<f64>,
     pub fps_num: Option<u32>,
@@ -213,6 +215,8 @@ impl SmartCutCodecHints {
             .collect();
         Self {
             video_codec: v.map(|t| t.codec_name.clone()),
+            video_width: v.and_then(|t| t.width),
+            video_height: v.and_then(|t| t.height),
             pix_fmt: v.and_then(|t| t.pix_fmt.clone()),
             fps: v.map(|_| info.fps()),
             fps_num: v.and_then(|t| t.fps_num),
@@ -269,6 +273,8 @@ pub struct ExportRequest {
     pub filename_template: String,
     /// Horizontal pan offset in `[-1.0, 1.0]` for `ExportPreset::Shorts9x16` (`-1.0` = left, `0.0` = center, `+1.0` = right).
     pub shorts_crop_x: f32,
+    /// Optional visual freeform crop box and/or privacy blur/pixelate regions.
+    pub video_effects: VideoEffects,
 }
 
 impl Default for ExportRequest {
@@ -289,6 +295,7 @@ impl Default for ExportRequest {
             chapters: Vec::new(),
             filename_template: DEFAULT_FILENAME_TEMPLATE.to_string(),
             shorts_crop_x: 0.0,
+            video_effects: VideoEffects::default(),
         }
     }
 }
@@ -435,6 +442,37 @@ pub async fn run_lossless_export(
         .stream_kinds
         .iter()
         .any(|(idx, kind)| *kind == TrackKind::Audio && req.selected_streams.contains(idx));
+
+    // Apply optional visual freeform crop and/or privacy blur/pixelate masks BEFORE 9:16 crop,
+    // subtitle burn-in, and GIF/WebP/Discord transcodes so censored regions stay masked everywhere!
+    if !req.video_effects.is_empty() && has_video_stream {
+        let (src_w, src_h) = match (
+            req.smart_cut_hints.video_width,
+            req.smart_cut_hints.video_height,
+        ) {
+            (Some(w), Some(h)) if w >= 4 && h >= 4 => (w, h),
+            _ => {
+                let probed = crate::ffprobe::probe_with_ffprobe(tools, &req.input).await?;
+                probed
+                    .primary_video_track()
+                    .and_then(|v| v.width.zip(v.height))
+                    .unwrap_or((1920, 1080))
+            }
+        };
+        if let Some(filter_graph) = build_video_fx_filter_complex(src_w, src_h, &req.video_effects)
+        {
+            let total = produced_clips.len().max(1);
+            for (i, clip_path) in produced_clips.iter().enumerate() {
+                let _ = progress_tx.send(ExportProgress {
+                    fraction: (video_progress_scale + 0.04 * (i as f32 / total as f32)).min(0.92),
+                    current_segment: i + 1,
+                    total_segments: total,
+                    status: format!("Applying crop & privacy blur ({}/{total})…", i + 1),
+                });
+                apply_video_effects_filter(tools, clip_path, &filter_graph, &mut cancel_rx).await?;
+            }
+        }
+    }
 
     // For 9:16 vertical Shorts, crop BEFORE burning captions so ASS text lays out crisply inside 9:16!
     if req.export_preset == ExportPreset::Shorts9x16 {
@@ -711,6 +749,83 @@ pub async fn run_lossless_export(
         },
     });
     Ok(all_outputs)
+}
+
+async fn apply_video_effects_filter(
+    tools: &ToolPaths,
+    clip_path: &Path,
+    filter_complex: &str,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<(), MediaEngineError> {
+    if *cancel_rx.borrow() {
+        return Err(MediaEngineError::Cancelled);
+    }
+    let mut tmp_guard = TempFileGuard::new(sibling_temp_output(clip_path));
+    let mut cmd = configure_command(&tools.ffmpeg);
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(clip_path)
+        .args([
+            "-filter_complex",
+            filter_complex,
+            "-map",
+            "[vfx]",
+            "-map",
+            "0:a?",
+            "-map",
+            "0:s?",
+            "-c:v",
+            "libx264",
+            "-crf",
+            "18",
+            "-preset",
+            "fast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "copy",
+            "-c:s",
+            "copy",
+        ]);
+    if is_mp4_family(clip_path) {
+        cmd.args(["-movflags", "+faststart"]);
+    }
+    let mut child = cmd
+        .arg(tmp_guard.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stderr_handle = child.stderr.take().map(|mut err_pipe| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut err_pipe, &mut buf).await;
+            String::from_utf8_lossy(&buf).trim().to_string()
+        })
+    });
+    let status = tokio::select! {
+        biased;
+        changed = cancel_rx.changed() => {
+            if changed.is_ok() && *cancel_rx.borrow() {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(MediaEngineError::Cancelled);
+            }
+            child.wait().await?
+        }
+        res = child.wait() => res?,
+    };
+    if !status.success() {
+        let stderr = match stderr_handle {
+            Some(h) => h.await.unwrap_or_default(),
+            None => String::new(),
+        };
+        return Err(MediaEngineError::ProcessFailed {
+            tool: "ffmpeg",
+            message: stderr,
+        });
+    }
+    replace_file(tmp_guard.path(), clip_path).await?;
+    tmp_guard.disarm();
+    Ok(())
 }
 
 /// Builds the FFmpeg `-vf` filtergraph for vertical 9:16 Shorts/Reels/TikTok reframing,
