@@ -111,6 +111,14 @@ impl SubtitleFormat {
     }
 }
 
+/// Exact word-level timestamp produced by Whisper (`-ojf`) or manual alignment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WordTiming {
+    pub start: TimestampUs,
+    pub end: TimestampUs,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubtitleCue {
     pub id: u64,
@@ -119,11 +127,44 @@ pub struct SubtitleCue {
     pub text: String,
     #[serde(default)]
     pub style: Option<String>,
+    /// Optional per-word timings from Whisper (`--output-json-full`) for exact karaoke sync.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<WordTiming>,
+    /// Optional secondary language translation line for bilingual editing & dual-track export.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translation: Option<String>,
 }
 
 impl SubtitleCue {
     pub const fn duration(&self) -> TimestampUs {
         TimestampUs(self.end.0.saturating_sub(self.start.0))
+    }
+
+    /// Returns the active spoken word index at `playhead` using exact Whisper word timings
+    /// when available, or falling back to proportional character-weighted progress.
+    pub fn active_word_index_at(&self, playhead: TimestampUs) -> Option<usize> {
+        if !self.words.is_empty() {
+            if playhead < self.words[0].start {
+                return Some(0);
+            }
+            let mut active = 0usize;
+            for (i, w) in self.words.iter().enumerate() {
+                if playhead >= w.start {
+                    active = i;
+                } else {
+                    break;
+                }
+            }
+            return Some(active);
+        }
+        let clean = strip_markup_tags(&self.text);
+        let words: Vec<&str> = clean.split_whitespace().collect();
+        if words.is_empty() {
+            return None;
+        }
+        let dur = self.duration().0.max(1) as f64;
+        let frac = ((playhead.0 - self.start.0) as f64 / dur).clamp(0.0, 0.9999);
+        Some(((frac * words.len() as f64) as usize).min(words.len() - 1))
     }
 
     /// Visible character count ignoring HTML (`<i>`) and ASS override (`{\an8}`) tags and newlines.
@@ -415,6 +456,8 @@ impl SubtitleTrack {
             end: e,
             text: text.into(),
             style: None,
+            words: Vec::new(),
+            translation: None,
         });
         self.sort_cues();
         self.active_cue_id = Some(id);
@@ -527,6 +570,9 @@ impl SubtitleTrack {
         let (left_text, right_text) = split_text_near_middle(&cue.text);
         let orig_end = cue.end;
         let orig_style = cue.style.clone();
+        let (left_words, right_words): (Vec<WordTiming>, Vec<WordTiming>) =
+            cue.words.iter().cloned().partition(|w| w.start < split_at);
+        let orig_translation = cue.translation.clone();
 
         self.push_undo_labeled("Split Cue");
         let new_id = self.next_id;
@@ -534,6 +580,7 @@ impl SubtitleTrack {
 
         self.cues[idx].end = split_at;
         self.cues[idx].text = left_text;
+        self.cues[idx].words = left_words;
         self.cues.insert(
             idx + 1,
             SubtitleCue {
@@ -542,6 +589,8 @@ impl SubtitleTrack {
                 end: orig_end,
                 text: right_text,
                 style: orig_style,
+                words: right_words,
+                translation: orig_translation.filter(|t| !t.trim().is_empty()),
             },
         );
         self.sort_cues();
@@ -570,6 +619,15 @@ impl SubtitleTrack {
                 cur.text = format!("{}\n{}", cur.text.trim_end(), next.text.trim_start());
             }
         }
+        cur.words.extend(next.words);
+        if let Some(nt) = next.translation.filter(|s| !s.trim().is_empty()) {
+            match cur.translation.as_mut() {
+                Some(ct) if !ct.trim().is_empty() => {
+                    *ct = format!("{}\n{}", ct.trim_end(), nt.trim_start());
+                }
+                _ => cur.translation = Some(nt),
+            }
+        }
         if self.active_cue_id == Some(next.id) {
             self.active_cue_id = Some(cue_id);
         }
@@ -587,11 +645,226 @@ impl SubtitleTrack {
             let dur = cue.duration().0.max(1_000);
             let max_start = i64::MAX.saturating_sub(dur);
             let new_start = cue.start.0.saturating_add(delta_us).clamp(0, max_start);
+            let actual_delta = new_start.saturating_sub(cue.start.0);
             let new_end = new_start.saturating_add(dur);
             cue.start = TimestampUs(new_start);
             cue.end = TimestampUs(new_end);
+            for w in &mut cue.words {
+                w.start = TimestampUs(w.start.0.saturating_add(actual_delta).max(0));
+                w.end = TimestampUs(w.end.0.saturating_add(actual_delta).max(w.start.0 + 1_000));
+            }
         }
         self.sort_cues();
+    }
+
+    /// Updates or clears the bilingual translation line for `cue_id`.
+    pub fn update_cue_translation(
+        &mut self,
+        cue_id: u64,
+        translation: Option<String>,
+    ) -> Result<(), SubtitleError> {
+        let idx = self
+            .cues
+            .iter()
+            .position(|c| c.id == cue_id)
+            .ok_or(SubtitleError::CueNotFound(cue_id))?;
+        let cleaned = translation.and_then(|s| {
+            let trimmed = s.trim().to_string();
+            (!trimmed.is_empty()).then_some(trimmed)
+        });
+        if self.cues[idx].translation == cleaned {
+            return Ok(());
+        }
+        self.push_undo_labeled("Edit Translation");
+        self.cues[idx].translation = cleaned;
+        Ok(())
+    }
+
+    /// Returns true if any cue carries a bilingual translation string.
+    pub fn has_translations(&self) -> bool {
+        self.cues.iter().any(|c| {
+            c.translation
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty())
+        })
+    }
+
+    /// Aligns cues from a secondary subtitle track into `cue.translation` (by max temporal overlap,
+    /// falling back to 1-to-1 order when cue counts match) in a single undoable edit.
+    pub fn import_translations_from(&mut self, other: &SubtitleTrack) -> usize {
+        if self.cues.is_empty() || other.cues.is_empty() {
+            return 0;
+        }
+        let mut matched: Vec<Option<String>> = vec![None; self.cues.len()];
+        let mut count = 0usize;
+        for (i, cue) in self.cues.iter().enumerate() {
+            let mut best_overlap: i64 = 0;
+            let mut best_text: Option<&str> = None;
+            for oc in &other.cues {
+                let s = cue.start.max(oc.start);
+                let e = cue.end.min(oc.end);
+                let ov = e.0 - s.0;
+                if ov > best_overlap {
+                    best_overlap = ov;
+                    best_text = Some(oc.text.trim());
+                }
+            }
+            if best_text.is_none() && self.cues.len() == other.cues.len() {
+                best_text = Some(other.cues[i].text.trim());
+            }
+            if let Some(txt) = best_text
+                && !txt.is_empty()
+            {
+                matched[i] = Some(txt.to_string());
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return 0;
+        }
+        self.push_undo_labeled("Import Translations");
+        for (cue, trans) in self.cues.iter_mut().zip(matched) {
+            if let Some(t) = trans {
+                cue.translation = Some(t);
+            }
+        }
+        count
+    }
+
+    /// Re-wraps overly long or >2-line cues into at most 2 balanced lines (`<= max_chars_per_line`,
+    /// preferring punctuation breaks near the midpoint) in a single undoable edit.
+    pub fn auto_balance_lines(&mut self, max_chars_per_line: usize) -> usize {
+        let limit = max_chars_per_line.max(16);
+        let mut updates: Vec<Option<String>> = Vec::with_capacity(self.cues.len());
+        let mut changed = 0usize;
+        for cue in &self.cues {
+            let balanced = balance_cue_lines(&cue.text, limit);
+            if balanced != cue.text {
+                changed += 1;
+                updates.push(Some(balanced));
+            } else {
+                updates.push(None);
+            }
+        }
+        if changed == 0 {
+            return 0;
+        }
+        self.push_undo_labeled("Auto-Balance Lines");
+        for (cue, upd) in self.cues.iter_mut().zip(updates) {
+            if let Some(next) = upd {
+                cue.text = next;
+            }
+        }
+        changed
+    }
+
+    /// Strips hearing-impaired / SDH annotations (`[MUSIC]`, `(sighs)`, `♪ ... ♪`) and removes
+    /// cues that become empty in a single undoable edit. Returns `(modified_or_removed_count)`.
+    pub fn strip_hearing_impaired(&mut self) -> usize {
+        if self.cues.is_empty() {
+            return 0;
+        }
+        let mut new_cues = Vec::with_capacity(self.cues.len());
+        let mut changed = 0usize;
+        for cue in &self.cues {
+            let cleaned = strip_hi_annotations(&cue.text);
+            if cleaned.is_empty() {
+                changed += 1;
+                continue;
+            }
+            if cleaned != cue.text {
+                changed += 1;
+                let mut cloned = cue.clone();
+                cloned.text = cleaned;
+                new_cues.push(cloned);
+            } else {
+                new_cues.push(cue.clone());
+            }
+        }
+        if changed == 0 {
+            return 0;
+        }
+        self.push_undo_labeled("Strip HI Tags");
+        self.cues = new_cues;
+        if self
+            .active_cue_id
+            .is_some_and(|aid| !self.cues.iter().any(|c| c.id == aid))
+        {
+            self.active_cue_id = self.cues.first().map(|c| c.id);
+        }
+        self.recompute_max_duration();
+        changed
+    }
+
+    /// Applies a 2-point linear time stretch + shift across every cue and word timing
+    /// (`orig_a -> target_a`, `orig_b -> target_b`) to correct progressive drift.
+    pub fn point_sync(
+        &mut self,
+        orig_a: TimestampUs,
+        target_a: TimestampUs,
+        orig_b: TimestampUs,
+        target_b: TimestampUs,
+    ) -> bool {
+        let orig_span = orig_b.0 - orig_a.0;
+        let target_span = target_b.0 - target_a.0;
+        if self.cues.is_empty() || orig_span <= 0 || target_span <= 0 {
+            return false;
+        }
+        let scale = target_span as f64 / orig_span as f64;
+        if !scale.is_finite() || !(0.2..=5.0).contains(&scale) {
+            return false;
+        }
+        let map_ts = |t: TimestampUs| -> TimestampUs {
+            let mapped = target_a.0 as f64 + (t.0 - orig_a.0) as f64 * scale;
+            TimestampUs(mapped.round().max(0.0) as i64)
+        };
+        self.push_undo_labeled("Point-Sync Subtitles");
+        for cue in &mut self.cues {
+            let new_start = map_ts(cue.start);
+            let new_end = map_ts(cue.end).max(TimestampUs(new_start.0 + 10_000));
+            cue.start = new_start;
+            cue.end = new_end;
+            for w in &mut cue.words {
+                let ws = map_ts(w.start);
+                let we = map_ts(w.end).max(TimestampUs(ws.0 + 1_000));
+                w.start = ws;
+                w.end = we;
+            }
+        }
+        self.sort_cues();
+        true
+    }
+
+    /// Converts subtitle timestamps between frame rates (e.g. `23.976 -> 25.0` PAL speedup or
+    /// `25.0 -> 23.976` NTSC slowdown) in a single undoable edit.
+    pub fn convert_fps_drift(&mut self, src_fps: f64, dst_fps: f64) -> bool {
+        if self.cues.is_empty()
+            || !src_fps.is_finite()
+            || !dst_fps.is_finite()
+            || src_fps <= 0.0
+            || dst_fps <= 0.0
+            || (src_fps - dst_fps).abs() < 1e-6
+        {
+            return false;
+        }
+        let scale = src_fps / dst_fps;
+        self.push_undo_labeled("Convert Subtitle FPS");
+        for cue in &mut self.cues {
+            let new_start = TimestampUs(((cue.start.0 as f64) * scale).round().max(0.0) as i64);
+            let new_end = TimestampUs(((cue.end.0 as f64) * scale).round().max(0.0) as i64)
+                .max(TimestampUs(new_start.0 + 10_000));
+            cue.start = new_start;
+            cue.end = new_end;
+            for w in &mut cue.words {
+                let ws = TimestampUs(((w.start.0 as f64) * scale).round().max(0.0) as i64);
+                let we = TimestampUs(((w.end.0 as f64) * scale).round().max(0.0) as i64)
+                    .max(TimestampUs(ws.0 + 1_000));
+                w.start = ws;
+                w.end = we;
+            }
+        }
+        self.sort_cues();
+        true
     }
 
     /// Automatically resolves overlapping cue timings cleanly in a single undoable operation.
@@ -846,12 +1119,16 @@ impl SubtitleTrack {
                             let id = out.next_id;
                             out.next_id += 1;
                             let idx = out.cues.len();
+                            let remapped_words =
+                                remap_words_for_range(&cue.words, *range, offset_us);
                             out.cues.push(SubtitleCue {
                                 id,
                                 start: new_start,
                                 end: new_end,
                                 text: cue.text.clone(),
                                 style: cue.style.clone(),
+                                words: remapped_words,
+                                translation: cue.translation.clone(),
                             });
                             next_source_ids.push((cue.id, idx));
                         }
@@ -882,12 +1159,15 @@ impl SubtitleTrack {
                             let new_end = TimestampUs(clipped_end.0.saturating_sub(range.start.0));
                             let id = out.next_id;
                             out.next_id += 1;
+                            let remapped_words = remap_words_for_range(&cue.words, *range, 0);
                             out.cues.push(SubtitleCue {
                                 id,
                                 start: new_start,
                                 end: new_end,
                                 text: cue.text.clone(),
                                 style: cue.style.clone(),
+                                words: remapped_words,
+                                translation: cue.translation.clone(),
                             });
                         }
                     }
@@ -927,8 +1207,99 @@ impl SubtitleTrack {
                     end,
                     text,
                     style: None,
+                    words: Vec::new(),
+                    translation: None,
                 });
             }
+        }
+        track.sort_cues();
+        track.active_cue_id = track.cues.first().map(|c| c.id);
+        Ok(track)
+    }
+
+    /// Parses `whisper-cli --output-json-full` (`-ojf`) JSON into a [`SubtitleTrack`] with true
+    /// per-word [`WordTiming`] spans for exact karaoke sweep & word-level highlighting.
+    pub fn parse_whisper_json(content: &str) -> Result<Self, SubtitleError> {
+        let root: serde_json::Value = serde_json::from_str(content.trim_start_matches('\u{FEFF}'))
+            .map_err(|e| SubtitleError::Parse(format!("invalid whisper JSON: {e}")))?;
+        let segments = root
+            .get("transcription")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| {
+                SubtitleError::Parse("whisper JSON missing `transcription` array".into())
+            })?;
+
+        let mut track = Self::new(SubtitleFormat::Srt);
+        for seg in segments {
+            let raw_text = seg
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if raw_text.is_empty() || raw_text.eq_ignore_ascii_case("[BLANK_AUDIO]") {
+                continue;
+            }
+            let from_ms = seg
+                .pointer("/offsets/from")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+                .max(0);
+            let to_ms = seg
+                .pointer("/offsets/to")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(from_ms + 100)
+                .max(from_ms + 10);
+            let start = TimestampUs::from_millis(from_ms);
+            let end = TimestampUs::from_millis(to_ms);
+
+            // Reassemble BPE subword tokens into clean whole words with accurate start/end times.
+            let mut words: Vec<WordTiming> = Vec::new();
+            if let Some(tokens) = seg.get("tokens").and_then(|v| v.as_array()) {
+                for tok in tokens {
+                    let tok_text = tok.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                    let trimmed = tok_text.trim();
+                    if trimmed.is_empty() || (trimmed.starts_with('[') && trimmed.ends_with(']')) {
+                        continue;
+                    }
+                    let t_from = tok
+                        .pointer("/offsets/from")
+                        .and_then(|v| v.as_i64())
+                        .map(TimestampUs::from_millis)
+                        .unwrap_or(start)
+                        .clamp(start, end);
+                    let t_to = tok
+                        .pointer("/offsets/to")
+                        .and_then(|v| v.as_i64())
+                        .map(TimestampUs::from_millis)
+                        .unwrap_or(t_from)
+                        .clamp(t_from, end);
+
+                    let starts_new_word =
+                        tok_text.starts_with(char::is_whitespace) || words.is_empty();
+                    if starts_new_word {
+                        words.push(WordTiming {
+                            start: t_from,
+                            end: t_to.max(TimestampUs(t_from.0 + 10_000)),
+                            text: trimmed.to_string(),
+                        });
+                    } else if let Some(prev) = words.last_mut() {
+                        prev.text.push_str(trimmed);
+                        prev.end = prev.end.max(t_to);
+                    }
+                }
+            }
+
+            let id = track.next_id;
+            track.next_id += 1;
+            track.cues.push(SubtitleCue {
+                id,
+                start,
+                end,
+                text: raw_text.to_string(),
+                style: None,
+                words,
+                translation: None,
+            });
         }
         track.sort_cues();
         track.active_cue_id = track.cues.first().map(|c| c.id);
@@ -958,6 +1329,8 @@ impl SubtitleTrack {
                     end,
                     text,
                     style: None,
+                    words: Vec::new(),
+                    translation: None,
                 });
             }
         }
@@ -1049,6 +1422,8 @@ impl SubtitleTrack {
                         end,
                         text,
                         style,
+                        words: Vec::new(),
+                        translation: None,
                     });
                 }
             }
@@ -1070,12 +1445,19 @@ impl SubtitleTrack {
     pub fn to_srt(&self) -> String {
         let mut out = String::new();
         for (i, cue) in self.cues.iter().enumerate() {
+            let mut body = sanitize_block_cue_text(&cue.text);
+            if let Some(ref tr) = cue.translation
+                && !tr.trim().is_empty()
+            {
+                body.push('\n');
+                body.push_str(&sanitize_block_cue_text(tr));
+            }
             out.push_str(&format!(
                 "{}\n{} --> {}\n{}\n\n",
                 i + 1,
                 format_srt_ts(cue.start),
                 format_srt_ts(cue.end),
-                sanitize_block_cue_text(&cue.text)
+                body
             ));
         }
         out
@@ -1084,11 +1466,18 @@ impl SubtitleTrack {
     pub fn to_vtt(&self) -> String {
         let mut out = String::from("WEBVTT\n\n");
         for cue in &self.cues {
+            let mut body = sanitize_block_cue_text(&cue.text);
+            if let Some(ref tr) = cue.translation
+                && !tr.trim().is_empty()
+            {
+                body.push('\n');
+                body.push_str(&sanitize_block_cue_text(tr));
+            }
             out.push_str(&format!(
                 "{} --> {}\n{}\n\n",
                 format_vtt_ts(cue.start),
                 format_vtt_ts(cue.end),
-                sanitize_block_cue_text(&cue.text)
+                body
             ));
         }
         out
@@ -1126,6 +1515,12 @@ impl SubtitleTrack {
             }
         };
 
+        let secondary_style_line = if self.has_translations() {
+            "\nStyle: Secondary,Arial,40,&H00E5AD54,&H00FFFFFF,&H0010141A,&H90000000,0,0,0,0,100,100,0,0,1,2.0,1,2,40,40,18,1"
+        } else {
+            ""
+        };
+
         let mut out = format!(
             "[Script Info]\n\
              Title: {title}\n\
@@ -1136,7 +1531,7 @@ impl SubtitleTrack {
              PlayResY: 1080\n\n\
              [V4+ Styles]\n\
              Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
-             {style_line}\n\n\
+             {style_line}{secondary_style_line}\n\n\
              [Events]\n\
              Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
         );
@@ -1156,7 +1551,11 @@ impl SubtitleTrack {
                     .to_uppercase()
                     .replace('\n', r"\N"),
                 CaptionStylePreset::KaraokeHighlight => {
-                    build_karaoke_ass_text(&strip_markup_tags(&normalized), cue.duration())
+                    if !cue.words.is_empty() {
+                        build_karaoke_ass_from_words(cue)
+                    } else {
+                        build_karaoke_ass_text(&strip_markup_tags(&normalized), cue.duration())
+                    }
                 }
                 CaptionStylePreset::BroadcastClean | CaptionStylePreset::MinimalMono => {
                     normalized.replace('\n', r"\N")
@@ -1169,9 +1568,146 @@ impl SubtitleTrack {
                 style,
                 rendered
             ));
+            if let Some(ref tr) = cue.translation
+                && !tr.trim().is_empty()
+            {
+                let tr_norm = tr
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n")
+                    .replace('\n', r"\N");
+                out.push_str(&format!(
+                    "Dialogue: 0,{},{},Secondary,,0,0,0,,{}\n",
+                    format_ass_ts(cue.start),
+                    format_ass_ts(cue.end),
+                    tr_norm
+                ));
+            }
         }
         out
     }
+}
+
+/// Builds exact ASS `{\kf<cs>}` karaoke tags directly from Whisper word-level timestamps,
+/// inserting silent `{\k<gap>}` waits during inter-word pauses.
+fn build_karaoke_ass_from_words(cue: &SubtitleCue) -> String {
+    let mut parts = Vec::with_capacity(cue.words.len());
+    let mut cursor_us = cue.start.0;
+    for w in &cue.words {
+        let gap_us = w.start.0.saturating_sub(cursor_us);
+        if gap_us >= 20_000 {
+            let gap_cs = ((gap_us + 5_000) / 10_000).max(1);
+            parts.push(format!("{{\\k{gap_cs}}}"));
+        }
+        let dur_us = w.end.0.saturating_sub(w.start.0).max(20_000);
+        let dur_cs = ((dur_us + 5_000) / 10_000).max(1);
+        parts.push(format!("{{\\kf{dur_cs}}}{}", w.text));
+        cursor_us = w.end.0.max(cursor_us);
+    }
+    parts.join(" ")
+}
+
+fn remap_words_for_range(
+    words: &[WordTiming],
+    range: TimeRange,
+    offset_us: i64,
+) -> Vec<WordTiming> {
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for w in words {
+        let cs = w.start.max(range.start);
+        let ce = w.end.min(range.end);
+        if ce > cs {
+            out.push(WordTiming {
+                start: TimestampUs(offset_us.saturating_add(cs.0.saturating_sub(range.start.0))),
+                end: TimestampUs(offset_us.saturating_add(ce.0.saturating_sub(range.start.0))),
+                text: w.text.clone(),
+            });
+        }
+    }
+    out
+}
+
+/// Balances cue text into at most 2 readable lines (`<= max_chars` when possible), preferring
+/// punctuation boundaries near the midpoint.
+fn balance_cue_lines(raw: &str, max_chars: usize) -> String {
+    let collapsed = raw
+        .replace("\r\n", "\n")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if collapsed.chars().count() <= max_chars {
+        return collapsed;
+    }
+    let words: Vec<&str> = collapsed.split(' ').collect();
+    if words.len() < 2 {
+        return collapsed;
+    }
+    let total_len = collapsed.chars().count();
+    let half = total_len / 2;
+
+    let mut best_split = 1usize;
+    let mut best_score = usize::MAX;
+    let mut left_len = 0usize;
+    for (i, word) in words.iter().enumerate().take(words.len() - 1) {
+        if i > 0 {
+            left_len += 1;
+        }
+        left_len += word.chars().count();
+        let right_len = total_len.saturating_sub(left_len + 1);
+        let imbalance = left_len.abs_diff(right_len);
+        let overflow_penalty =
+            left_len.saturating_sub(max_chars) * 8 + right_len.saturating_sub(max_chars) * 8;
+        let punct_bonus = if word.ends_with(['.', '?', '!', ',', ';', ':']) {
+            0
+        } else {
+            6
+        };
+        let dist_from_half = left_len.abs_diff(half);
+        let score = imbalance + overflow_penalty + punct_bonus + dist_from_half / 2;
+        if score < best_score {
+            best_score = score;
+            best_split = i + 1;
+        }
+    }
+    format!(
+        "{}\n{}",
+        words[..best_split].join(" "),
+        words[best_split..].join(" ")
+    )
+}
+
+/// Strips hearing-impaired / SDH bracketed/parenthesized sound cues (`[MUSIC]`, `(sighs)`) and
+/// music-note spans (`♪ ... ♪`), collapsing residual whitespace.
+fn strip_hi_annotations(raw: &str) -> String {
+    let mut out_lines = Vec::new();
+    for line in raw.replace("\r\n", "\n").lines() {
+        let trimmed = line.trim();
+        // Drop pure musical-note lines (`♪ ... ♪`)
+        if trimmed.starts_with('♪') && trimmed.ends_with('♪') {
+            continue;
+        }
+        let mut buf = String::with_capacity(trimmed.len());
+        let mut bracket_depth = 0usize;
+        let mut paren_depth = 0usize;
+        for ch in trimmed.chars() {
+            match ch {
+                '[' => bracket_depth += 1,
+                ']' => bracket_depth = bracket_depth.saturating_sub(1),
+                '(' => paren_depth += 1,
+                ')' => paren_depth = paren_depth.saturating_sub(1),
+                '♪' | '♫' => {}
+                _ if bracket_depth == 0 && paren_depth == 0 => buf.push(ch),
+                _ => {}
+            }
+        }
+        let cleaned = buf.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !cleaned.is_empty() {
+            out_lines.push(cleaned);
+        }
+    }
+    out_lines.join("\n")
 }
 
 /// Distributes ASS `{\kf<cs>}` karaoke fill durations across every spoken word proportionally
@@ -1842,5 +2378,129 @@ mod tests {
         let exact = track.find_and_replace_all("SNIPMUX", "SnipMux", true);
         assert_eq!(exact, 1);
         assert_eq!(track.cues()[2].text, "Try SnipMux today!");
+    }
+
+    #[test]
+    fn test_whisper_json_word_timings_and_exact_karaoke_ass() {
+        let json = r#"{
+            "transcription": [
+                {
+                    "offsets": { "from": 1000, "to": 3200 },
+                    "text": " Hello SnipMux!",
+                    "tokens": [
+                        { "text": "[_BEG_]", "offsets": { "from": 1000, "to": 1000 } },
+                        { "text": " Hello", "offsets": { "from": 1000, "to": 1500 } },
+                        { "text": " Snip", "offsets": { "from": 2000, "to": 2600 } },
+                        { "text": "Mux", "offsets": { "from": 2600, "to": 3100 } },
+                        { "text": "!", "offsets": { "from": 3100, "to": 3200 } }
+                    ]
+                }
+            ]
+        }"#;
+        let track = SubtitleTrack::parse_whisper_json(json).unwrap();
+        assert_eq!(track.len(), 1);
+        let cue = &track.cues()[0];
+        assert_eq!(cue.words.len(), 2);
+        assert_eq!(cue.words[0].text, "Hello");
+        assert_eq!(cue.words[0].start, TimestampUs::from_millis(1000));
+        assert_eq!(cue.words[0].end, TimestampUs::from_millis(1500));
+        assert_eq!(cue.words[1].text, "SnipMux!");
+        assert_eq!(cue.words[1].start, TimestampUs::from_millis(2000));
+        assert_eq!(cue.words[1].end, TimestampUs::from_millis(3200));
+
+        assert_eq!(
+            cue.active_word_index_at(TimestampUs::from_millis(1200)),
+            Some(0)
+        );
+        assert_eq!(
+            cue.active_word_index_at(TimestampUs::from_millis(2400)),
+            Some(1)
+        );
+
+        let ass = track.to_styled_ass(CaptionStylePreset::KaraokeHighlight);
+        assert!(ass.contains(r"{\kf50}Hello"));
+        assert!(ass.contains(r"{\k50}"));
+        assert!(ass.contains(r"{\kf120}SnipMux!"));
+    }
+
+    #[test]
+    fn test_bilingual_balance_strip_hi_and_point_sync_fps() {
+        let mut track = SubtitleTrack::new(SubtitleFormat::Srt);
+        let c1 = track
+            .add_cue(
+                TimestampUs::from_millis(1_000),
+                TimestampUs::from_millis(4_000),
+                "[MUSIC] Welcome everyone to this super fast pure Rust lossless video trimming tutorial today!",
+            )
+            .unwrap();
+        let _c2 = track
+            .add_cue(
+                TimestampUs::from_millis(5_000),
+                TimestampUs::from_millis(7_000),
+                "(laughter)",
+            )
+            .unwrap();
+        let c3 = track
+            .add_cue(
+                TimestampUs::from_millis(10_000),
+                TimestampUs::from_millis(12_000),
+                "Goodbye now.",
+            )
+            .unwrap();
+
+        // Strip HI removes [MUSIC] inline and drops pure (laughter) cue.
+        assert_eq!(track.strip_hearing_impaired(), 2);
+        assert_eq!(track.len(), 2);
+        assert!(!track.cues()[0].text.contains("[MUSIC]"));
+
+        // Auto-balance wraps long cue into 2 clean lines.
+        assert_eq!(track.auto_balance_lines(42), 1);
+        assert_eq!(track.cues()[0].line_count(), 2);
+
+        // Bilingual translation + SRT & ASS dual output.
+        let mut trans = SubtitleTrack::new(SubtitleFormat::Srt);
+        trans
+            .add_cue(
+                TimestampUs::from_millis(1_200),
+                TimestampUs::from_millis(3_800),
+                "¡Bienvenidos todos!",
+            )
+            .unwrap();
+        trans
+            .add_cue(
+                TimestampUs::from_millis(10_100),
+                TimestampUs::from_millis(11_900),
+                "Adiós ahora.",
+            )
+            .unwrap();
+        assert_eq!(track.import_translations_from(&trans), 2);
+        assert!(track.has_translations());
+        assert!(track.to_srt().contains("¡Bienvenidos todos!"));
+        let ass = track.to_styled_ass(CaptionStylePreset::BroadcastClean);
+        assert!(ass.contains("Style: Secondary,"));
+        assert!(ass.contains("Dialogue: 0,0:00:10.00,0:00:12.00,Secondary,,0,0,0,,Adiós ahora."));
+
+        // Update single cue translation directly.
+        track
+            .update_cue_translation(c3, Some("Hasta luego.".into()))
+            .unwrap();
+        assert_eq!(track.cues()[1].translation.as_deref(), Some("Hasta luego."));
+
+        // 2-Point sync shifts + stretches linearly (1s->2s, 10s->20s => scale 2.0, offset 0).
+        assert!(track.point_sync(
+            TimestampUs::from_millis(1_000),
+            TimestampUs::from_millis(2_000),
+            TimestampUs::from_millis(10_000),
+            TimestampUs::from_millis(20_000),
+        ));
+        assert_eq!(track.cues()[0].start, TimestampUs::from_millis(2_000));
+        assert_eq!(track.cues()[1].start, TimestampUs::from_millis(20_000));
+        assert!(track.undo());
+        assert_eq!(track.cues()[0].start, TimestampUs::from_millis(1_000));
+
+        // FPS drift conversion (25 -> 23.976 stretches slightly).
+        assert!(track.convert_fps_drift(25.0, 23.976));
+        assert!(track.cues()[1].start > TimestampUs::from_millis(10_400));
+        assert_eq!(track.cues()[0].id, c1);
     }
 }

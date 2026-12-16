@@ -135,6 +135,7 @@ pub enum Message {
     BlackDetectFinished(u64, Result<Vec<TimeRange>, String>),
     Subtitle(SubtitleAction),
     SubtitleFilePicked(u64, Option<PathBuf>),
+    TranslationFilePicked(u64, Option<PathBuf>),
     SubtitleExportPicked(u64, Option<PathBuf>, SubtitleFormat),
     EmbeddedSubtitleExtracted(u64, Result<SubtitleTrack, String>),
     WhisperModelPicked(Option<PathBuf>),
@@ -282,6 +283,11 @@ pub struct AppState {
     demux_busy: bool,
     last_segment_click: Option<(u64, Instant)>,
     editing_cue: Option<(u64, String)>,
+    editing_translation: Option<(u64, String)>,
+    bilingual_mode: bool,
+    sync_panel_open: bool,
+    sync_point_a: Option<(TimestampUs, TimestampUs)>,
+    sync_point_b: Option<(TimestampUs, TimestampUs)>,
     subtitle_search_open: bool,
     subtitle_search_query: String,
     subtitle_replace_query: String,
@@ -430,6 +436,11 @@ impl AppState {
             demux_busy: false,
             last_segment_click: None,
             editing_cue: None,
+            editing_translation: None,
+            bilingual_mode: false,
+            sync_panel_open: false,
+            sync_point_a: None,
+            sync_point_b: None,
             subtitle_search_open: false,
             subtitle_search_query: String::new(),
             subtitle_replace_query: String::new(),
@@ -1043,6 +1054,9 @@ impl AppState {
                 self.export_reverse = false;
                 self.export_embed_cover = false;
                 self.renaming_stream = None;
+                self.editing_translation = None;
+                self.sync_point_a = None;
+                self.sync_point_b = None;
                 self.demux_busy = false;
                 if self.overlay_mode != ViewportOverlayMode::Guide9x16 {
                     self.overlay_mode = ViewportOverlayMode::Off;
@@ -2038,6 +2052,7 @@ impl AppState {
                 self.renaming_segment = None;
                 self.renaming_stream = None;
                 self.editing_cue = None;
+                self.editing_translation = None;
                 Task::none()
             }
 
@@ -2548,6 +2563,40 @@ impl AppState {
             Message::Subtitle(action) => self.handle_subtitle_action(action),
 
             Message::SubtitleFilePicked(_, None) => Task::none(),
+
+            Message::TranslationFilePicked(sid, Some(path)) => {
+                if sid != self.session_id {
+                    return Task::none();
+                }
+                if let Some(ref mut sess) = self.session
+                    && let Some(ref mut sub) = sess.subtitles
+                {
+                    match std::fs::read_to_string(&path) {
+                        Ok(raw) => match SubtitleTrack::parse_auto(&raw, Some(&path)) {
+                            Ok(other) => {
+                                let matched = sub.import_translations_from(&other);
+                                self.bilingual_mode = true;
+                                self.status_message = Some(format!(
+                                    "Imported {matched} bilingual translation(s) from {}",
+                                    path.file_name().and_then(|s| s.to_str()).unwrap_or("file")
+                                ));
+                                self.write_autosave();
+                            }
+                            Err(e) => {
+                                self.status_message =
+                                    Some(format!("Failed to parse translation file: {e}"));
+                            }
+                        },
+                        Err(e) => {
+                            self.status_message =
+                                Some(format!("Failed to read translation file: {e}"));
+                        }
+                    }
+                }
+                Task::none()
+            }
+
+            Message::TranslationFilePicked(_, None) => Task::none(),
 
             Message::SubtitleFilePicked(sid, Some(path)) => {
                 if sid == self.session_id {
@@ -3632,6 +3681,9 @@ impl AppState {
                 self.demux_busy = false;
                 self.last_segment_click = None;
                 self.editing_cue = None;
+                self.editing_translation = None;
+                self.sync_point_a = None;
+                self.sync_point_b = None;
                 self.export_open = false;
                 self.export_dialog_open = false;
                 self.export_job_id = self.export_job_id.saturating_add(1);
@@ -4214,6 +4266,174 @@ impl AppState {
                 }
                 Task::none()
             }
+            SubtitleAction::ToggleBilingualMode => {
+                self.bilingual_mode = !self.bilingual_mode;
+                if !self.bilingual_mode {
+                    self.editing_translation = None;
+                }
+                self.status_message = Some(if self.bilingual_mode {
+                    "Bilingual subtitle mode ON — edit or import secondary translations".into()
+                } else {
+                    "Bilingual subtitle editor collapsed".into()
+                });
+                Task::none()
+            }
+            SubtitleAction::ImportTranslationDialog => {
+                let Some(ref sess) = self.session else {
+                    return Task::none();
+                };
+                let sid = self.session_id;
+                let dir = sess.info.path.parent().map(PathBuf::from);
+                Task::perform(
+                    async move {
+                        let mut dlg = rfd::AsyncFileDialog::new()
+                            .set_title("Import Bilingual Translation Subtitle (.srt / .vtt / .ass)")
+                            .add_filter("Subtitles", &["srt", "vtt", "ass", "ssa"]);
+                        if let Some(d) = dir {
+                            dlg = dlg.set_directory(d);
+                        }
+                        dlg.pick_file().await.map(|h| h.path().to_path_buf())
+                    },
+                    move |opt| Message::TranslationFilePicked(sid, opt),
+                )
+            }
+            SubtitleAction::StartEditTranslation(id) => {
+                if let Some(ref sess) = self.session
+                    && let Some(ref sub) = sess.subtitles
+                    && let Some(cue) = sub.cues().iter().find(|c| c.id == id)
+                {
+                    self.editing_cue = None;
+                    self.editing_translation =
+                        Some((id, cue.translation.clone().unwrap_or_default()));
+                }
+                Task::none()
+            }
+            SubtitleAction::EditTranslationDraftChanged(val) => {
+                if let Some((_, ref mut draft)) = self.editing_translation {
+                    *draft = val;
+                }
+                Task::none()
+            }
+            SubtitleAction::CommitTranslationEdit => {
+                if let Some((id, draft)) = self.editing_translation.take()
+                    && let Some(ref mut sess) = self.session
+                    && let Some(ref mut sub) = sess.subtitles
+                {
+                    let _ = sub.update_cue_translation(id, Some(draft));
+                    self.write_autosave();
+                }
+                Task::none()
+            }
+            SubtitleAction::CancelTranslationEdit => {
+                self.editing_translation = None;
+                Task::none()
+            }
+            SubtitleAction::AutoBalanceLines => {
+                if let Some(ref mut sess) = self.session
+                    && let Some(ref mut sub) = sess.subtitles
+                {
+                    let n = sub.auto_balance_lines(42);
+                    sess.refresh_subtitle_issues();
+                    if n > 0 {
+                        self.write_autosave();
+                    }
+                    self.status_message = Some(if n > 0 {
+                        format!("Auto-balanced {n} subtitle cue(s) to <=42 chars/line")
+                    } else {
+                        "All subtitle lines are already cleanly balanced".into()
+                    });
+                }
+                Task::none()
+            }
+            SubtitleAction::StripHearingImpaired => {
+                if let Some(ref mut sess) = self.session
+                    && let Some(ref mut sub) = sess.subtitles
+                {
+                    let n = sub.strip_hearing_impaired();
+                    sess.refresh_subtitle_issues();
+                    if n > 0 {
+                        self.write_autosave();
+                    }
+                    self.status_message = Some(if n > 0 {
+                        format!("Stripped hearing-impaired tags across {n} cue(s)")
+                    } else {
+                        "No [MUSIC] / (SDH) hearing-impaired annotations found".into()
+                    });
+                }
+                Task::none()
+            }
+            SubtitleAction::ToggleSyncPanel => {
+                self.sync_panel_open = !self.sync_panel_open;
+                Task::none()
+            }
+            SubtitleAction::ConvertFpsDrift(src, dst) => {
+                if let Some(ref mut sess) = self.session
+                    && let Some(ref mut sub) = sess.subtitles
+                    && sub.convert_fps_drift(src, dst)
+                {
+                    sess.refresh_subtitle_issues();
+                    self.write_autosave();
+                    self.status_message = Some(format!(
+                        "Converted subtitle timing drift ({src:.3} → {dst:.3} fps)"
+                    ));
+                }
+                Task::none()
+            }
+            SubtitleAction::MarkSyncPointA => {
+                if let Some(ref sess) = self.session
+                    && let Some(ref sub) = sess.subtitles
+                    && let Some(cue) = sub.active_cue()
+                {
+                    self.sync_point_a = Some((cue.start, sess.playhead));
+                    self.status_message = Some(format!(
+                        "Marked Sync Point A: cue {} → playhead {}",
+                        cue.start.format_hms_ms(),
+                        sess.playhead.format_hms_ms()
+                    ));
+                }
+                Task::none()
+            }
+            SubtitleAction::MarkSyncPointB => {
+                if let Some(ref sess) = self.session
+                    && let Some(ref sub) = sess.subtitles
+                    && let Some(cue) = sub.active_cue()
+                {
+                    self.sync_point_b = Some((cue.start, sess.playhead));
+                    self.status_message = Some(format!(
+                        "Marked Sync Point B: cue {} → playhead {}",
+                        cue.start.format_hms_ms(),
+                        sess.playhead.format_hms_ms()
+                    ));
+                }
+                Task::none()
+            }
+            SubtitleAction::ApplyPointSync => {
+                if let (Some((orig_a, tgt_a)), Some((orig_b, tgt_b))) =
+                    (self.sync_point_a, self.sync_point_b)
+                    && let Some(ref mut sess) = self.session
+                    && let Some(ref mut sub) = sess.subtitles
+                {
+                    if sub.point_sync(orig_a, tgt_a, orig_b, tgt_b) {
+                        sess.refresh_subtitle_issues();
+                        self.sync_point_a = None;
+                        self.sync_point_b = None;
+                        self.write_autosave();
+                        self.status_message =
+                            Some("Applied 2-point linear subtitle sync (Ctrl+Z to undo)".into());
+                    } else {
+                        self.status_message = Some(
+                            "2-Point Sync requires Point B to be strictly later than Point A"
+                                .into(),
+                        );
+                    }
+                }
+                Task::none()
+            }
+            SubtitleAction::ClearSyncPoints => {
+                self.sync_point_a = None;
+                self.sync_point_b = None;
+                Task::none()
+            }
             SubtitleAction::ShiftAll(delta_us) => {
                 if let Some(ref mut sess) = self.session
                     && let Some(ref mut sub) = sess.subtitles
@@ -4467,6 +4687,7 @@ impl AppState {
         self.renaming_segment.is_some()
             || self.renaming_stream.is_some()
             || self.editing_cue.is_some()
+            || self.editing_translation.is_some()
             || (self.sidebar_tab == SidebarTab::Subtitles && self.subtitle_search_open)
     }
 
@@ -4514,6 +4735,9 @@ impl AppState {
             if key == Key::Named(Named::Escape) {
                 if self.renaming_stream.is_some() {
                     return self.update(Message::Stream(StreamAction::CancelRenameTrack));
+                }
+                if self.editing_translation.is_some() {
+                    return self.update(Message::Subtitle(SubtitleAction::CancelTranslationEdit));
                 }
                 if self.editing_cue.is_some() {
                     return self.update(Message::Subtitle(SubtitleAction::CancelCueEdit));
@@ -5677,7 +5901,7 @@ impl AppState {
             .into()
         };
 
-        let active_cues: Vec<(String, f32)> = sess
+        let active_cues: Vec<LiveCaptionCue> = sess
             .subtitles
             .as_ref()
             .map(|sub| {
@@ -5688,9 +5912,23 @@ impl AppState {
                         if cleaned.trim().is_empty() {
                             return None;
                         }
-                        let dur = (c.end.0 - c.start.0).max(1) as f64;
-                        let frac = ((sess.playhead.0 - c.start.0) as f64 / dur).clamp(0.0, 1.0);
-                        Some((cleaned, frac as f32))
+                        let words: Vec<String> = if !c.words.is_empty() {
+                            c.words.iter().map(|w| w.text.clone()).collect()
+                        } else {
+                            cleaned.split_whitespace().map(str::to_string).collect()
+                        };
+                        let active_word_idx = c.active_word_index_at(sess.playhead);
+                        let translation = c
+                            .translation
+                            .as_deref()
+                            .map(strip_markup_tags)
+                            .filter(|s| !s.trim().is_empty());
+                        Some(LiveCaptionCue {
+                            text: cleaned,
+                            translation,
+                            words,
+                            active_word_idx,
+                        })
                     })
                     .collect()
             })
@@ -6273,6 +6511,13 @@ impl AppState {
                 embedded_sub_stream,
                 sess.info.primary_audio_track().is_some(),
                 editing_cue_ref,
+                self.editing_translation
+                    .as_ref()
+                    .map(|(id, s)| (*id, s.as_str())),
+                self.bilingual_mode,
+                self.sync_panel_open,
+                self.sync_point_a,
+                self.sync_point_b,
                 self.caption_style,
                 self.subtitle_search_open,
                 &self.subtitle_search_query,
@@ -6330,16 +6575,28 @@ impl AppState {
     }
 }
 
+struct LiveCaptionCue {
+    text: String,
+    translation: Option<String>,
+    words: Vec<String>,
+    active_word_idx: Option<usize>,
+}
+
 fn render_wysiwyg_caption<'a, Message: 'a>(
-    cues: &[(String, f32)],
+    cues: &[LiveCaptionCue],
     style: CaptionStylePreset,
 ) -> Element<'a, Message> {
     let combined = cues
         .iter()
-        .map(|(t, _)| t.as_str())
+        .map(|c| c.text.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    match style {
+    let combined_translation = cues
+        .iter()
+        .filter_map(|c| c.translation.as_deref())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let primary: Element<'a, Message> = match style {
         CaptionStylePreset::BroadcastClean => container(
             text(combined)
                 .size(15.5)
@@ -6377,18 +6634,16 @@ fn render_wysiwyg_caption<'a, Message: 'a>(
             let gold = Color::from_rgb(1.0, 0.90, 0.14);
             let upcoming = Color::from_rgba(0.92, 0.95, 0.98, 0.58);
             let mut spans_vec: Vec<iced::widget::text::Span<'a, ()>> = Vec::new();
-            for (ci, (cue_text, frac)) in cues.iter().enumerate() {
+            for (ci, cue) in cues.iter().enumerate() {
                 if ci > 0 {
                     spans_vec.push(span("\n"));
                 }
-                let words: Vec<&str> = cue_text.split_whitespace().collect();
-                let total = words.len().max(1);
-                let active_idx = ((frac.clamp(0.0, 0.9999)) * total as f32).floor() as usize;
-                for (wi, word) in words.iter().enumerate() {
-                    let piece = if wi + 1 < words.len() {
+                let active_idx = cue.active_word_idx.unwrap_or(0);
+                for (wi, word) in cue.words.iter().enumerate() {
+                    let piece = if wi + 1 < cue.words.len() {
                         format!("{word} ")
                     } else {
-                        (*word).to_string()
+                        word.clone()
                     };
                     let color = if wi == active_idx {
                         gold
@@ -6439,7 +6694,23 @@ fn render_wysiwyg_caption<'a, Message: 'a>(
             ..Default::default()
         })
         .into(),
+    };
+    if combined_translation.is_empty() {
+        return primary;
     }
+    let secondary = container(
+        text(combined_translation)
+            .size(13.0)
+            .font(theme::FONT_UI_MEDIUM)
+            .color(theme::ACCENT_ICE)
+            .align_x(Alignment::Center),
+    )
+    .padding([4, 12])
+    .style(theme::caption_pill);
+    column![primary, secondary]
+        .spacing(4)
+        .align_x(Alignment::Center)
+        .into()
 }
 
 fn open_folder_in_os(dir: &std::path::Path) {
@@ -7493,5 +7764,43 @@ mod tests {
         assert_eq!(ovr.language, "eng");
         assert_eq!(ovr.is_forced, Some(true));
         assert_eq!(ovr.title, "Main Mic");
+
+        // Bilingual subtitle editing, Auto-Balance, Strip HI, and FPS/2-Point Sync.
+        let cue_id = app
+            .session
+            .as_ref()
+            .unwrap()
+            .subtitles
+            .as_ref()
+            .unwrap()
+            .cues()[0]
+            .id;
+        let _ = app.update(Message::Subtitle(SubtitleAction::ToggleBilingualMode));
+        assert!(app.bilingual_mode);
+        let _ = app.update(Message::Subtitle(SubtitleAction::StartEditTranslation(
+            cue_id,
+        )));
+        assert!(app.is_typing_in_input());
+        let _ = app.update(Message::Subtitle(
+            SubtitleAction::EditTranslationDraftChanged("Hola Rustaceans".into()),
+        ));
+        let _ = app.update(Message::Subtitle(SubtitleAction::CommitTranslationEdit));
+        assert_eq!(
+            app.session
+                .as_ref()
+                .unwrap()
+                .subtitles
+                .as_ref()
+                .unwrap()
+                .cues()[0]
+                .translation
+                .as_deref(),
+            Some("Hola Rustaceans")
+        );
+        let _ = app.update(Message::Subtitle(SubtitleAction::AutoBalanceLines));
+        let _ = app.update(Message::Subtitle(SubtitleAction::StripHearingImpaired));
+        let _ = app.update(Message::Subtitle(SubtitleAction::ConvertFpsDrift(
+            25.0, 23.976,
+        )));
     }
 }

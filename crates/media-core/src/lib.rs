@@ -39,7 +39,8 @@ pub use probe::{Chapter, ColorSpace, KeyframeIndex, MediaInfo, ProbeSource, Trac
 pub use silence::{SilenceConfig, detect_silences_from_pyramid, non_silent_ranges};
 pub use subtitle::{
     CaptionStylePreset, SubtitleCue, SubtitleError, SubtitleFormat, SubtitleIssue,
-    SubtitleIssueKind, SubtitleLintConfig, SubtitleTrack, is_filler_text, strip_markup_tags,
+    SubtitleIssueKind, SubtitleLintConfig, SubtitleTrack, WordTiming, is_filler_text,
+    strip_markup_tags,
 };
 pub use time::{TimeParseError, TimeRange, TimestampUs, US_PER_MS, US_PER_SEC};
 pub use timeline::{

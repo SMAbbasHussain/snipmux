@@ -40,6 +40,20 @@ pub enum SubtitleAction {
     SearchQueryChanged(String),
     ReplaceQueryChanged(String),
     ReplaceAllMatches,
+    ToggleBilingualMode,
+    ImportTranslationDialog,
+    StartEditTranslation(u64),
+    EditTranslationDraftChanged(String),
+    CommitTranslationEdit,
+    CancelTranslationEdit,
+    AutoBalanceLines,
+    StripHearingImpaired,
+    ToggleSyncPanel,
+    ConvertFpsDrift(f64, f64),
+    MarkSyncPointA,
+    MarkSyncPointB,
+    ApplyPointSync,
+    ClearSyncPoints,
     ShiftAll(i64),
     FixOverlaps,
     JumpToNextIssue,
@@ -97,6 +111,11 @@ pub fn view<'a, Message: Clone + 'a>(
     embedded_sub_stream: Option<usize>,
     has_audio_stream: bool,
     editing_cue: Option<(u64, &'a str)>,
+    editing_translation: Option<(u64, &'a str)>,
+    bilingual_mode: bool,
+    sync_panel_open: bool,
+    sync_point_a: Option<(TimestampUs, TimestampUs)>,
+    sync_point_b: Option<(TimestampUs, TimestampUs)>,
     caption_style: CaptionStylePreset,
     search_open: bool,
     search_query: &'a str,
@@ -681,6 +700,158 @@ pub fn view<'a, Message: Clone + 'a>(
         .align_y(Alignment::Center);
         content = content.push(text_edit_bar);
 
+        // Pro subtitle cleanup, bilingual translation, and FPS/2-point sync toolbar
+        let has_word_timings = sub_track.cues().iter().any(|c| !c.words.is_empty());
+        let pro_tools_bar = row![
+            hint::tip_bottom(
+                button(text("Bilingual").size(10).font(theme::FONT_UI_MEDIUM))
+                    .padding([3, 6])
+                    .style(theme::tonal_toggle(
+                        bilingual_mode || sub_track.has_translations()
+                    ))
+                    .on_press(on_action(SubtitleAction::ToggleBilingualMode)),
+                "Bilingual Translation Mode",
+                "Show & edit secondary language lines per cue, preview dual captions live, and export bilingual SRT/VTT/ASS.",
+                None,
+            ),
+            hint::tip_bottom(
+                button(text("+Trans").size(10).font(theme::FONT_UI_MEDIUM))
+                    .padding([3, 6])
+                    .style(theme::secondary_button)
+                    .on_press(on_action(SubtitleAction::ImportTranslationDialog)),
+                "Import Translation Track",
+                "Align a second .srt/.vtt/.ass file onto existing cues as bilingual secondary subtitles.",
+                None,
+            ),
+            hint::tip_bottom(
+                button(text("Balance").size(10).font(theme::FONT_UI_MEDIUM))
+                    .padding([3, 6])
+                    .style(theme::secondary_button)
+                    .on_press(on_action(SubtitleAction::AutoBalanceLines)),
+                "Auto-Balance Line Widths (<=42ch)",
+                "Re-wrap long or 3+ line captions cleanly into 2 balanced broadcast lines at punctuation/word boundaries.",
+                None,
+            ),
+            hint::tip_left(
+                button(text("HI").size(10).font(theme::FONT_MONO_SEMIBOLD))
+                    .padding([3, 6])
+                    .style(theme::secondary_button)
+                    .on_press(on_action(SubtitleAction::StripHearingImpaired)),
+                "Strip Hearing-Impaired (SDH) Tags",
+                "Remove [MUSIC], (sighs), and ♪ annotations and prune cues that become empty (undoable).",
+                None,
+            ),
+            container(text("")).width(Length::Fill),
+            hint::tip_left(
+                button(text("Sync").size(10).font(theme::FONT_UI_MEDIUM))
+                    .padding([3, 6])
+                    .style(theme::tonal_toggle(sync_panel_open))
+                    .on_press(on_action(SubtitleAction::ToggleSyncPanel)),
+                "FPS Drift & 2-Point Sync",
+                "Convert NTSC/PAL subtitle frame-rate drift (23.976↔25/24) or apply exact 2-point linear stretch sync.",
+                None,
+            ),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center);
+        content = content.push(pro_tools_bar);
+
+        if has_word_timings {
+            content = content.push(
+                container(
+                    text("Word-level Whisper timings active — Karaoke syncs to exact speech")
+                        .size(9.5)
+                        .color(theme::ACCENT_TEAL),
+                )
+                .padding([3, 7])
+                .width(Length::Fill)
+                .style(theme::flat_row_card(false, false)),
+            );
+        }
+
+        if sync_panel_open {
+            let pt_a_label = sync_point_a
+                .map(|(orig, tgt)| format!("A: {}→{}", compact_ts(orig), compact_ts(tgt)))
+                .unwrap_or_else(|| "Pt A: unset".to_string());
+            let pt_b_label = sync_point_b
+                .map(|(orig, tgt)| format!("B: {}→{}", compact_ts(orig), compact_ts(tgt)))
+                .unwrap_or_else(|| "Pt B: unset".to_string());
+            let can_apply_pts = sync_point_a.is_some() && sync_point_b.is_some();
+
+            let sync_card = container(
+                column![
+                    row![
+                        text("FPS DRIFT")
+                            .size(9.5)
+                            .font(theme::FONT_MONO_SEMIBOLD)
+                            .color(theme::TEXT_MUTED),
+                        container(text("")).width(Length::Fill),
+                        button(text("23.98→25").size(9.0).font(Font::MONOSPACE))
+                            .padding([2, 5])
+                            .style(theme::secondary_button)
+                            .on_press(on_action(SubtitleAction::ConvertFpsDrift(23.976, 25.0))),
+                        button(text("25→23.98").size(9.0).font(Font::MONOSPACE))
+                            .padding([2, 5])
+                            .style(theme::secondary_button)
+                            .on_press(on_action(SubtitleAction::ConvertFpsDrift(25.0, 23.976))),
+                        button(text("24→23.98").size(9.0).font(Font::MONOSPACE))
+                            .padding([2, 5])
+                            .style(theme::secondary_button)
+                            .on_press(on_action(SubtitleAction::ConvertFpsDrift(24.0, 23.976))),
+                    ]
+                    .spacing(3)
+                    .align_y(Alignment::Center),
+                    rule::horizontal(1).style(theme::hairline_rule),
+                    row![
+                        text("2-PT SYNC")
+                            .size(9.5)
+                            .font(theme::FONT_MONO_SEMIBOLD)
+                            .color(theme::TEXT_MUTED),
+                        container(text("")).width(Length::Fill),
+                        hint::tip_left(
+                            button(text("Mark A").size(9.5).font(theme::FONT_UI_MEDIUM))
+                                .padding([2, 6])
+                                .style(theme::tonal_toggle(sync_point_a.is_some()))
+                                .on_press(on_action(SubtitleAction::MarkSyncPointA)),
+                            "Mark Sync Point A",
+                            "Map the active cue's start timestamp to the current video playhead as anchor A.",
+                            None,
+                        ),
+                        hint::tip_left(
+                            button(text("Mark B").size(9.5).font(theme::FONT_UI_MEDIUM))
+                                .padding([2, 6])
+                                .style(theme::tonal_toggle(sync_point_b.is_some()))
+                                .on_press(on_action(SubtitleAction::MarkSyncPointB)),
+                            "Mark Sync Point B",
+                            "Map a later cue's start timestamp to the current video playhead as anchor B.",
+                            None,
+                        ),
+                        button(text("Apply").size(9.5).font(theme::FONT_UI_SEMIBOLD))
+                            .padding([2, 6])
+                            .style(theme::tonal_toggle(can_apply_pts))
+                            .on_press_maybe(
+                                can_apply_pts.then(|| on_action(SubtitleAction::ApplyPointSync))
+                            ),
+                        button(text("×").size(10))
+                            .padding([2, 4])
+                            .style(theme::ghost_button)
+                            .on_press(on_action(SubtitleAction::ClearSyncPoints)),
+                    ]
+                    .spacing(3)
+                    .align_y(Alignment::Center),
+                    text(format!("{pt_a_label}  ·  {pt_b_label}"))
+                        .size(9.5)
+                        .font(Font::MONOSPACE)
+                        .color(theme::TEXT_MUTED),
+                ]
+                .spacing(5),
+            )
+            .padding([7, 9])
+            .width(Length::Fill)
+            .style(theme::surface_card);
+            content = content.push(sync_card);
+        }
+
         let matching_ids: Option<HashSet<u64>> = if search_open && !search_query.trim().is_empty() {
             Some(sub_track.search_cue_ids(search_query).into_iter().collect())
         } else {
@@ -945,14 +1116,72 @@ pub fn view<'a, Message: Clone + 'a>(
             .spacing(4)
             .align_y(Alignment::Center);
 
-            let mut inspector_col = column![
-                cue_header,
-                editor_widget,
-                rule::horizontal(1).style(theme::hairline_rule),
-                cue_ops,
-                nudge_row,
-            ]
-            .spacing(6);
+            let mut inspector_col = column![cue_header, editor_widget,].spacing(6);
+
+            if bilingual_mode || active_cue.translation.is_some() {
+                let trans_widget: Element<'a, Message> = match editing_translation {
+                    Some((eid, draft)) if eid == cid => row![
+                        text_input("Secondary translation…", draft)
+                            .size(11)
+                            .padding([4, 7])
+                            .width(Length::Fill)
+                            .style(theme::studio_text_input)
+                            .on_input(move |s| {
+                                on_action(SubtitleAction::EditTranslationDraftChanged(s))
+                            })
+                            .on_submit(on_action(SubtitleAction::CommitTranslationEdit)),
+                        button(text("OK").size(10).font(theme::FONT_UI_SEMIBOLD))
+                            .padding([4, 7])
+                            .style(theme::tonal_toggle(true))
+                            .on_press(on_action(SubtitleAction::CommitTranslationEdit)),
+                        button(text("×").size(10.5))
+                            .padding([3, 5])
+                            .style(theme::ghost_button)
+                            .on_press(on_action(SubtitleAction::CancelTranslationEdit)),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center)
+                    .into(),
+                    _ => {
+                        let shown = active_cue
+                            .translation
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or("Add bilingual translation…");
+                        let has_tr = active_cue
+                            .translation
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty());
+                        row![
+                            text("TR")
+                                .size(9.0)
+                                .font(theme::FONT_MONO_SEMIBOLD)
+                                .color(theme::ACCENT_ICE),
+                            text(shown)
+                                .size(11)
+                                .color(if has_tr {
+                                    theme::ACCENT_ICE
+                                } else {
+                                    theme::TEXT_MUTED
+                                })
+                                .width(Length::Fill),
+                            button(icons::icon(icons::EDIT, 11.0, theme::TEXT_SECONDARY))
+                                .padding([2, 5])
+                                .style(theme::ghost_button)
+                                .on_press(on_action(SubtitleAction::StartEditTranslation(cid))),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center)
+                        .into()
+                    }
+                };
+                inspector_col = inspector_col.push(trans_widget);
+            }
+
+            inspector_col = inspector_col
+                .push(rule::horizontal(1).style(theme::hairline_rule))
+                .push(cue_ops)
+                .push(nudge_row);
 
             let active_issue_texts: Vec<String> = issues
                 .iter()
@@ -1036,28 +1265,40 @@ pub fn view<'a, Message: Clone + 'a>(
                 );
             }
 
-            let cue_btn = button(
-                column![
-                    top,
-                    text(preview)
-                        .size(11.5)
-                        .font(if is_active {
-                            theme::FONT_UI_MEDIUM
-                        } else {
-                            Font::DEFAULT
-                        })
-                        .color(if is_active {
-                            theme::TEXT_PRIMARY
-                        } else {
-                            theme::TEXT_SECONDARY
-                        }),
-                ]
-                .spacing(3),
-            )
-            .padding([6, 8])
-            .width(Length::Fill)
-            .style(theme::list_item_button(is_active))
-            .on_press(on_action(SubtitleAction::JumpToCue(cid, cstart)));
+            let mut cue_col = column![
+                top,
+                text(preview)
+                    .size(11.5)
+                    .font(if is_active {
+                        theme::FONT_UI_MEDIUM
+                    } else {
+                        Font::DEFAULT
+                    })
+                    .color(if is_active {
+                        theme::TEXT_PRIMARY
+                    } else {
+                        theme::TEXT_SECONDARY
+                    }),
+            ]
+            .spacing(3);
+            if let Some(ref tr) = cue.translation
+                && !tr.trim().is_empty()
+            {
+                let tr_one = tr.replace('\n', " / ");
+                let tr_preview = if tr_one.chars().count() > 38 {
+                    let mut s: String = tr_one.chars().take(36).collect();
+                    s.push('…');
+                    s
+                } else {
+                    tr_one
+                };
+                cue_col = cue_col.push(text(tr_preview).size(10.5).color(theme::ACCENT_ICE));
+            }
+            let cue_btn = button(cue_col)
+                .padding([6, 8])
+                .width(Length::Fill)
+                .style(theme::list_item_button(is_active))
+                .on_press(on_action(SubtitleAction::JumpToCue(cid, cstart)));
 
             cue_list = cue_list.push(cue_btn);
         }

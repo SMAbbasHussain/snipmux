@@ -386,7 +386,7 @@ pub async fn run_whisper_transcription(
         .arg(&req.model_path)
         .arg("-f")
         .arg(&wav_path)
-        .args(["-l", language, "-osrt", "-pp", "-of"])
+        .args(["-l", language, "-osrt", "-ojf", "-pp", "-of"])
         .arg(&out_prefix);
     if !req.use_gpu {
         cmd.arg("-ng");
@@ -447,19 +447,54 @@ pub async fn run_whisper_transcription(
 
     let status = child.wait().await?;
     if !status.success() {
+        // Fallback for older whisper-cli builds that do not recognize `-ojf`.
         let joined = err_lines.into_iter().collect::<Vec<_>>().join(" | ");
-        return Err(MediaEngineError::ProcessFailed {
-            tool: "whisper-cli",
-            message: joined,
-        });
+        let looks_like_ojf_unsupported =
+            joined.contains("-ojf") || joined.contains("unknown argument");
+        if looks_like_ojf_unsupported {
+            let mut retry = configure_command(&cli_path);
+            retry
+                .arg("-m")
+                .arg(&req.model_path)
+                .arg("-f")
+                .arg(&wav_path)
+                .args(["-l", language, "-osrt", "-pp", "-of"])
+                .arg(&out_prefix);
+            if !req.use_gpu {
+                retry.arg("-ng");
+            }
+            let retry_out = retry.output().await?;
+            if !retry_out.status.success() {
+                return Err(MediaEngineError::ProcessFailed {
+                    tool: "whisper-cli",
+                    message: String::from_utf8_lossy(&retry_out.stderr)
+                        .trim()
+                        .to_string(),
+                });
+            }
+        } else {
+            return Err(MediaEngineError::ProcessFailed {
+                tool: "whisper-cli",
+                message: joined,
+            });
+        }
     }
 
-    let srt_path = temp_dir.join("transcript.srt");
-    let srt_content = tokio::fs::read_to_string(&srt_path).await.map_err(|e| {
-        MediaEngineError::Parse(format!("whisper-cli did not produce transcript.srt: {e}"))
-    })?;
-    let mut track = SubtitleTrack::parse_srt(&srt_content)
-        .map_err(|e| MediaEngineError::Parse(e.to_string()))?;
+    // Prefer `-ojf` full JSON output (true per-word timings for Karaoke), falling back to `.srt`.
+    let json_path = temp_dir.join("transcript.json");
+    let mut track = if let Ok(json_content) = tokio::fs::read_to_string(&json_path).await
+        && let Ok(parsed) = SubtitleTrack::parse_whisper_json(&json_content)
+        && !parsed.is_empty()
+    {
+        parsed
+    } else {
+        let srt_path = temp_dir.join("transcript.srt");
+        let srt_content = tokio::fs::read_to_string(&srt_path).await.map_err(|e| {
+            MediaEngineError::Parse(format!("whisper-cli did not produce transcript.srt: {e}"))
+        })?;
+        SubtitleTrack::parse_srt(&srt_content)
+            .map_err(|e| MediaEngineError::Parse(e.to_string()))?
+    };
     track.language = Some(language.to_string());
     track.title = Some("Whisper AI Transcript".into());
 
