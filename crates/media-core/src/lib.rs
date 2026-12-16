@@ -19,7 +19,9 @@ pub use cutlist_export::{
     CutListExportFormat, export_csv, export_cut_list, export_edl, export_fcpxml,
     export_youtube_chapters, format_smpte_tc, format_youtube_ts,
 };
-pub use export_preset::{ExportPreset, compute_target_video_bitrate_kbps};
+pub use export_preset::{
+    ExportPreset, compute_target_video_bitrate_kbps, estimate_export_bytes, format_bytes_human,
+};
 pub use joiner::{JoinCompatibility, JoinItem, validate_join_compatibility};
 pub use metadata::{
     ContainerMetadata, Rotation, add_chapter_marker, chapters_from_segments,
@@ -36,7 +38,8 @@ pub use subtitle::{
 };
 pub use time::{TimeParseError, TimeRange, TimestampUs, US_PER_MS, US_PER_SEC};
 pub use timeline::{
-    CutList, CutMode, EffectiveSegment, PreviewCutsAction, ProjectFile, Segment, SmartCutPlan,
-    SnapMode, TimelineError, plan_smart_cut_segment,
+    CutList, CutMode, DEFAULT_FILENAME_TEMPLATE, EffectiveSegment, PreviewCutsAction, ProjectFile,
+    Segment, SmartCutPlan, SnapMode, TimelineError, format_segment_filename,
+    plan_smart_cut_segment,
 };
 pub use waveform::{PeakBucket, PeakPyramid, PeakStats, WAVEFORM_SAMPLE_RATE};

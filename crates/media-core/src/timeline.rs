@@ -8,6 +8,7 @@ use thiserror::Error;
 
 pub const KEYFRAME_MATCH_TOLERANCE_US: i64 = 5_000;
 const MAX_UNDO_HISTORY: usize = 200;
+pub const DEFAULT_FILENAME_TEMPLATE: &str = "{name}_seg{num}_{label}";
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum TimelineError {
@@ -70,6 +71,20 @@ impl SmartCutPlan {
         let a = self.leading_reencode.map(|r| r.duration().0).unwrap_or(0);
         let b = self.stream_copy_body.map(|r| r.duration().0).unwrap_or(0);
         TimestampUs(a.saturating_add(b))
+    }
+
+    pub fn bounds(&self) -> (TimestampUs, TimestampUs) {
+        let start = self
+            .leading_reencode
+            .map(|r| r.start)
+            .or_else(|| self.stream_copy_body.map(|r| r.start))
+            .unwrap_or(TimestampUs::ZERO);
+        let end = self
+            .stream_copy_body
+            .map(|r| r.end)
+            .or_else(|| self.leading_reencode.map(|r| r.end))
+            .unwrap_or(start);
+        (start, end)
     }
 }
 
@@ -301,7 +316,7 @@ impl CutList {
             self.active_segment_id = Some(1);
             self.next_id = 2;
         } else {
-            self.segments.sort_by_key(|s| (s.start, s.end, s.id));
+            // Preserve user-defined segment order for non-linear highlight assembly.
             let max_id = self.segments.iter().map(|s| s.id).max().unwrap_or(0);
             self.next_id = self.next_id.max(max_id.saturating_add(1));
             if self
@@ -509,6 +524,30 @@ impl CutList {
                 .map(|s| s.id);
         }
         Ok(())
+    }
+
+    /// Reorders a clip earlier (`delta < 0`) or later (`delta > 0`) in the export sequence
+    /// for non-linear highlight assembly. Recorded as a single undoable `"Reorder Clip"` edit.
+    pub fn move_segment(&mut self, segment_id: u64, delta: isize) -> bool {
+        let Some(idx) = self.segments.iter().position(|s| s.id == segment_id) else {
+            return false;
+        };
+        let target = idx as isize + delta;
+        if target < 0 || (target as usize) >= self.segments.len() || target as usize == idx {
+            return false;
+        }
+        self.push_undo_labeled("Reorder Clip");
+        self.segments.swap(idx, target as usize);
+        self.active_segment_id = Some(segment_id);
+        true
+    }
+
+    pub fn move_segment_up(&mut self, segment_id: u64) -> bool {
+        self.move_segment(segment_id, -1)
+    }
+
+    pub fn move_segment_down(&mut self, segment_id: u64) -> bool {
+        self.move_segment(segment_id, 1)
     }
 
     pub fn reset(&mut self) {
@@ -926,6 +965,91 @@ impl ProjectFile {
     }
 }
 
+fn sanitize_filename_token(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut prev_underscore = false;
+    for ch in raw.trim().chars() {
+        let mapped = if ch.is_alphanumeric() || ch == '-' || ch == '_' {
+            ch
+        } else {
+            '_'
+        };
+        if mapped == '_' {
+            if !prev_underscore && !out.is_empty() {
+                out.push('_');
+            }
+            prev_underscore = true;
+        } else {
+            out.push(mapped);
+            prev_underscore = false;
+        }
+        if out.chars().count() >= max_chars {
+            break;
+        }
+    }
+    out.trim_matches('_').to_string()
+}
+
+fn format_filename_timestamp(t: TimestampUs) -> String {
+    let total_secs = t.0.max(0) / 1_000_000;
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    if hours > 0 {
+        format!("{hours:02}h{mins:02}m{secs:02}s")
+    } else {
+        format!("{mins:02}m{secs:02}s")
+    }
+}
+
+/// Formats a safe output filename for a separate-clip export using tokens:
+/// `{name}` (base file stem), `{num}` (zero-padded clip index), `{label}` (clip label),
+/// `{start}` (`MMmSSs` or `HHhMMmSSs`), and `{end}`.
+pub fn format_segment_filename(
+    template: &str,
+    stem: &str,
+    number: usize,
+    label: &str,
+    start: TimestampUs,
+    end: TimestampUs,
+    ext: &str,
+) -> String {
+    let tpl = if template.trim().is_empty() {
+        DEFAULT_FILENAME_TEMPLATE
+    } else {
+        template.trim()
+    };
+    let clean_stem = sanitize_filename_token(stem, 80);
+    let safe_stem = if clean_stem.is_empty() {
+        "clip"
+    } else {
+        clean_stem.as_str()
+    };
+    let clean_label = sanitize_filename_token(label, 64);
+    let num_str = format!("{number:02}");
+    let start_str = format_filename_timestamp(start);
+    let end_str = format_filename_timestamp(end);
+
+    let replaced = tpl
+        .replace("{name}", safe_stem)
+        .replace("{num}", &num_str)
+        .replace("{label}", &clean_label)
+        .replace("{start}", &start_str)
+        .replace("{end}", &end_str);
+
+    let mut safe = sanitize_filename_token(&replaced, 160);
+    if safe.is_empty() {
+        safe = format!("{safe_stem}_seg{num_str}");
+    }
+    let clean_ext = sanitize_filename_token(ext, 12);
+    let final_ext = if clean_ext.is_empty() {
+        "mkv"
+    } else {
+        clean_ext.as_str()
+    };
+    format!("{safe}.{final_ext}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1246,5 +1370,73 @@ mod tests {
             cuts.step_active_segment(-1),
             Some(TimestampUs::from_millis(6_000))
         );
+    }
+
+    #[test]
+    fn test_reorder_segments_preserves_export_order_and_undoes() {
+        let mut cuts = CutList::new(TimestampUs::from_millis(9_000));
+        let seg2 = cuts.split_at(TimestampUs::from_millis(3_000)).unwrap();
+        let seg3 = cuts.split_at(TimestampUs::from_millis(6_000)).unwrap();
+        assert!(!cuts.move_segment_down(seg3));
+        assert!(cuts.move_segment_up(seg3));
+        assert!(cuts.move_segment_up(seg3));
+        assert!(!cuts.move_segment_up(seg3));
+
+        // Segment 3 [6s..9s] is now first in both segments() and effective_cut_ranges()!
+        let ids: Vec<u64> = cuts.segments().iter().map(|s| s.id).collect();
+        assert_eq!(ids, vec![seg3, 1, seg2]);
+        let eff = cuts.effective_cut_ranges(&KeyframeIndex::default(), SnapMode::Exact);
+        assert_eq!(eff[0].source_id, seg3);
+        assert_eq!(eff[0].effective_start, TimestampUs::from_millis(6_000));
+        assert_eq!(eff[1].source_id, 1);
+
+        // sanitize_for_duration preserves non-linear order on project reload.
+        cuts.sanitize_for_duration(TimestampUs::from_millis(9_000));
+        assert_eq!(cuts.segments()[0].id, seg3);
+
+        // Undo restores previous order cleanly with label "Reorder Clip".
+        assert_eq!(cuts.undo_label(), Some("Reorder Clip"));
+        assert!(cuts.undo());
+        assert_eq!(cuts.segments()[1].id, seg3);
+    }
+
+    #[test]
+    fn test_format_segment_filename_templates_and_sanitization() {
+        let name = format_segment_filename(
+            "{name}_seg{num}_{label}",
+            "demo",
+            2,
+            "Epic Clutch: 1v4!",
+            TimestampUs::from_millis(12_000),
+            TimestampUs::from_millis(34_000),
+            "mp4",
+        );
+        assert_eq!(name, "demo_seg02_Epic_Clutch_1v4.mp4");
+
+        // Empty label collapses cleanly without ugly trailing underscores.
+        let empty_lbl = format_segment_filename(
+            "{name}_seg{num}_{label}",
+            "demo",
+            1,
+            "   ",
+            TimestampUs::ZERO,
+            TimestampUs::from_millis(5_000),
+            "mkv",
+        );
+        assert_eq!(empty_lbl, "demo_seg01.mkv");
+
+        // Custom start/end token template with path traversal sanitized away.
+        let custom = format_segment_filename(
+            "../{num}-{label}_{start}_to_{end}",
+            "clip",
+            3,
+            "Boss Fight",
+            TimestampUs::from_millis(65_000),
+            TimestampUs::from_millis(125_000),
+            "mp4",
+        );
+        assert_eq!(custom, "03-Boss_Fight_01m05s_to_02m05s.mp4");
+        assert!(!custom.contains('/'));
+        assert!(!custom.contains(".."));
     }
 }

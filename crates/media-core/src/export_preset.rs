@@ -101,6 +101,62 @@ pub fn compute_target_video_bitrate_kbps(
     video_kbps.clamp(120.0, 20_000.0) as u32
 }
 
+/// Estimates output file size in bytes for the Export Modal summary banner.
+pub fn estimate_export_bytes(
+    source_file_size: Option<u64>,
+    source_duration: TimestampUs,
+    kept_duration: TimestampUs,
+    preset: ExportPreset,
+) -> Option<u64> {
+    if kept_duration.0 <= 0 {
+        return None;
+    }
+    let kept_secs = (kept_duration.0 as f64) / 1_000_000.0;
+    let lossless_est = source_file_size.and_then(|sz| {
+        if source_duration.0 <= 0 || sz == 0 {
+            None
+        } else {
+            let ratio = (kept_duration.0 as f64 / source_duration.0 as f64).clamp(0.0, 4.0);
+            Some(((sz as f64) * ratio).round().max(1024.0) as u64)
+        }
+    });
+    match preset {
+        ExportPreset::LosslessCopy => lossless_est,
+        ExportPreset::Discord10MB => {
+            let target = 9_500_000u64;
+            let v_kbps = compute_target_video_bitrate_kbps(target, kept_duration, 96) as f64;
+            let est = (((v_kbps + 96.0) * 1000.0 / 8.0) * kept_secs).round() as u64;
+            Some(est.min(target))
+        }
+        ExportPreset::AnimatedGif => Some((kept_secs * 480_000.0).round().max(4096.0) as u64),
+        ExportPreset::AnimatedWebp => Some((kept_secs * 220_000.0).round().max(2048.0) as u64),
+        ExportPreset::HevcArchive => {
+            let est = lossless_est
+                .map(|b| ((b as f64) * 0.55).round() as u64)
+                .unwrap_or_else(|| (kept_secs * 320_000.0).round() as u64);
+            Some(est.max(4096))
+        }
+        ExportPreset::Shorts9x16 => Some((kept_secs * 620_000.0).round().max(8192.0) as u64),
+    }
+}
+
+/// Formats a byte count cleanly for human UI display (`820 KB`, `9.4 MB`, `1.25 GB`).
+pub fn format_bytes_human(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,5 +213,43 @@ mod tests {
         );
         assert_eq!(ExportPreset::AnimatedGif.fixed_extension(), Some("gif"));
         assert_eq!(ExportPreset::LosslessCopy.fixed_extension(), None);
+    }
+
+    #[test]
+    fn test_estimate_export_bytes_and_human_formatting() {
+        // 50% kept of a 20 MB source -> ~10 MB lossless, ~5.5 MB HEVC, <= 9.5 MB Discord.
+        let src_dur = TimestampUs::from_millis(20_000);
+        let kept = TimestampUs::from_millis(10_000);
+        let lossless = estimate_export_bytes(
+            Some(20 * 1024 * 1024),
+            src_dur,
+            kept,
+            ExportPreset::LosslessCopy,
+        )
+        .unwrap();
+        assert_eq!(lossless, 10 * 1024 * 1024);
+
+        let hevc = estimate_export_bytes(
+            Some(20 * 1024 * 1024),
+            src_dur,
+            kept,
+            ExportPreset::HevcArchive,
+        )
+        .unwrap();
+        assert!(hevc < lossless);
+
+        let discord = estimate_export_bytes(
+            Some(50 * 1024 * 1024),
+            src_dur,
+            kept,
+            ExportPreset::Discord10MB,
+        )
+        .unwrap();
+        assert!(discord <= 9_500_000);
+
+        assert_eq!(format_bytes_human(512), "512 B");
+        assert_eq!(format_bytes_human(512 * 1024), "512 KB");
+        assert_eq!(format_bytes_human(10 * 1024 * 1024), "10.0 MB");
+        assert_eq!(format_bytes_human(2 * 1024 * 1024 * 1024), "2.00 GB");
     }
 }

@@ -87,6 +87,7 @@ async fn test_embedded_subtitle_extract_soft_mux_sidecar_and_burn_in() {
             export_preset: Default::default(),
             metadata: Default::default(),
             chapters: Vec::new(),
+            ..ExportRequest::default()
         },
         tx,
         cancel_rx,
@@ -129,6 +130,7 @@ async fn test_embedded_subtitle_extract_soft_mux_sidecar_and_burn_in() {
             export_preset: Default::default(),
             metadata: Default::default(),
             chapters: Vec::new(),
+            ..ExportRequest::default()
         },
         tx2,
         cancel_rx2,
@@ -158,6 +160,7 @@ async fn test_embedded_subtitle_extract_soft_mux_sidecar_and_burn_in() {
             export_preset: Default::default(),
             metadata: Default::default(),
             chapters: Vec::new(),
+            ..ExportRequest::default()
         },
         tx3,
         cancel_rx3,

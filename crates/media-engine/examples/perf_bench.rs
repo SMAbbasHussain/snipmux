@@ -106,6 +106,7 @@ async fn main() {
             export_preset: Default::default(),
             metadata: Default::default(),
             chapters: Vec::new(),
+            ..ExportRequest::default()
         },
         tx,
         crx,
@@ -137,6 +138,7 @@ async fn main() {
             export_preset: Default::default(),
             metadata: Default::default(),
             chapters: Vec::new(),
+            ..ExportRequest::default()
         },
         tx,
         crx,
@@ -185,6 +187,7 @@ async fn main() {
             export_preset: Default::default(),
             metadata: Default::default(),
             chapters: Vec::new(),
+            ..ExportRequest::default()
         },
         tx,
         crx,

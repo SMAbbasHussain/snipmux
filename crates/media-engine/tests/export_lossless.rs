@@ -89,6 +89,7 @@ async fn test_lossless_single_cut_zero_reencode() {
         export_preset: Default::default(),
         metadata: Default::default(),
         chapters: Vec::new(),
+        ..ExportRequest::default()
     };
 
     let exported = run_lossless_export(&tools, req, tx, cancel_rx)
@@ -181,6 +182,7 @@ async fn test_lossless_multi_segment_merge_with_tricky_filename() {
         export_preset: Default::default(),
         metadata: Default::default(),
         chapters: Vec::new(),
+        ..ExportRequest::default()
     };
 
     let exported = run_lossless_export(&tools, req, tx, cancel_rx)
@@ -285,6 +287,7 @@ async fn test_shifted_start_time_cut_alignment() {
         export_preset: Default::default(),
         metadata: Default::default(),
         chapters: Vec::new(),
+        ..ExportRequest::default()
     };
 
     run_lossless_export(&tools, req, tx, cancel_rx)
@@ -389,6 +392,7 @@ async fn test_smart_cut_mid_gop_frame_accurate_and_decodable() {
         export_preset: Default::default(),
         metadata: Default::default(),
         chapters: Vec::new(),
+        ..ExportRequest::default()
     };
 
     run_lossless_export(&tools, req, tx, cancel_rx)
@@ -481,6 +485,7 @@ async fn test_export_rejects_same_input_output_and_handles_relative_merge_path()
             export_preset: Default::default(),
             metadata: Default::default(),
             chapters: Vec::new(),
+            ..ExportRequest::default()
         },
         tx,
         crx,
@@ -515,6 +520,7 @@ async fn test_export_rejects_same_input_output_and_handles_relative_merge_path()
             export_preset: Default::default(),
             metadata: Default::default(),
             chapters: Vec::new(),
+            ..ExportRequest::default()
         },
         tx2,
         crx2,
@@ -652,6 +658,7 @@ async fn test_lossless_rotation_metadata_and_chapters_export() {
             rotation: media_core::Rotation::Deg90,
         },
         chapters,
+        ..ExportRequest::default()
     };
     run_lossless_export(&tools, req, tx, cancel_rx)
         .await
@@ -746,6 +753,7 @@ async fn test_export_presets_gif_discord_and_shorts_9x16_with_karaoke() {
             export_preset: media_core::ExportPreset::AnimatedGif,
             metadata: media_core::ContainerMetadata::default(),
             chapters: Vec::new(),
+            ..ExportRequest::default()
         },
         tx,
         crx,
@@ -775,6 +783,7 @@ async fn test_export_presets_gif_discord_and_shorts_9x16_with_karaoke() {
             export_preset: media_core::ExportPreset::Discord10MB,
             metadata: media_core::ContainerMetadata::default(),
             chapters: Vec::new(),
+            ..ExportRequest::default()
         },
         tx2,
         crx2,
@@ -811,6 +820,7 @@ async fn test_export_presets_gif_discord_and_shorts_9x16_with_karaoke() {
             export_preset: media_core::ExportPreset::Shorts9x16,
             metadata: media_core::ContainerMetadata::default(),
             chapters: Vec::new(),
+            ..ExportRequest::default()
         },
         tx3,
         crx3,
@@ -821,6 +831,115 @@ async fn test_export_presets_gif_discord_and_shorts_9x16_with_karaoke() {
     let v = shorts_info.primary_video_track().unwrap();
     assert_eq!(v.width, Some(1080));
     assert_eq!(v.height, Some(1920));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_reordered_nonlinear_merge_and_custom_filename_template() {
+    let tools = ToolPaths::discover(None).expect("ffmpeg/ffprobe must be installed");
+    let dir = std::env::temp_dir().join("snipmux_reorder_template_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let input = dir.join("source.mp4");
+    let st = Command::new(&tools.ffmpeg)
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=25:duration=6",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=6",
+            "-c:v",
+            "libx264",
+            "-g",
+            "25",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            input.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    let info = probe_media(&tools, &input).await.unwrap();
+    let mut cuts = CutList::new(info.duration);
+    let seg2 = cuts.split_at(TimestampUs::from_millis(2_000)).unwrap();
+    let seg3 = cuts.split_at(TimestampUs::from_millis(4_000)).unwrap();
+    cuts.rename_segment(1, "Intro").unwrap();
+    cuts.rename_segment(seg3, "Finale").unwrap();
+    // Disable middle [2s..4s] and move Finale [4s..6s] ABOVE Intro [0s..2s] for non-linear assembly!
+    cuts.toggle_segment(seg2).unwrap();
+    assert!(cuts.move_segment_up(seg3));
+    assert!(cuts.move_segment_up(seg3));
+
+    let eff = cuts.effective_cut_ranges(&info.keyframes, SnapMode::PreviousKeyframe);
+    assert_eq!(eff.len(), 2);
+    assert_eq!(eff[0].label, "Finale");
+    assert_eq!(eff[1].label, "Intro");
+
+    // 1. Non-linear merge stitches Finale + Intro cleanly (~4s total).
+    let merged_out = dir.join("nonlinear_merged.mp4");
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let (_c, crx) = watch::channel(false);
+    run_lossless_export(
+        &tools,
+        ExportRequest {
+            input: input.clone(),
+            output: merged_out.clone(),
+            segments: eff.clone(),
+            smart_cut_hints: SmartCutCodecHints::from_media_info(&info),
+            selected_streams: info.default_selected_streams(),
+            mode: ExportMode::Merge,
+            ..ExportRequest::default()
+        },
+        tx,
+        crx,
+    )
+    .await
+    .unwrap();
+    let merged_info = probe_with_ffprobe(&tools, &merged_out).await.unwrap();
+    assert!(
+        (merged_info.duration.as_secs_f64() - 4.0).abs() < 0.45,
+        "expected ~4s non-linear merged clip, got {:.2}s",
+        merged_info.duration.as_secs_f64()
+    );
+
+    // 2. Separate export respects custom filename template tokens `{num}-{label}_{start}-{end}`!
+    let sep_template_path = dir.join("highlight.mp4");
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    let (_c2, crx2) = watch::channel(false);
+    let sep_outs = run_lossless_export(
+        &tools,
+        ExportRequest {
+            input,
+            output: sep_template_path,
+            segments: eff,
+            smart_cut_hints: SmartCutCodecHints::from_media_info(&info),
+            selected_streams: info.default_selected_streams(),
+            mode: ExportMode::Separate,
+            filename_template: "{num}-{label}_{start}_to_{end}".to_string(),
+            ..ExportRequest::default()
+        },
+        tx2,
+        crx2,
+    )
+    .await
+    .unwrap();
+    assert_eq!(sep_outs.len(), 2);
+    let n1 = sep_outs[0].file_name().unwrap().to_str().unwrap();
+    let n2 = sep_outs[1].file_name().unwrap().to_str().unwrap();
+    assert_eq!(n1, "01-Finale_00m04s_to_00m06s.mp4");
+    assert_eq!(n2, "02-Intro_00m00s_to_00m02s.mp4");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

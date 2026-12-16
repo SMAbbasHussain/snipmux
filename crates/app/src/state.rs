@@ -18,8 +18,8 @@ use media_core::{
     CutMode, ExportPreset, JoinItem, MAX_RECENT_FILES, MediaInfo, PeakPyramid, PreviewCutsAction,
     ProbeSource, ProjectFile, SilenceConfig, SnapMode, SubtitleFormat, SubtitleIssue,
     SubtitleLintConfig, SubtitleTrack, TimeRange, TimestampUs, TrackKind, add_chapter_marker,
-    chapters_from_segments, default_autosave_path, detect_silences_from_pyramid, export_cut_list,
-    non_silent_ranges, strip_markup_tags,
+    chapters_from_segments, default_autosave_path, detect_silences_from_pyramid,
+    estimate_export_bytes, export_cut_list, non_silent_ranges, strip_markup_tags,
 };
 use media_engine::{
     AudioPlayer, ExportMode, ExportProgress, ExportRequest, HwAccelMode, MasterClock,
@@ -56,6 +56,7 @@ pub struct ExportSnapshot {
     pub export_mode: ExportMode,
     pub export_preset: ExportPreset,
     pub export_container: String,
+    pub filename_template: String,
     pub subtitle_export: SubtitleExportMode,
     pub caption_style: CaptionStylePreset,
     pub metadata: ContainerMetadata,
@@ -1643,6 +1644,22 @@ impl AppState {
                     SegmentAction::SetSilenceDb(db) => {
                         self.silence_cfg.threshold_db = db;
                     }
+                    SegmentAction::MoveUp(id) => {
+                        if let Some(ref mut sess) = self.session
+                            && sess.cut_list.move_segment_up(id)
+                        {
+                            sess.invalidate_timeline_cache();
+                            self.status_message = Some("Moved clip earlier in export order".into());
+                        }
+                    }
+                    SegmentAction::MoveDown(id) => {
+                        if let Some(ref mut sess) = self.session
+                            && sess.cut_list.move_segment_down(id)
+                        {
+                            sess.invalidate_timeline_cache();
+                            self.status_message = Some("Moved clip later in export order".into());
+                        }
+                    }
                     SegmentAction::StartRename(id) => {
                         if let Some(ref sess) = self.session
                             && let Some(seg) = sess.cut_list.segments().iter().find(|s| s.id == id)
@@ -2163,6 +2180,11 @@ impl AppState {
                     self.persist_prefs();
                     Task::none()
                 }
+                ExportModalAction::SetFilenameTemplate(tpl) => {
+                    self.filename_template = tpl;
+                    self.persist_prefs();
+                    Task::none()
+                }
                 ExportModalAction::SetSubtitleExport(sub_mode) => {
                     self.subtitle_export = sub_mode;
                     Task::none()
@@ -2228,6 +2250,7 @@ impl AppState {
                         export_mode: self.export_mode,
                         export_preset: self.export_preset,
                         export_container: effective_ext,
+                        filename_template: self.filename_template.clone(),
                         subtitle_export: self.subtitle_export,
                         caption_style: self.caption_style,
                         metadata: self.export_metadata.clone(),
@@ -2337,6 +2360,7 @@ impl AppState {
                     } else {
                         Vec::new()
                     },
+                    filename_template: snapshot.filename_template,
                 };
 
                 Task::perform(
@@ -4070,6 +4094,19 @@ impl AppState {
                 0
             };
             let has_subtitles = sess.subtitles.as_ref().is_some_and(|t| !t.is_empty());
+            let kept_us: i64 = eff.iter().map(|s| s.effective_duration().0).sum();
+            let estimated_bytes = estimate_export_bytes(
+                (sess.info.file_size_bytes > 0).then_some(sess.info.file_size_bytes),
+                sess.info.duration,
+                TimestampUs(kept_us),
+                self.export_preset,
+            );
+            let source_stem = sess
+                .info
+                .path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("clip");
             let modal = export_modal::view(
                 &eff,
                 self.cut_mode,
@@ -4079,6 +4116,9 @@ impl AppState {
                 self.export_mode,
                 self.export_preset,
                 &self.export_container,
+                source_stem,
+                &self.filename_template,
+                estimated_bytes,
                 has_subtitles,
                 self.subtitle_export,
                 self.caption_style,
@@ -6108,5 +6148,21 @@ mod tests {
         // Clear Recent Files empties the MRU list.
         let _ = app.update(Message::MenuExec(MenuCommand::ClearRecent));
         assert!(app.recent_files.is_empty());
+
+        // Non-linear clip reordering via MoveUp / MoveDown + named Undo label.
+        let _ = app.update(Message::Seek(TimestampUs::from_millis(4_000)));
+        let _ = app.update(Message::Segment(SegmentAction::SplitAtPlayhead));
+        let seg2 = app.session.as_ref().unwrap().cut_list.segments()[1].id;
+        let _ = app.update(Message::Segment(SegmentAction::MoveUp(seg2)));
+        assert_eq!(
+            app.session.as_ref().unwrap().cut_list.segments()[0].id,
+            seg2
+        );
+        assert_eq!(app.undo_redo_labels().0, Some("Reorder Clip"));
+        let _ = app.update(Message::Undo);
+        assert_eq!(
+            app.session.as_ref().unwrap().cut_list.segments()[1].id,
+            seg2
+        );
     }
 }

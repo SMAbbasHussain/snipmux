@@ -2,9 +2,10 @@ use crate::MediaEngineError;
 use crate::discovery::{ToolPaths, configure_command};
 use crate::subtitles::{SubtitleExportMode, apply_subtitle_to_clip_with_video_flag, replace_file};
 use media_core::{
-    CaptionStylePreset, Chapter, ContainerMetadata, EffectiveSegment, ExportPreset, MediaInfo,
-    Rotation, SmartCutPlan, SubtitleTrack, TimeRange, TimestampUs, TrackKind,
-    compute_target_video_bitrate_kbps, remap_chapters_for_merged_ranges, serialize_ffmetadata,
+    CaptionStylePreset, Chapter, ContainerMetadata, DEFAULT_FILENAME_TEMPLATE, EffectiveSegment,
+    ExportPreset, MediaInfo, Rotation, SmartCutPlan, SubtitleTrack, TimeRange, TimestampUs,
+    TrackKind, compute_target_video_bitrate_kbps, format_segment_filename,
+    remap_chapters_for_merged_ranges, serialize_ffmetadata,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -264,6 +265,29 @@ pub struct ExportRequest {
     pub metadata: ContainerMetadata,
     /// Optional chapter markers (in source timeline coordinates; remapped for merged exports).
     pub chapters: Vec<Chapter>,
+    /// Custom naming template for `ExportMode::Separate` (`{name}`, `{num}`, `{label}`, `{start}`, `{end}`).
+    pub filename_template: String,
+}
+
+impl Default for ExportRequest {
+    fn default() -> Self {
+        Self {
+            input: PathBuf::new(),
+            output: PathBuf::new(),
+            segments: Vec::new(),
+            smart_cut_plans: None,
+            smart_cut_hints: SmartCutCodecHints::default(),
+            selected_streams: Vec::new(),
+            mode: ExportMode::Merge,
+            subtitles: None,
+            subtitle_export: SubtitleExportMode::None,
+            caption_style: CaptionStylePreset::default(),
+            export_preset: ExportPreset::default(),
+            metadata: ContainerMetadata::default(),
+            chapters: Vec::new(),
+            filename_template: DEFAULT_FILENAME_TEMPLATE.to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -570,8 +594,25 @@ pub async fn run_lossless_export(
                 if produced_clips.len() == 1 {
                     req.output.clone()
                 } else {
-                    let label = req.segments.get(i).map(|s| s.label.as_str()).unwrap_or("");
-                    build_segment_output_path(&req.output, i + 1, label)
+                    let label = req
+                        .smart_cut_plans
+                        .as_ref()
+                        .and_then(|p| p.get(i))
+                        .map(|p| p.label.as_str())
+                        .or_else(|| req.segments.get(i).map(|s| s.label.as_str()))
+                        .unwrap_or("");
+                    let (start, end) = cut_ranges
+                        .get(i)
+                        .map(|r| (r.start, r.end))
+                        .unwrap_or((TimestampUs::ZERO, TimestampUs::ZERO));
+                    build_segment_output_path(
+                        &req.output,
+                        &req.filename_template,
+                        i + 1,
+                        label,
+                        start,
+                        end,
+                    )
                 }
             } else {
                 clip_path.clone()
@@ -1022,7 +1063,14 @@ async fn run_stream_copy_export(
         ExportMode::Separate => {
             let mut seg_paths = Vec::with_capacity(total_segments);
             for (idx, seg) in req.segments.iter().enumerate() {
-                let seg_path = build_segment_output_path(&req.output, idx + 1, &seg.label);
+                let seg_path = build_segment_output_path(
+                    &req.output,
+                    &req.filename_template,
+                    idx + 1,
+                    &seg.label,
+                    seg.effective_start,
+                    seg.effective_end,
+                );
                 if paths_refer_to_same_file(&req.input, &seg_path) {
                     return Err(MediaEngineError::InvalidExport(
                         "segment output path would overwrite source input file".into(),
@@ -1244,7 +1292,15 @@ async fn run_smart_cut_export(
         let seg_dest = if total == 1 {
             req.output.clone()
         } else if req.mode == ExportMode::Separate {
-            let p = build_segment_output_path(&req.output, idx + 1, &plan.label);
+            let (start, end) = plan.bounds();
+            let p = build_segment_output_path(
+                &req.output,
+                &req.filename_template,
+                idx + 1,
+                &plan.label,
+                start,
+                end,
+            );
             if paths_refer_to_same_file(&req.input, &p) {
                 return Err(MediaEngineError::InvalidExport(
                     "segment output path would overwrite source input file".into(),
@@ -1865,42 +1921,23 @@ fn is_mp4_family(path: &Path) -> bool {
         .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "mp4" | "mov" | "m4v"))
 }
 
-fn build_segment_output_path(template: &Path, number: usize, label: &str) -> PathBuf {
-    let parent = template.parent().unwrap_or_else(|| Path::new("."));
-    let stem = template
+fn build_segment_output_path(
+    template_path: &Path,
+    filename_template: &str,
+    number: usize,
+    label: &str,
+    start: TimestampUs,
+    end: TimestampUs,
+) -> PathBuf {
+    let parent = template_path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = template_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("clip");
-    let ext = template
+    let ext = template_path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("mkv");
-    let mut clean_label = String::new();
-    let mut prev_underscore = false;
-    for ch in label.trim().chars() {
-        let mapped = if ch.is_alphanumeric() || ch == '-' || ch == '_' {
-            ch
-        } else {
-            '_'
-        };
-        if mapped == '_' {
-            if !prev_underscore && !clean_label.is_empty() {
-                clean_label.push('_');
-            }
-            prev_underscore = true;
-        } else {
-            clean_label.push(mapped);
-            prev_underscore = false;
-        }
-        if clean_label.chars().count() >= 64 {
-            break;
-        }
-    }
-    let trimmed_label = clean_label.trim_matches('_');
-    let suffix = if trimmed_label.is_empty() {
-        format!("seg{number:02}")
-    } else {
-        format!("seg{number:02}_{trimmed_label}")
-    };
-    parent.join(format!("{stem}_{suffix}.{ext}"))
+    let filename = format_segment_filename(filename_template, stem, number, label, start, end, ext);
+    parent.join(filename)
 }

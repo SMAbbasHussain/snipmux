@@ -10,6 +10,8 @@ pub enum SegmentAction {
     Select(u64),
     Toggle(u64),
     Delete(u64),
+    MoveUp(u64),
+    MoveDown(u64),
     SplitAtPlayhead,
     AddAtPlayhead,
     InvertAll,
@@ -208,7 +210,10 @@ pub fn view<'a, Message: Clone + 'a>(
     .align_y(Alignment::Center);
 
     let mut list = column![].spacing(6);
-    for seg in cut_list.segments() {
+    let total_segs = cut_list.segments().len();
+    for (idx, seg) in cut_list.segments().iter().enumerate() {
+        let can_move_up = total_segs > 1 && idx > 0;
+        let can_move_down = total_segs > 1 && idx + 1 < total_segs;
         let is_active = Some(seg.id) == active_id;
         let eff = effective.iter().find(|e| e.source_id == seg.id);
         let warn_keyframe = seg.enabled
@@ -320,7 +325,7 @@ pub fn view<'a, Message: Clone + 'a>(
                 None,
             );
 
-            row![
+            let mut row_items = row![
                 hint::tip_left(
                     checkbox(seg.enabled)
                         .on_toggle(move |_| on_action(SegmentAction::Toggle(id)))
@@ -331,12 +336,47 @@ pub fn view<'a, Message: Clone + 'a>(
                     None,
                 ),
                 title_btn,
-                rename_btn,
-                del_btn,
             ]
-            .spacing(4)
-            .align_y(Alignment::Center)
-            .into()
+            .spacing(2)
+            .align_y(Alignment::Center);
+
+            if total_segs > 1 {
+                row_items = row_items
+                    .push(hint::tip_left(
+                        button(text("↑").size(11).font(theme::FONT_MONO_SEMIBOLD).color(
+                            if can_move_up {
+                                theme::TEXT_SECONDARY
+                            } else {
+                                theme::TEXT_DISABLED
+                            },
+                        ))
+                        .padding([2, 4])
+                        .style(theme::ghost_button)
+                        .on_press_maybe(can_move_up.then(|| on_action(SegmentAction::MoveUp(id)))),
+                        "Move Clip Earlier",
+                        "Reorder this clip earlier in the merged export sequence (non-linear assembly).",
+                        None,
+                    ))
+                    .push(hint::tip_left(
+                        button(text("↓").size(11).font(theme::FONT_MONO_SEMIBOLD).color(
+                            if can_move_down {
+                                theme::TEXT_SECONDARY
+                            } else {
+                                theme::TEXT_DISABLED
+                            },
+                        ))
+                        .padding([2, 4])
+                        .style(theme::ghost_button)
+                        .on_press_maybe(
+                            can_move_down.then(|| on_action(SegmentAction::MoveDown(id))),
+                        ),
+                        "Move Clip Later",
+                        "Reorder this clip later in the merged export sequence (non-linear assembly).",
+                        None,
+                    ));
+            }
+
+            row_items.push(rename_btn).push(del_btn).into()
         };
 
         // Clean borderless clickable timecode footer (proper en-dash, right-aligned duration).

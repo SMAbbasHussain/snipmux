@@ -29,6 +29,7 @@ COMMANDS:
           --subtitles none|srt|vtt|soft|burn     Subtitle export mode (default: none)
           --caption-style broadcast|shorts|karaoke|mono
                                                  Caption style for burn-in (default: broadcast)
+          --template <pattern>                   Separate-clip filename pattern (default: {name}_seg{num}_{label})
 
     join <file1> <file2> [...] -o <output> [--reencode]
         Concatenate multiple media files losslessly (or normalize & re-encode with --reencode).
@@ -125,6 +126,7 @@ async fn cmd_render(args: &[String]) -> Result<(), String> {
     let mut preset = ExportPreset::LosslessCopy;
     let mut sub_mode = SubtitleExportMode::None;
     let mut caption_style = CaptionStylePreset::BroadcastClean;
+    let mut filename_template = media_core::DEFAULT_FILENAME_TEMPLATE.to_string();
 
     let mut i = 0;
     while i < args.len() {
@@ -184,6 +186,11 @@ async fn cmd_render(args: &[String]) -> Result<(), String> {
                         ));
                     }
                 };
+            }
+            "--template" => {
+                i += 1;
+                let val = args.get(i).ok_or("missing value after --template")?;
+                filename_template = val.clone();
             }
             s if s.starts_with('-') => return Err(format!("unknown flag `{s}`")),
             s => {
@@ -252,6 +259,7 @@ async fn cmd_render(args: &[String]) -> Result<(), String> {
         export_preset: preset,
         metadata: project.metadata,
         chapters: project.chapters,
+        filename_template,
     };
 
     let outputs = run_lossless_export(&tools, req, tx, cancel_rx)

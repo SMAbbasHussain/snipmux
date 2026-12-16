@@ -8,7 +8,7 @@ use iced::widget::{
 use iced::{Alignment, Element, Font, Length};
 use media_core::{
     CaptionStylePreset, ContainerMetadata, CutMode, EffectiveSegment, ExportPreset, Rotation,
-    SubtitleFormat, TimestampUs,
+    SubtitleFormat, TimestampUs, format_bytes_human, format_segment_filename,
 };
 use media_engine::{ExportMode, ExportProgress, SubtitleExportMode};
 use std::path::PathBuf;
@@ -20,6 +20,7 @@ pub enum ExportModalAction {
     SetMode(ExportMode),
     SetPreset(ExportPreset),
     SetContainer(String),
+    SetFilenameTemplate(String),
     SetSubtitleExport(SubtitleExportMode),
     SetCaptionStyle(CaptionStylePreset),
     SetRotation(Rotation),
@@ -50,6 +51,9 @@ pub fn view<'a, Message: Clone + 'a>(
     mode: ExportMode,
     export_preset: ExportPreset,
     container_ext: &str,
+    source_stem: &str,
+    filename_template: &'a str,
+    estimated_bytes: Option<u64>,
     has_subtitles: bool,
     subtitle_mode: SubtitleExportMode,
     caption_style: CaptionStylePreset,
@@ -124,8 +128,11 @@ pub fn view<'a, Message: Clone + 'a>(
     .spacing(10)
     .align_y(Alignment::Center);
 
+    let size_suffix = estimated_bytes
+        .map(|b| format!(" · ~{} est.", format_bytes_human(b)))
+        .unwrap_or_default();
     let summary = text(format!(
-        "{} segment(s) · {} total · {} stream(s) mapped",
+        "{} segment(s) · {} total · {} stream(s) mapped{size_suffix}",
         segments.len(),
         TimestampUs(total_us).format_hms_ms(),
         stream_count
@@ -245,6 +252,43 @@ pub fn view<'a, Message: Clone + 'a>(
         .style(theme::segmented_track);
 
     body = body.push(setting_row("Output mode", mode_control.into()));
+
+    if mode == ExportMode::Separate {
+        let preview_ext = export_preset.fixed_extension().unwrap_or(container_ext);
+        let (first_label, first_start, first_end) = segments
+            .first()
+            .map(|s| (s.label.as_str(), s.effective_start, s.effective_end))
+            .unwrap_or(("Intro", TimestampUs::ZERO, TimestampUs::from_millis(5_000)));
+        let preview_name = format_segment_filename(
+            filename_template,
+            source_stem,
+            1,
+            first_label,
+            first_start,
+            first_end,
+            preview_ext,
+        );
+        let tpl_col =
+            column![
+            text_input("{name}_seg{num}_{label}", filename_template)
+                .size(11.5)
+                .padding([5, 8])
+                .width(Length::Fill)
+                .style(theme::studio_text_input)
+                .on_input_maybe((!is_running).then_some(move |s| {
+                    on_action(ExportModalAction::SetFilenameTemplate(s))
+                })),
+            text(format!(
+                "Tokens: {{name}} {{num}} {{label}} {{start}} {{end}}  ·  Preview: {preview_name}"
+            ))
+            .size(10)
+            .font(Font::MONOSPACE)
+            .color(theme::TEXT_MUTED),
+        ]
+            .spacing(4)
+            .width(Length::Fill);
+        body = body.push(setting_row("Filename", tpl_col.into()));
+    }
 
     if has_video_stream {
         let mut preset_btns = row![].spacing(2);
