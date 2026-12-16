@@ -48,6 +48,37 @@ impl PeakBucket {
     }
 }
 
+/// Streaming loudness and peak telemetry computed during waveform PCM ingestion
+/// with zero extra FFmpeg passes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PeakStats {
+    /// Sample peak level in dBFS (`-96.0` for digital silence, `0.0` for full scale).
+    pub peak_dbfs: f32,
+    /// Estimated integrated loudness in LUFS (ITU-R BS.1770 mono RMS offset `-0.691`).
+    pub integrated_lufs: f32,
+    /// Number of samples hitting digital full scale (`|x| >= 0.999`).
+    pub clipped_samples: u64,
+    /// Total PCM samples analyzed so far.
+    pub sample_count: u64,
+}
+
+impl PeakStats {
+    pub const SILENT: Self = Self {
+        peak_dbfs: -96.0,
+        integrated_lufs: -96.0,
+        clipped_samples: 0,
+        sample_count: 0,
+    };
+
+    pub fn is_clipping(self) -> bool {
+        self.clipped_samples > 0 || self.peak_dbfs >= -0.3
+    }
+
+    pub fn is_silent(self) -> bool {
+        self.sample_count == 0 || self.peak_dbfs <= -95.5
+    }
+}
+
 /// 4-level min/max mipmap audio peak pyramid supporting progressive background ingestion
 /// and O(columns) viewport queries across arbitrary zoom levels.
 #[derive(Debug, Clone)]
@@ -56,6 +87,9 @@ pub struct PeakPyramid {
     expected_duration: TimestampUs,
     levels: [Vec<PeakBucket>; NUM_LEVELS],
     total_samples_ingested: u64,
+    sum_sq: f64,
+    max_abs: f32,
+    clipped_samples: u64,
     partial_count: usize,
     partial_min: f32,
     partial_max: f32,
@@ -74,6 +108,9 @@ impl PeakPyramid {
             expected_duration: TimestampUs(expected_duration.0.max(0)),
             levels: Default::default(),
             total_samples_ingested: 0,
+            sum_sq: 0.0,
+            max_abs: 0.0,
+            clipped_samples: 0,
             partial_count: 0,
             partial_min: 0.0,
             partial_max: 0.0,
@@ -100,6 +137,29 @@ impl PeakPyramid {
     pub fn decoded_duration(&self) -> TimestampUs {
         let us = (self.total_samples_ingested as u128 * 1_000_000) / self.sample_rate as u128;
         TimestampUs(us.min(i64::MAX as u128) as i64)
+    }
+
+    pub fn loudness_stats(&self) -> PeakStats {
+        if self.total_samples_ingested == 0 {
+            return PeakStats::SILENT;
+        }
+        let peak_dbfs = if self.max_abs <= 1e-5 {
+            -96.0
+        } else {
+            (20.0 * self.max_abs.log10()).clamp(-96.0, 0.0)
+        };
+        let mean_sq = self.sum_sq / self.total_samples_ingested as f64;
+        let integrated_lufs = if mean_sq <= 1e-10 {
+            -96.0
+        } else {
+            (-0.691 + 10.0 * mean_sq.log10()).clamp(-96.0, 0.0) as f32
+        };
+        PeakStats {
+            peak_dbfs,
+            integrated_lufs,
+            clipped_samples: self.clipped_samples,
+            sample_count: self.total_samples_ingested,
+        }
     }
 
     pub fn progress_fraction(&self) -> f32 {
@@ -133,6 +193,14 @@ impl PeakPyramid {
             } else {
                 0.0
             };
+            let abs = s.abs();
+            self.sum_sq += (s as f64) * (s as f64);
+            if abs > self.max_abs {
+                self.max_abs = abs;
+            }
+            if abs >= 0.999 {
+                self.clipped_samples = self.clipped_samples.saturating_add(1);
+            }
             if self.partial_count == 0 {
                 self.partial_min = s;
                 self.partial_max = s;
@@ -310,5 +378,44 @@ mod tests {
         // Feed 2 seconds (halfway).
         pyr.push_pcm_chunk(&vec![0.0f32; 16_000]);
         assert!((pyr.progress_fraction() - 0.5).abs() < 0.02);
+        let stats = pyr.loudness_stats();
+        assert!(stats.is_silent());
+        assert!(!stats.is_clipping());
+    }
+
+    #[test]
+    fn test_loudness_stats_sine_wave_and_clipping() {
+        let mut pyr = PeakPyramid::new(TimestampUs::from_micros(2_000_000));
+        // 1 second of -6 dBFS (amplitude ~0.5012) 440 Hz sine at 8 kHz.
+        let amp = 0.5012_f32;
+        let samples: Vec<f32> = (0..8_000)
+            .map(|i| amp * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 8_000.0).sin())
+            .collect();
+        pyr.push_pcm_chunk(&samples);
+        pyr.finish();
+
+        let stats = pyr.loudness_stats();
+        assert!(!stats.is_silent());
+        assert!(!stats.is_clipping());
+        assert!(
+            (stats.peak_dbfs - (-6.0)).abs() < 0.15,
+            "expected ~-6 dBFS peak, got {}",
+            stats.peak_dbfs
+        );
+        // Sine RMS is -3.01 dB below peak, minus 0.691 ITU-R offset => ~-9.7 LUFS.
+        assert!(
+            (stats.integrated_lufs - (-9.7)).abs() < 0.3,
+            "expected ~-9.7 LUFS, got {}",
+            stats.integrated_lufs
+        );
+
+        // Now verify full-scale clipping detection.
+        let mut clip_pyr = PeakPyramid::new(TimestampUs::from_micros(1_000_000));
+        clip_pyr.push_pcm_chunk(&[0.2, 1.0, -1.0, 0.5]);
+        clip_pyr.finish();
+        let clip_stats = clip_pyr.loudness_stats();
+        assert!(clip_stats.is_clipping());
+        assert_eq!(clip_stats.clipped_samples, 2);
+        assert!(clip_stats.peak_dbfs > -0.1);
     }
 }

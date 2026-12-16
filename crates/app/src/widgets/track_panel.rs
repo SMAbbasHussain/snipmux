@@ -1,14 +1,22 @@
 use crate::theme;
 use crate::widgets::hint;
-use iced::widget::{checkbox, column, container, row, rule, scrollable, text};
+use iced::widget::{button, checkbox, column, container, row, rule, scrollable, text};
 use iced::{Alignment, Element, Font, Length};
-use media_core::{TrackInfo, TrackKind};
+use media_core::{PeakStats, TrackInfo, TrackKind};
 use std::collections::BTreeSet;
+
+#[derive(Debug, Clone)]
+pub enum StreamAction {
+    ToggleExport(usize),
+    SetPreviewAudio(usize),
+}
 
 pub fn view<'a, Message: Clone + 'a>(
     tracks: &'a [TrackInfo],
     selected: &'a BTreeSet<usize>,
-    on_toggle: impl Fn(usize) -> Message + Copy + 'a,
+    active_audio_stream: Option<usize>,
+    loudness: Option<PeakStats>,
+    on_action: impl Fn(StreamAction) -> Message + Copy + 'a,
 ) -> Element<'a, Message> {
     let header = row![
         text("STREAMS")
@@ -24,6 +32,51 @@ pub fn view<'a, Message: Clone + 'a>(
     .align_y(Alignment::Center);
 
     let mut body = column![header, rule::horizontal(1).style(theme::hairline_rule)].spacing(8);
+
+    if let Some(stats) = loudness {
+        let summary_text = if stats.sample_count == 0 {
+            "Analyzing active audio loudness…".to_string()
+        } else if stats.is_silent() {
+            "Silent track · -96.0 LUFS".to_string()
+        } else {
+            format!(
+                "Integrated {:.1} LUFS · Peak {:.1} dBFS",
+                stats.integrated_lufs, stats.peak_dbfs
+            )
+        };
+        let mut meter_row = row![
+            text(summary_text)
+                .size(10.5)
+                .font(theme::FONT_MONO_MEDIUM)
+                .color(if stats.is_clipping() {
+                    theme::ACCENT_AMBER
+                } else {
+                    theme::TEXT_SECONDARY
+                }),
+            container(text("")).width(Length::Fill),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        if stats.is_clipping() {
+            meter_row = meter_row.push(
+                container(text("CLIP").size(9.0).font(theme::FONT_MONO_SEMIBOLD))
+                    .padding([1, 5])
+                    .style(theme::micro_badge(theme::ACCENT_AMBER)),
+            );
+        }
+
+        body = body.push(hint::tip_left(
+            container(meter_row)
+                .padding([6, 9])
+                .width(Length::Fill)
+                .style(theme::flat_row_card(false, false)),
+            "Audio Loudness Telemetry",
+            "Live integrated LUFS and sample peak dBFS computed from the active monitored audio track. CLIP warns when samples hit 0 dBFS.",
+            None,
+        ));
+    }
+
     if selected.is_empty() {
         body = body.push(
             container(
@@ -37,9 +90,12 @@ pub fn view<'a, Message: Clone + 'a>(
         );
     }
 
+    let audio_track_count = tracks.iter().filter(|t| t.kind == TrackKind::Audio).count();
+
     let mut list = column![].spacing(6);
     for t in tracks {
         let is_selected = selected.contains(&t.index);
+        let is_monitored_audio = t.kind == TrackKind::Audio && active_audio_stream == Some(t.index);
         let (kind_tag, badge_color) = match t.kind {
             TrackKind::Video => ("VID", theme::ACCENT_TEAL),
             TrackKind::Audio => ("AUD", theme::ACCENT_ICE),
@@ -91,22 +147,43 @@ pub fn view<'a, Message: Clone + 'a>(
         }
 
         let idx = t.index;
+        let mut inner_row = row![
+            checkbox(is_selected)
+                .on_toggle(move |_| on_action(StreamAction::ToggleExport(idx)))
+                .size(14)
+                .style(theme::studio_checkbox),
+            badge,
+            info_col,
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        if t.kind == TrackKind::Audio && audio_track_count > 1 {
+            let monitor_btn = hint::tip_left(
+                button(
+                    text(if is_monitored_audio {
+                        "Active"
+                    } else {
+                        "Listen"
+                    })
+                    .size(10)
+                    .font(theme::FONT_MONO_SEMIBOLD),
+                )
+                .padding([3, 7])
+                .style(theme::tonal_toggle(is_monitored_audio))
+                .on_press(on_action(StreamAction::SetPreviewAudio(idx))),
+                "Monitor Audio Track",
+                "Switch live playback audio, timeline waveform, loudness meter, and Whisper transcription to this audio stream.",
+                None,
+            );
+            inner_row = inner_row.push(monitor_btn);
+        }
+
         let row_widget = hint::tip_left(
-            container(
-                row![
-                    checkbox(is_selected)
-                        .on_toggle(move |_| on_toggle(idx))
-                        .size(14)
-                        .style(theme::studio_checkbox),
-                    badge,
-                    info_col,
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            )
-            .padding([8, 10])
-            .width(Length::Fill)
-            .style(theme::flat_row_card(false, is_selected)),
+            container(inner_row)
+                .padding([8, 10])
+                .width(Length::Fill)
+                .style(theme::flat_row_card(is_monitored_audio, is_selected)),
             "Toggle Stream Mapping",
             "Checked tracks are stream-copied losslessly into the exported file; unchecked tracks are stripped.",
             None,

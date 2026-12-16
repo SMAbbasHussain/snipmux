@@ -28,4 +28,4 @@ pub use timeline::{
     CutList, CutMode, EffectiveSegment, ProjectFile, Segment, SmartCutPlan, SnapMode,
     TimelineError, plan_smart_cut_segment,
 };
-pub use waveform::{PeakBucket, PeakPyramid, WAVEFORM_SAMPLE_RATE};
+pub use waveform::{PeakBucket, PeakPyramid, PeakStats, WAVEFORM_SAMPLE_RATE};

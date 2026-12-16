@@ -7,7 +7,7 @@ use crate::widgets::menu_bar::{self, MenuCommand, MenuContext, TopMenu};
 use crate::widgets::segment_list::{self, SegmentAction};
 use crate::widgets::subtitle_panel::{self, SubtitleAction, TranscribePhase};
 use crate::widgets::timeline_canvas::{TimelineCanvas, TimelineEvent, TimelineThumbnail};
-use crate::widgets::track_panel;
+use crate::widgets::track_panel::{self, StreamAction};
 use crate::widgets::video_viewport::VideoViewport;
 use iced::keyboard::{self, Key, Modifiers, key::Named};
 use iced::widget::{button, canvas, column, container, image, row, rule, slider, stack, text};
@@ -90,7 +90,7 @@ pub enum Message {
     ZoomFit,
     ZoomBy(f64),
     ToggleTimelineThumbnails,
-    ToggleStream(usize),
+    Stream(StreamAction),
     SelectSidebarTab(SidebarTab),
     Timeline(TimelineEvent),
     Segment(SegmentAction),
@@ -130,6 +130,7 @@ struct LoadedSession {
     subtitle_issues: Vec<SubtitleIssue>,
     subtitle_issue_ids: HashSet<u64>,
     selected_streams: BTreeSet<usize>,
+    active_audio_stream: Option<usize>,
     playhead: TimestampUs,
     view_start: TimestampUs,
     view_end: TimestampUs,
@@ -749,13 +750,14 @@ impl AppState {
                 };
                 let awaiting_scrub_frame = decoder.is_some();
 
-                let (waveform_rx, waveform_cancel) = match info.primary_audio_track() {
-                    Some(aud) => {
+                let active_audio_stream = info.primary_audio_track().map(|a| a.index);
+                let (waveform_rx, waveform_cancel) = match active_audio_stream {
+                    Some(aud_idx) => {
                         let (cancel_tx, cancel_rx) = watch::channel(false);
                         let rx = spawn_waveform_extraction(
                             tools.clone(),
                             info.path.clone(),
-                            aud.index,
+                            aud_idx,
                             duration,
                             cancel_rx,
                         );
@@ -790,6 +792,7 @@ impl AppState {
                     subtitle_issues,
                     subtitle_issue_ids,
                     selected_streams,
+                    active_audio_stream,
                     playhead: TimestampUs::ZERO,
                     view_start: TimestampUs::ZERO,
                     view_end: TimestampUs(duration.0.max(1)),
@@ -1222,14 +1225,20 @@ impl AppState {
                 Task::none()
             }
 
-            Message::ToggleStream(idx) => {
-                if let Some(ref mut sess) = self.session
-                    && !sess.selected_streams.remove(&idx)
-                {
-                    sess.selected_streams.insert(idx);
+            Message::Stream(action) => match action {
+                StreamAction::ToggleExport(idx) => {
+                    if let Some(ref mut sess) = self.session
+                        && !sess.selected_streams.remove(&idx)
+                    {
+                        sess.selected_streams.insert(idx);
+                    }
+                    Task::none()
                 }
-                Task::none()
-            }
+                StreamAction::SetPreviewAudio(idx) => {
+                    self.switch_preview_audio_stream(idx);
+                    Task::none()
+                }
+            },
 
             Message::SelectSidebarTab(tab) => {
                 self.sidebar_tab = tab;
@@ -3002,7 +3011,10 @@ impl AppState {
                 ) else {
                     return Task::none();
                 };
-                let Some(aud) = sess.info.primary_audio_track() else {
+                let Some(aud_idx) = sess
+                    .active_audio_stream
+                    .or_else(|| sess.info.primary_audio_track().map(|a| a.index))
+                else {
                     self.transcribe_phase =
                         TranscribePhase::Error("Media file has no audio stream.".into());
                     return Task::none();
@@ -3023,7 +3035,7 @@ impl AppState {
 
                 let req = TranscribeRequest {
                     input: sess.info.path.clone(),
-                    audio_stream_idx: aud.index,
+                    audio_stream_idx: aud_idx,
                     model_path,
                     language: self.whisper_language.clone(),
                     use_gpu: self.whisper_use_gpu,
@@ -3172,7 +3184,9 @@ impl AppState {
             sess.audio.set_volume(self.volume);
             sess.audio.set_muted(self.muted);
             let has_video = sess.decoder.is_some();
-            let aud_idx = sess.info.primary_audio_track().map(|a| a.index);
+            let aud_idx = sess
+                .active_audio_stream
+                .or_else(|| sess.info.primary_audio_track().map(|a| a.index));
             let has_audio = aud_idx.is_some() && sess.audio.has_output_stream();
             let epoch = sess.clock.arm_playback(clamped, has_video, has_audio);
             sess.audio
@@ -3183,6 +3197,55 @@ impl AppState {
             sess.playing = true;
             sess.awaiting_scrub_frame = false;
         }
+    }
+
+    fn switch_preview_audio_stream(&mut self, idx: usize) {
+        let is_valid_audio = self.session.as_ref().is_some_and(|s| {
+            s.info
+                .tracks
+                .iter()
+                .any(|t| t.index == idx && t.kind == TrackKind::Audio)
+        });
+        if !is_valid_audio {
+            return;
+        }
+        let already_active = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.active_audio_stream == Some(idx));
+        if already_active {
+            return;
+        }
+        let was_playing = self.session.as_ref().is_some_and(|s| s.playing);
+        if was_playing {
+            self.pause_playback();
+        }
+        if let Some(ref mut sess) = self.session {
+            sess.active_audio_stream = Some(idx);
+            if let Some(tx) = sess.waveform_cancel.take() {
+                let _ = tx.send(true);
+            }
+            sess.latest_waveform = None;
+            if let Some(tools) = self.tools.clone() {
+                let (cancel_tx, cancel_rx) = watch::channel(false);
+                let rx = spawn_waveform_extraction(
+                    tools,
+                    sess.info.path.clone(),
+                    idx,
+                    sess.info.duration,
+                    cancel_rx,
+                );
+                sess.waveform_rx = Some(rx);
+                sess.waveform_cancel = Some(cancel_tx);
+            }
+            sess.invalidate_timeline_cache();
+        }
+        if was_playing && let Some(pos) = self.session.as_ref().map(|s| s.playhead) {
+            self.start_playback_from(pos);
+        }
+        self.status_message = Some(format!(
+            "Monitoring audio stream #{idx} (waveform & loudness updated)"
+        ));
     }
 
     fn apply_playback_rate(&mut self, rate: f64) {
@@ -3510,6 +3573,44 @@ impl AppState {
                 ProbeSource::Ffprobe => "ffprobe",
             };
             specs.push(src_tag.to_string());
+
+            if let Some(stats) = sess
+                .latest_waveform
+                .as_ref()
+                .map(|w| w.loudness_stats())
+                .filter(|st| st.sample_count > 0 && !st.is_silent())
+            {
+                let meter_label = format!(
+                    "{:.1} LUFS · {:.1} dB",
+                    stats.integrated_lufs, stats.peak_dbfs
+                );
+                let mut meter_row = row![
+                    text(meter_label)
+                        .size(10.5)
+                        .font(theme::FONT_MONO_MEDIUM)
+                        .color(if stats.is_clipping() {
+                            theme::ACCENT_AMBER
+                        } else {
+                            theme::TEXT_SECONDARY
+                        }),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center);
+                if stats.is_clipping() {
+                    meter_row = meter_row.push(
+                        container(text("CLIP").size(8.5).font(theme::FONT_MONO_SEMIBOLD))
+                            .padding([1, 4])
+                            .style(theme::micro_badge(theme::ACCENT_AMBER)),
+                    );
+                }
+                bar = bar.push(hint::tip_top(
+                    meter_row,
+                    "Audio Loudness Meter",
+                    "Integrated LUFS and sample peak dBFS for the active audio track. Switch tracks in the Streams inspector.",
+                    None,
+                ));
+                bar = bar.push(text("·").size(10.5).color(theme::BORDER_SUBTLE));
+            }
 
             bar = bar.push(
                 text(specs.join(" · "))
@@ -4360,7 +4461,13 @@ impl AppState {
             SidebarTab::Streams => track_panel::view(
                 &sess.info.tracks,
                 &sess.selected_streams,
-                Message::ToggleStream,
+                sess.active_audio_stream,
+                sess.active_audio_stream.map(|_| {
+                    sess.latest_waveform
+                        .as_ref()
+                        .map_or(media_core::PeakStats::SILENT, |w| w.loudness_stats())
+                }),
+                Message::Stream,
             ),
         };
 
@@ -5058,5 +5165,35 @@ mod tests {
         // Escape closes modal cleanly.
         let _ = app.handle_shortcut(Key::Named(Named::Escape), Modifiers::empty());
         assert!(!app.join_open);
+    }
+
+    #[tokio::test]
+    async fn test_app_state_multitrack_audio_monitor_switching() {
+        let (mut app, _) = AppState::boot(None);
+        let mut info = sample_media_info();
+        let mut second_audio = info.tracks[1].clone();
+        second_audio.index = 2;
+        second_audio.language = Some("jpn".into());
+        second_audio.title = Some("Game Audio".into());
+        info.tracks.push(second_audio);
+        let _ = app.update(Message::MediaProbed(0, Ok(info)));
+
+        // Defaults to primary audio stream #1.
+        assert_eq!(app.session.as_ref().unwrap().active_audio_stream, Some(1));
+        assert!(app.session.as_ref().unwrap().selected_streams.contains(&2));
+
+        // Switching preview monitor to audio stream #2 updates active_audio_stream without dropping export selection.
+        let _ = app.update(Message::Stream(StreamAction::SetPreviewAudio(2)));
+        assert_eq!(app.session.as_ref().unwrap().active_audio_stream, Some(2));
+        assert!(app.session.as_ref().unwrap().selected_streams.contains(&1));
+        assert!(app.session.as_ref().unwrap().selected_streams.contains(&2));
+
+        // Ignoring non-audio stream #0 keeps active audio stream unchanged.
+        let _ = app.update(Message::Stream(StreamAction::SetPreviewAudio(0)));
+        assert_eq!(app.session.as_ref().unwrap().active_audio_stream, Some(2));
+
+        // Export mapping checkbox still toggles independently of preview monitor.
+        let _ = app.update(Message::Stream(StreamAction::ToggleExport(1)));
+        assert!(!app.session.as_ref().unwrap().selected_streams.contains(&1));
     }
 }
