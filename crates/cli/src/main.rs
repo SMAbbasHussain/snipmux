@@ -24,7 +24,7 @@ COMMANDS:
         Headlessly render a saved SnipMux project file.
         Options:
           --mode merge|separate                  Output mode (default: merge)
-          --preset lossless|discord|gif|webp|hevc|9x16
+          --preset lossless|discord|gif|webp|hevc|9x16|mp3|wav|flac|m4a
                                                  Delivery preset (default: lossless)
           --subtitles none|srt|vtt|soft|burn     Subtitle export mode (default: none)
           --caption-style broadcast|shorts|karaoke|mono
@@ -153,7 +153,9 @@ async fn cmd_render(args: &[String]) -> Result<(), String> {
                 i += 1;
                 let val = args.get(i).ok_or("missing value after --preset")?;
                 preset = ExportPreset::parse_cli(val).ok_or_else(|| {
-                    format!("invalid --preset `{val}` (use lossless|discord|gif|webp|hevc|9x16)")
+                    format!(
+                        "invalid --preset `{val}` (use lossless|discord|gif|webp|hevc|9x16|mp3|wav|flac|m4a)"
+                    )
                 })?;
             }
             "--subtitles" => {

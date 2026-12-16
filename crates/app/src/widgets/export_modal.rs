@@ -7,8 +7,9 @@ use iced::widget::{
 };
 use iced::{Alignment, Element, Font, Length};
 use media_core::{
-    CaptionStylePreset, ContainerMetadata, CutMode, EffectiveSegment, ExportPreset, Rotation,
-    SubtitleFormat, TimestampUs, format_bytes_human, format_segment_filename,
+    AudioExportFormat, AudioProcessingOptions, CaptionStylePreset, ContainerMetadata, CutMode,
+    EffectiveSegment, ExportPreset, Rotation, SubtitleFormat, TimestampUs, format_bytes_human,
+    format_segment_filename,
 };
 use media_engine::{ExportMode, ExportProgress, SubtitleExportMode};
 use std::path::PathBuf;
@@ -26,6 +27,8 @@ pub enum ExportModalAction {
     SetRotation(Rotation),
     SetMetadataTitle(String),
     ToggleWriteChapters(bool),
+    ToggleMixAudioTracks(bool),
+    ToggleNormalizeLufs(bool),
     StartExport,
     CancelExport,
     Close,
@@ -47,6 +50,7 @@ pub fn view<'a, Message: Clone + 'a>(
     cut_mode: CutMode,
     smart_reencode_edges: usize,
     stream_count: usize,
+    selected_audio_count: usize,
     has_video_stream: bool,
     mode: ExportMode,
     export_preset: ExportPreset,
@@ -61,6 +65,7 @@ pub fn view<'a, Message: Clone + 'a>(
     chapter_count: usize,
     write_chapters: bool,
     has_video_fx: bool,
+    audio_options: &'a AudioProcessingOptions,
     phase: &'a ExportPhase,
     on_action: impl Fn(ExportModalAction) -> Message + Copy + 'a,
 ) -> Element<'a, Message> {
@@ -321,6 +326,72 @@ pub fn view<'a, Message: Clone + 'a>(
         body = body.push(setting_row("Preset", preset_control.into()));
     }
 
+    if selected_audio_count > 0 {
+        let mut audio_fmt_btns = row![].spacing(2);
+        for &fmt in AudioExportFormat::ALL {
+            let preset = ExportPreset::AudioOnly(fmt);
+            let active = export_preset == preset;
+            audio_fmt_btns = audio_fmt_btns.push(hint::tip_top(
+                button(
+                    text(format!(".{}", fmt.extension()))
+                        .size(10.5)
+                        .font(if active {
+                            theme::FONT_MONO_SEMIBOLD
+                        } else {
+                            Font::MONOSPACE
+                        }),
+                )
+                .padding([4, 9])
+                .style(theme::segmented_item(active))
+                .on_press_maybe((!is_running).then(|| {
+                    on_action(ExportModalAction::SetPreset(if active {
+                        ExportPreset::LosslessCopy
+                    } else {
+                        preset
+                    }))
+                })),
+                fmt.label(),
+                fmt.description(),
+                None,
+            ));
+        }
+        let audio_only_ctrl = container(audio_fmt_btns)
+            .padding(2)
+            .style(theme::segmented_track);
+        body = body.push(setting_row("Audio only", audio_only_ctrl.into()));
+    }
+
+    if selected_audio_count > 0 && !export_preset.is_image_animation() {
+        let mut audio_fx_col =
+            column![
+                checkbox(audio_options.normalize_lufs)
+                    .label("Normalize loudness (−14 LUFS broadcast / YouTube)")
+                    .on_toggle_maybe((!is_running).then_some(move |v| {
+                        on_action(ExportModalAction::ToggleNormalizeLufs(v))
+                    }),)
+                    .size(14)
+                    .text_size(11.5)
+                    .style(theme::studio_checkbox),
+            ]
+            .spacing(5);
+        if selected_audio_count >= 2 {
+            audio_fx_col =
+                audio_fx_col.push(
+                    checkbox(audio_options.mix_audio_tracks)
+                        .label(format!(
+                            "Mix {selected_audio_count} audio tracks into 1 stereo track (amix)"
+                        ))
+                        .on_toggle_maybe((!is_running).then_some(move |v| {
+                            on_action(ExportModalAction::ToggleMixAudioTracks(v))
+                        }))
+                        .size(14)
+                        .text_size(11.5)
+                        .style(theme::studio_checkbox),
+                );
+        }
+        body = body.push(setting_row("Audio FX", audio_fx_col.into()));
+    }
+
     if export_preset == ExportPreset::LosslessCopy {
         body = body.push(setting_row("Container", container_control.into()));
     } else if let Some(ext) = export_preset.fixed_extension() {
@@ -337,7 +408,7 @@ pub fn view<'a, Message: Clone + 'a>(
         ));
     }
 
-    if has_video_stream && !export_preset.is_image_animation() {
+    if has_video_stream && !export_preset.is_image_animation() && !export_preset.is_audio_only() {
         let mut rot_btns = row![].spacing(2);
         for &rot in Rotation::ALL {
             let active = metadata.rotation == rot;
@@ -361,7 +432,7 @@ pub fn view<'a, Message: Clone + 'a>(
         body = body.push(setting_row("Rotation", rot_control.into()));
     }
 
-    if !export_preset.is_image_animation() {
+    if !export_preset.is_image_animation() && !export_preset.is_audio_only() {
         let title_input = text_input("Optional container title tag…", &metadata.title)
             .size(11.5)
             .padding([5, 8])
@@ -373,7 +444,11 @@ pub fn view<'a, Message: Clone + 'a>(
         body = body.push(setting_row("Title tag", title_input.into()));
     }
 
-    if chapter_count > 0 && mode == ExportMode::Merge && !export_preset.is_image_animation() {
+    if chapter_count > 0
+        && mode == ExportMode::Merge
+        && !export_preset.is_image_animation()
+        && !export_preset.is_audio_only()
+    {
         let chap_toggle = checkbox(write_chapters)
             .label(format!(
                 "Embed {chapter_count} chapter marker(s) in container"

@@ -16,13 +16,13 @@ use iced::widget::{
 };
 use iced::{Alignment, Color, Element, Event, Font, Length, Padding, Subscription, Task, window};
 use media_core::{
-    AppPreferences, BlurRegion, BlurStyle, CaptionStylePreset, Chapter, ContainerMetadata, CutList,
-    CutListExportFormat, CutMode, ExportPreset, JoinItem, MAX_RECENT_FILES, MediaInfo, PeakPyramid,
-    PreviewCutsAction, ProbeSource, ProjectFile, SilenceConfig, SnapMode, SubtitleFormat,
-    SubtitleIssue, SubtitleLintConfig, SubtitleTrack, TimeRange, TimestampUs, TrackKind,
-    VideoEffects, add_chapter_marker, chapters_from_segments, default_autosave_path,
-    detect_silences_from_pyramid, estimate_export_bytes, export_cut_list, non_silent_ranges,
-    strip_markup_tags,
+    AppPreferences, AudioProcessingOptions, BlurRegion, BlurStyle, CaptionStylePreset, Chapter,
+    ContainerMetadata, CutList, CutListExportFormat, CutMode, ExportPreset, JoinItem,
+    MAX_RECENT_FILES, MediaInfo, PeakPyramid, PreviewCutsAction, ProbeSource, ProjectFile,
+    SilenceConfig, SnapMode, SubtitleFormat, SubtitleIssue, SubtitleLintConfig, SubtitleTrack,
+    TimeRange, TimestampUs, TrackKind, VideoEffects, add_chapter_marker, chapters_from_segments,
+    default_autosave_path, detect_silences_from_pyramid, estimate_export_bytes, export_cut_list,
+    non_silent_ranges, strip_markup_tags,
 };
 use media_engine::{
     AudioPlayer, ExportMode, ExportProgress, ExportRequest, HwAccelMode, MasterClock,
@@ -65,6 +65,7 @@ pub struct ExportSnapshot {
     pub caption_style: CaptionStylePreset,
     pub shorts_crop_x: f32,
     pub video_effects: VideoEffects,
+    pub audio_options: AudioProcessingOptions,
     pub metadata: ContainerMetadata,
     pub write_chapters: bool,
 }
@@ -249,6 +250,7 @@ pub struct AppState {
     overlay_mode: ViewportOverlayMode,
     shorts_crop_x: f32,
     video_effects: VideoEffects,
+    audio_options: AudioProcessingOptions,
     blur_style: BlurStyle,
     sidebar_tab: SidebarTab,
     open_menu: Option<TopMenu>,
@@ -377,6 +379,7 @@ impl AppState {
             overlay_mode: ViewportOverlayMode::Off,
             shorts_crop_x: 0.0,
             video_effects: VideoEffects::default(),
+            audio_options: AudioProcessingOptions::default(),
             blur_style: BlurStyle::Gaussian,
             sidebar_tab: SidebarTab::Segments,
             open_menu: None,
@@ -957,6 +960,7 @@ impl AppState {
                 self.recoverable_autosave = None;
                 self.shorts_crop_x = 0.0;
                 self.video_effects.clear();
+                self.audio_options.track_gains_db.clear();
                 if self.overlay_mode != ViewportOverlayMode::Guide9x16 {
                     self.overlay_mode = ViewportOverlayMode::Off;
                 }
@@ -1598,6 +1602,20 @@ impl AppState {
                 }
                 StreamAction::SetPreviewAudio(idx) => {
                     self.switch_preview_audio_stream(idx);
+                    Task::none()
+                }
+                StreamAction::AdjustAudioGain(idx, delta_db) => {
+                    let cur = self.audio_options.gain_for_stream(idx);
+                    let next = (cur + delta_db).clamp(-18.0, 12.0);
+                    if next.abs() < 0.05 {
+                        self.audio_options.track_gains_db.remove(&idx);
+                    } else {
+                        self.audio_options.track_gains_db.insert(idx, next);
+                    }
+                    self.status_message = Some(format!(
+                        "Audio track #{idx} export gain set to {:+.0} dB",
+                        next
+                    ));
                     Task::none()
                 }
             },
@@ -2318,7 +2336,7 @@ impl AppState {
                     self.export_preset = preset;
                     if let Some(ext) = preset.fixed_extension() {
                         self.export_container = ext.to_string();
-                    } else if matches!(self.export_container.as_str(), "gif" | "webp") {
+                    } else if !export_modal::CONTAINERS.contains(&self.export_container.as_str()) {
                         self.export_container = "mp4".to_string();
                     }
                     Task::none()
@@ -2352,6 +2370,14 @@ impl AppState {
                 }
                 ExportModalAction::ToggleWriteChapters(enabled) => {
                     self.export_write_chapters = enabled;
+                    Task::none()
+                }
+                ExportModalAction::ToggleMixAudioTracks(enabled) => {
+                    self.audio_options.mix_audio_tracks = enabled;
+                    Task::none()
+                }
+                ExportModalAction::ToggleNormalizeLufs(enabled) => {
+                    self.audio_options.normalize_lufs = enabled;
                     Task::none()
                 }
                 ExportModalAction::Close => {
@@ -2403,6 +2429,7 @@ impl AppState {
                         caption_style: self.caption_style,
                         shorts_crop_x: self.shorts_crop_x,
                         video_effects: self.video_effects.clone(),
+                        audio_options: self.audio_options.clone(),
                         metadata: self.export_metadata.clone(),
                         write_chapters: self.export_write_chapters,
                     };
@@ -2513,6 +2540,7 @@ impl AppState {
                     filename_template: snapshot.filename_template,
                     shorts_crop_x: snapshot.shorts_crop_x,
                     video_effects: snapshot.video_effects,
+                    audio_options: snapshot.audio_options,
                 };
 
                 Task::perform(
@@ -4352,11 +4380,18 @@ impl AppState {
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("clip");
+            let selected_audio_count = sess
+                .info
+                .tracks
+                .iter()
+                .filter(|t| t.kind == TrackKind::Audio && sess.selected_streams.contains(&t.index))
+                .count();
             let modal = export_modal::view(
                 &eff,
                 self.cut_mode,
                 smart_edges,
                 sess.selected_streams.len(),
+                selected_audio_count,
                 sess.has_selected_video(),
                 self.export_mode,
                 self.export_preset,
@@ -4371,6 +4406,7 @@ impl AppState {
                 sess.chapters.len(),
                 self.export_write_chapters,
                 !self.video_effects.is_empty(),
+                &self.audio_options,
                 &self.export_phase,
                 Message::ExportModal,
             );
@@ -5557,6 +5593,7 @@ impl AppState {
                 &sess.info.tracks,
                 &sess.selected_streams,
                 sess.active_audio_stream,
+                &self.audio_options.track_gains_db,
                 sess.active_audio_stream.map(|_| {
                     sess.latest_waveform
                         .as_ref()
@@ -6671,5 +6708,21 @@ mod tests {
         assert_eq!(app.video_effects.blur_regions[0].style, BlurStyle::Pixelate);
         let _ = app.update(Message::ClearVideoEffects);
         assert!(app.video_effects.is_empty());
+
+        // Audio gain adjustment, mixdown toggle, -14 LUFS loudness norm, and Audio-Only preset.
+        let _ = app.update(Message::Stream(StreamAction::AdjustAudioGain(1, 3.0)));
+        assert!((app.audio_options.gain_for_stream(1) - 3.0).abs() < 0.01);
+        let _ = app.update(Message::ExportModal(
+            ExportModalAction::ToggleMixAudioTracks(true),
+        ));
+        let _ = app.update(Message::ExportModal(
+            ExportModalAction::ToggleNormalizeLufs(true),
+        ));
+        assert!(app.audio_options.mix_audio_tracks);
+        assert!(app.audio_options.normalize_lufs);
+        let _ = app.update(Message::ExportModal(ExportModalAction::SetPreset(
+            ExportPreset::AudioOnly(media_core::AudioExportFormat::Mp3),
+        )));
+        assert_eq!(app.export_container, "mp3");
     }
 }

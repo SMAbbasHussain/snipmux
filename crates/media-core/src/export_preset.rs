@@ -1,5 +1,47 @@
 use crate::time::TimestampUs;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Target format for Audio-Only extraction exports (`-vn`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AudioExportFormat {
+    #[default]
+    Mp3,
+    Wav,
+    Flac,
+    M4a,
+}
+
+impl AudioExportFormat {
+    pub const ALL: &'static [Self] = &[Self::Mp3, Self::Wav, Self::Flac, Self::M4a];
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Mp3 => "mp3",
+            Self::Wav => "wav",
+            Self::Flac => "flac",
+            Self::M4a => "m4a",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Mp3 => "MP3",
+            Self::Wav => "WAV",
+            Self::Flac => "FLAC",
+            Self::M4a => "M4A",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Mp3 => "Extract audio only as high-quality VBR MP3 (~190 kbps).",
+            Self::Wav => "Extract uncompressed 16-bit PCM WAV for DAWs and podcast editing.",
+            Self::Flac => "Extract bit-exact lossless compressed FLAC audio.",
+            Self::M4a => "Extract AAC 192 kbps audio in an Apple/web-ready M4A container.",
+        }
+    }
+}
 
 /// High-level export delivery presets. `LosslessCopy` performs zero-reencode stream copy
 /// (or minimal partial-GOP Smart Cut); quick-share presets transcode cleanly for social platforms.
@@ -17,6 +59,8 @@ pub enum ExportPreset {
     HevcArchive,
     /// Center-cropped 9:16 vertical 1080×1920 MP4 ready for Shorts / Reels / TikTok.
     Shorts9x16,
+    /// Audio-only extraction (`.mp3`, `.wav`, `.flac`, `.m4a`) with video stripped.
+    AudioOnly(AudioExportFormat),
 }
 
 impl ExportPreset {
@@ -37,6 +81,10 @@ impl ExportPreset {
             Self::AnimatedWebp => "WebP",
             Self::HevcArchive => "H.265",
             Self::Shorts9x16 => "9:16 Shorts",
+            Self::AudioOnly(AudioExportFormat::Mp3) => "Audio MP3",
+            Self::AudioOnly(AudioExportFormat::Wav) => "Audio WAV",
+            Self::AudioOnly(AudioExportFormat::Flac) => "Audio FLAC",
+            Self::AudioOnly(AudioExportFormat::M4a) => "Audio M4A",
         }
     }
 
@@ -56,6 +104,7 @@ impl ExportPreset {
             Self::Shorts9x16 => {
                 "Center-crops video to vertical 9:16 (1080×1920) for YouTube Shorts, Reels, and TikTok."
             }
+            Self::AudioOnly(fmt) => fmt.description(),
         }
     }
 
@@ -66,11 +115,16 @@ impl ExportPreset {
             Self::Discord10MB | Self::HevcArchive | Self::Shorts9x16 => Some("mp4"),
             Self::AnimatedGif => Some("gif"),
             Self::AnimatedWebp => Some("webp"),
+            Self::AudioOnly(fmt) => Some(fmt.extension()),
         }
     }
 
     pub fn is_image_animation(self) -> bool {
         matches!(self, Self::AnimatedGif | Self::AnimatedWebp)
+    }
+
+    pub fn is_audio_only(self) -> bool {
+        matches!(self, Self::AudioOnly(_))
     }
 
     pub fn parse_cli(s: &str) -> Option<Self> {
@@ -81,6 +135,10 @@ impl ExportPreset {
             "webp" => Some(Self::AnimatedWebp),
             "hevc" | "h265" | "x265" => Some(Self::HevcArchive),
             "9x16" | "9:16" | "shorts" | "vertical" => Some(Self::Shorts9x16),
+            "mp3" | "audio-mp3" => Some(Self::AudioOnly(AudioExportFormat::Mp3)),
+            "wav" | "audio-wav" => Some(Self::AudioOnly(AudioExportFormat::Wav)),
+            "flac" | "audio-flac" => Some(Self::AudioOnly(AudioExportFormat::Flac)),
+            "m4a" | "audio-m4a" => Some(Self::AudioOnly(AudioExportFormat::M4a)),
             _ => None,
         }
     }
@@ -137,7 +195,134 @@ pub fn estimate_export_bytes(
             Some(est.max(4096))
         }
         ExportPreset::Shorts9x16 => Some((kept_secs * 620_000.0).round().max(8192.0) as u64),
+        ExportPreset::AudioOnly(AudioExportFormat::Mp3 | AudioExportFormat::M4a) => {
+            Some((kept_secs * 24_000.0).round().max(2048.0) as u64)
+        }
+        ExportPreset::AudioOnly(AudioExportFormat::Flac) => {
+            Some((kept_secs * 110_000.0).round().max(4096.0) as u64)
+        }
+        ExportPreset::AudioOnly(AudioExportFormat::Wav) => {
+            Some((kept_secs * 192_000.0).round().max(4096.0) as u64)
+        }
     }
+}
+
+/// Optional audio export processing: multi-track mixdown (`amix`), per-track dB gain,
+/// and one-click EBU R128 loudness normalization (`loudnorm`, default `-14 LUFS`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioProcessingOptions {
+    pub mix_audio_tracks: bool,
+    pub track_gains_db: BTreeMap<usize, f32>,
+    pub normalize_lufs: bool,
+    pub target_lufs: f32,
+}
+
+impl Default for AudioProcessingOptions {
+    fn default() -> Self {
+        Self {
+            mix_audio_tracks: false,
+            track_gains_db: BTreeMap::new(),
+            normalize_lufs: false,
+            target_lufs: -14.0,
+        }
+    }
+}
+
+impl AudioProcessingOptions {
+    pub fn gain_for_stream(&self, stream_idx: usize) -> f32 {
+        self.track_gains_db
+            .get(&stream_idx)
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0)
+            .clamp(-24.0, 12.0)
+    }
+
+    pub fn is_active(&self, selected_audio_streams: &[usize]) -> bool {
+        if selected_audio_streams.is_empty() {
+            return false;
+        }
+        let has_mix = self.mix_audio_tracks && selected_audio_streams.len() >= 2;
+        let has_gain = selected_audio_streams
+            .iter()
+            .any(|&idx| self.gain_for_stream(idx).abs() >= 0.05);
+        has_mix || has_gain || self.normalize_lufs
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioFilterPlan {
+    pub filter_complex: String,
+    pub output_pads: Vec<String>,
+}
+
+/// Builds an FFmpeg `-filter_complex` audio graph over the positional audio tracks `0:a:0..N`
+/// corresponding to `selected_audio_source_indices`.
+pub fn build_audio_filter_plan(
+    selected_audio_source_indices: &[usize],
+    opts: &AudioProcessingOptions,
+) -> Option<AudioFilterPlan> {
+    if !opts.is_active(selected_audio_source_indices) {
+        return None;
+    }
+    let target = if opts.target_lufs.is_finite() && opts.target_lufs < -1.0 {
+        opts.target_lufs.clamp(-24.0, -8.0)
+    } else {
+        -14.0
+    };
+    let mut stages: Vec<String> = Vec::new();
+    let count = selected_audio_source_indices.len();
+
+    if opts.mix_audio_tracks && count >= 2 {
+        let mut mix_inputs = String::new();
+        for (pos, &src_idx) in selected_audio_source_indices.iter().enumerate() {
+            let gain = opts.gain_for_stream(src_idx);
+            let pad = format!("ag{pos}");
+            if gain.abs() >= 0.05 {
+                stages.push(format!("[0:a:{pos}]volume={gain:.1}dB[{pad}]"));
+            } else {
+                stages.push(format!("[0:a:{pos}]anull[{pad}]"));
+            }
+            mix_inputs.push_str(&format!("[{pad}]"));
+        }
+        if opts.normalize_lufs {
+            stages.push(format!(
+                "{mix_inputs}amix=inputs={count}:duration=longest:dropout_transition=0:normalize=0,loudnorm=I={target:.1}:TP=-1.5:LRA=11[aout0]"
+            ));
+        } else {
+            stages.push(format!(
+                "{mix_inputs}amix=inputs={count}:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.98[aout0]"
+            ));
+        }
+        return Some(AudioFilterPlan {
+            filter_complex: stages.join(";"),
+            output_pads: vec!["[aout0]".to_string()],
+        });
+    }
+
+    let mut pads = Vec::with_capacity(count);
+    for (pos, &src_idx) in selected_audio_source_indices.iter().enumerate() {
+        let gain = opts.gain_for_stream(src_idx);
+        let mut chain: Vec<String> = Vec::new();
+        if gain.abs() >= 0.05 {
+            chain.push(format!("volume={gain:.1}dB"));
+        }
+        if opts.normalize_lufs {
+            chain.push(format!("loudnorm=I={target:.1}:TP=-1.5:LRA=11"));
+        }
+        if chain.is_empty() {
+            chain.push("anull".to_string());
+        }
+        let out_pad = format!("aout{pos}");
+        stages.push(format!("[0:a:{pos}]{}[{out_pad}]", chain.join(",")));
+        pads.push(format!("[{out_pad}]"));
+    }
+
+    Some(AudioFilterPlan {
+        filter_complex: stages.join(";"),
+        output_pads: pads,
+    })
 }
 
 /// Formats a byte count cleanly for human UI display (`820 KB`, `9.4 MB`, `1.25 GB`).
@@ -251,5 +436,42 @@ mod tests {
         assert_eq!(format_bytes_human(512 * 1024), "512 KB");
         assert_eq!(format_bytes_human(10 * 1024 * 1024), "10.0 MB");
         assert_eq!(format_bytes_human(2 * 1024 * 1024 * 1024), "2.00 GB");
+    }
+
+    #[test]
+    fn test_audio_only_presets_and_amix_loudnorm_filter_plan() {
+        assert_eq!(
+            ExportPreset::parse_cli("mp3"),
+            Some(ExportPreset::AudioOnly(AudioExportFormat::Mp3))
+        );
+        assert_eq!(
+            ExportPreset::parse_cli("flac"),
+            Some(ExportPreset::AudioOnly(AudioExportFormat::Flac))
+        );
+        assert_eq!(
+            ExportPreset::AudioOnly(AudioExportFormat::Wav).fixed_extension(),
+            Some("wav")
+        );
+
+        let mut opts = AudioProcessingOptions {
+            mix_audio_tracks: true,
+            normalize_lufs: true,
+            target_lufs: -14.0,
+            ..Default::default()
+        };
+        opts.track_gains_db.insert(1, 3.0);
+        opts.track_gains_db.insert(2, -6.0);
+
+        let plan = build_audio_filter_plan(&[1, 2], &opts).unwrap();
+        assert_eq!(plan.output_pads, vec!["[aout0]"]);
+        assert!(plan.filter_complex.contains("volume=3.0dB"));
+        assert!(plan.filter_complex.contains("volume=-6.0dB"));
+        assert!(plan.filter_complex.contains("amix=inputs=2"));
+        assert!(plan.filter_complex.contains("loudnorm=I=-14.0"));
+
+        // Without mixdown, two audio tracks preserve separate output pads.
+        opts.mix_audio_tracks = false;
+        let split_plan = build_audio_filter_plan(&[1, 2], &opts).unwrap();
+        assert_eq!(split_plan.output_pads, vec!["[aout0]", "[aout1]"]);
     }
 }

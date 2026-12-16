@@ -2,9 +2,10 @@ use crate::MediaEngineError;
 use crate::discovery::{ToolPaths, configure_command};
 use crate::subtitles::{SubtitleExportMode, apply_subtitle_to_clip_with_video_flag, replace_file};
 use media_core::{
-    CaptionStylePreset, Chapter, ContainerMetadata, DEFAULT_FILENAME_TEMPLATE, EffectiveSegment,
-    ExportPreset, MediaInfo, Rotation, SmartCutPlan, SubtitleTrack, TimeRange, TimestampUs,
-    TrackKind, VideoEffects, build_video_fx_filter_complex, compute_target_video_bitrate_kbps,
+    AudioExportFormat, AudioFilterPlan, AudioProcessingOptions, CaptionStylePreset, Chapter,
+    ContainerMetadata, DEFAULT_FILENAME_TEMPLATE, EffectiveSegment, ExportPreset, MediaInfo,
+    Rotation, SmartCutPlan, SubtitleTrack, TimeRange, TimestampUs, TrackKind, VideoEffects,
+    build_audio_filter_plan, build_video_fx_filter_complex, compute_target_video_bitrate_kbps,
     format_segment_filename, remap_chapters_for_merged_ranges, serialize_ffmetadata,
 };
 use std::collections::HashMap;
@@ -275,6 +276,8 @@ pub struct ExportRequest {
     pub shorts_crop_x: f32,
     /// Optional visual freeform crop box and/or privacy blur/pixelate regions.
     pub video_effects: VideoEffects,
+    /// Optional multi-track audio mixdown (`amix`), per-track dB gains, and `-14 LUFS` normalization.
+    pub audio_options: AudioProcessingOptions,
 }
 
 impl Default for ExportRequest {
@@ -296,6 +299,7 @@ impl Default for ExportRequest {
             filename_template: DEFAULT_FILENAME_TEMPLATE.to_string(),
             shorts_crop_x: 0.0,
             video_effects: VideoEffects::default(),
+            audio_options: AudioProcessingOptions::default(),
         }
     }
 }
@@ -386,11 +390,13 @@ pub async fn run_lossless_export(
         1.0f32
     };
 
-    // Animated image presets (GIF/WebP) cannot mux raw H.264/AAC directly with `-c copy`,
-    // so assemble losslessly into temporary `.mkv` clips first, then encode final `.gif`/`.webp`.
+    // Animated image presets (GIF/WebP) and Audio-Only formats (MP3/WAV/FLAC/M4A) cannot mux raw
+    // source streams directly with `-c copy`, so assemble losslessly into temporary `.mkv` clips first.
+    let needs_mkv_stage =
+        req.export_preset.is_image_animation() || req.export_preset.is_audio_only();
     let mut anim_stage_guard: Option<TempDirGuard> = None;
-    let assembly_req = if req.export_preset.is_image_animation() {
-        let stage_dir = create_temp_work_dir(&req.output, "anim_stage").await?;
+    let assembly_req = if needs_mkv_stage {
+        let stage_dir = create_temp_work_dir(&req.output, "stage").await?;
         let stem = req
             .output
             .file_stem()
@@ -437,15 +443,18 @@ pub async fn run_lossless_export(
         .smart_cut_hints
         .has_selected_video(&req.selected_streams)
         || req.smart_cut_hints.stream_kinds.is_empty();
-    let has_audio_stream = req
-        .smart_cut_hints
-        .stream_kinds
+    let mut selected_audio_streams: Vec<usize> = req
+        .selected_streams
         .iter()
-        .any(|(idx, kind)| *kind == TrackKind::Audio && req.selected_streams.contains(idx));
+        .copied()
+        .filter(|idx| req.smart_cut_hints.stream_kinds.get(idx) == Some(&TrackKind::Audio))
+        .collect();
+    selected_audio_streams.sort_unstable();
+    let has_audio_stream = !selected_audio_streams.is_empty();
 
     // Apply optional visual freeform crop and/or privacy blur/pixelate masks BEFORE 9:16 crop,
     // subtitle burn-in, and GIF/WebP/Discord transcodes so censored regions stay masked everywhere!
-    if !req.video_effects.is_empty() && has_video_stream {
+    if !req.video_effects.is_empty() && has_video_stream && !req.export_preset.is_audio_only() {
         let (src_w, src_h) = match (
             req.smart_cut_hints.video_width,
             req.smart_cut_hints.video_height,
@@ -510,8 +519,10 @@ pub async fn run_lossless_export(
     let mut sidecar_outputs: Vec<PathBuf> = Vec::new();
     // Apply subtitles (Sidecar, SoftMux, or BurnIn with styled/karaoke ASS) before final GIF/WebP/Discord transcode
     // so BurnIn captions automatically appear inside animated GIFs, WebPs, and Discord 10 MB clips!
-    let effective_sub_mode = if req.export_preset.is_image_animation()
-        && req.subtitle_export != SubtitleExportMode::BurnIn
+    let effective_sub_mode = if (req.export_preset.is_image_animation()
+        && req.subtitle_export != SubtitleExportMode::BurnIn)
+        || (req.export_preset.is_audio_only()
+            && !matches!(req.subtitle_export, SubtitleExportMode::Sidecar(_)))
     {
         SubtitleExportMode::None
     } else {
@@ -688,10 +699,90 @@ pub async fn run_lossless_export(
         }
         produced_clips = final_paths;
     }
+
+    // Apply Audio-Only extraction (.mp3 / .wav / .flac / .m4a) OR lossless-video audio mixdown / -14 LUFS loudnorm.
+    if let ExportPreset::AudioOnly(audio_fmt) = req.export_preset {
+        if !has_audio_stream && !req.smart_cut_hints.stream_kinds.is_empty() {
+            return Err(MediaEngineError::InvalidExport(
+                "Audio-Only export requires at least one selected audio stream".into(),
+            ));
+        }
+        let audio_plan = build_audio_filter_plan(&selected_audio_streams, &req.audio_options);
+        let total = produced_clips.len().max(1);
+        let mut final_paths = Vec::with_capacity(produced_clips.len());
+        for (i, clip_path) in produced_clips.iter().enumerate() {
+            let target_path = if produced_clips.len() == 1 {
+                req.output.clone()
+            } else {
+                let label = req
+                    .smart_cut_plans
+                    .as_ref()
+                    .and_then(|p| p.get(i))
+                    .map(|p| p.label.as_str())
+                    .or_else(|| req.segments.get(i).map(|s| s.label.as_str()))
+                    .unwrap_or("");
+                let (start, end) = cut_ranges
+                    .get(i)
+                    .map(|r| (r.start, r.end))
+                    .unwrap_or((TimestampUs::ZERO, TimestampUs::ZERO));
+                build_segment_output_path(
+                    &req.output,
+                    &req.filename_template,
+                    i + 1,
+                    label,
+                    start,
+                    end,
+                )
+            };
+            let _ = progress_tx.send(ExportProgress {
+                fraction: (0.86 + 0.12 * (i as f32 / total as f32)).min(0.98),
+                current_segment: i + 1,
+                total_segments: total,
+                status: format!(
+                    "Extracting {} audio ({}/{total})…",
+                    audio_fmt.label(),
+                    i + 1
+                ),
+            });
+            apply_audio_only_export(
+                tools,
+                clip_path,
+                &target_path,
+                audio_fmt,
+                audio_plan.as_ref(),
+                &mut cancel_rx,
+            )
+            .await?;
+            final_paths.push(target_path);
+        }
+        produced_clips = final_paths;
+    } else if !req.export_preset.is_image_animation()
+        && let Some(audio_plan) =
+            build_audio_filter_plan(&selected_audio_streams, &req.audio_options)
+    {
+        let total = produced_clips.len().max(1);
+        for (i, clip_path) in produced_clips.iter().enumerate() {
+            let _ = progress_tx.send(ExportProgress {
+                fraction: (0.90 + 0.06 * (i as f32 / total as f32)).min(0.97),
+                current_segment: i + 1,
+                total_segments: total,
+                status: format!("Processing audio mixdown / loudness ({}/{total})…", i + 1),
+            });
+            apply_audio_processing_filter(
+                tools,
+                clip_path,
+                &audio_plan,
+                has_video_stream,
+                &mut cancel_rx,
+            )
+            .await?;
+        }
+    }
     drop(anim_stage_guard);
 
-    // Apply lossless container metadata, display-matrix rotation & chapters (skip on GIF/WebP image formats).
+    // Apply lossless container metadata, display-matrix rotation & chapters (skip on GIF/WebP and raw audio formats).
     let has_meta_step = !req.export_preset.is_image_animation()
+        && !req.export_preset.is_audio_only()
         && (req.metadata.has_overrides() || !req.chapters.is_empty());
     if has_meta_step {
         let remapped_chapters = if is_merge && !req.chapters.is_empty() {
@@ -789,6 +880,159 @@ async fn apply_video_effects_filter(
     if is_mp4_family(clip_path) {
         cmd.args(["-movflags", "+faststart"]);
     }
+    let mut child = cmd
+        .arg(tmp_guard.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stderr_handle = child.stderr.take().map(|mut err_pipe| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut err_pipe, &mut buf).await;
+            String::from_utf8_lossy(&buf).trim().to_string()
+        })
+    });
+    let status = tokio::select! {
+        biased;
+        changed = cancel_rx.changed() => {
+            if changed.is_ok() && *cancel_rx.borrow() {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(MediaEngineError::Cancelled);
+            }
+            child.wait().await?
+        }
+        res = child.wait() => res?,
+    };
+    if !status.success() {
+        let stderr = match stderr_handle {
+            Some(h) => h.await.unwrap_or_default(),
+            None => String::new(),
+        };
+        return Err(MediaEngineError::ProcessFailed {
+            tool: "ffmpeg",
+            message: stderr,
+        });
+    }
+    replace_file(tmp_guard.path(), clip_path).await?;
+    tmp_guard.disarm();
+    Ok(())
+}
+
+async fn apply_audio_only_export(
+    tools: &ToolPaths,
+    input_path: &Path,
+    output_path: &Path,
+    format: AudioExportFormat,
+    audio_plan: Option<&AudioFilterPlan>,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<(), MediaEngineError> {
+    if *cancel_rx.borrow() {
+        return Err(MediaEngineError::Cancelled);
+    }
+    let mut cmd = configure_command(&tools.ffmpeg);
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(input_path)
+        .args(["-vn", "-sn"]);
+
+    if let Some(plan) = audio_plan {
+        cmd.args(["-filter_complex", &plan.filter_complex]);
+        if let Some(first_pad) = plan.output_pads.first() {
+            cmd.args(["-map", first_pad]);
+        }
+    } else {
+        cmd.args(["-map", "0:a:0"]);
+    }
+
+    match format {
+        AudioExportFormat::Mp3 => {
+            cmd.args(["-c:a", "libmp3lame", "-q:a", "2"]);
+        }
+        AudioExportFormat::Wav => {
+            cmd.args(["-c:a", "pcm_s16le"]);
+        }
+        AudioExportFormat::Flac => {
+            cmd.args(["-c:a", "flac", "-compression_level", "5"]);
+        }
+        AudioExportFormat::M4a => {
+            cmd.args(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]);
+        }
+    }
+
+    let mut child = cmd
+        .arg(output_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stderr_handle = child.stderr.take().map(|mut err_pipe| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut err_pipe, &mut buf).await;
+            String::from_utf8_lossy(&buf).trim().to_string()
+        })
+    });
+    let status = tokio::select! {
+        biased;
+        changed = cancel_rx.changed() => {
+            if changed.is_ok() && *cancel_rx.borrow() {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(MediaEngineError::Cancelled);
+            }
+            child.wait().await?
+        }
+        res = child.wait() => res?,
+    };
+    if !status.success() {
+        let stderr = match stderr_handle {
+            Some(h) => h.await.unwrap_or_default(),
+            None => String::new(),
+        };
+        return Err(MediaEngineError::ProcessFailed {
+            tool: "ffmpeg",
+            message: stderr,
+        });
+    }
+    Ok(())
+}
+
+async fn apply_audio_processing_filter(
+    tools: &ToolPaths,
+    clip_path: &Path,
+    plan: &AudioFilterPlan,
+    has_video: bool,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<(), MediaEngineError> {
+    if *cancel_rx.borrow() {
+        return Err(MediaEngineError::Cancelled);
+    }
+    let mut tmp_guard = TempFileGuard::new(sibling_temp_output(clip_path));
+    let mut cmd = configure_command(&tools.ffmpeg);
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(clip_path)
+        .args(["-filter_complex", &plan.filter_complex]);
+
+    if has_video {
+        cmd.args(["-map", "0:v:0"]);
+    }
+    for pad in &plan.output_pads {
+        cmd.args(["-map", pad]);
+    }
+    cmd.args(["-map", "0:s?"]);
+    if has_video {
+        cmd.args(["-c:v", "copy"]);
+    }
+    let ext = output_ext(clip_path).to_ascii_lowercase();
+    if ext == "webm" {
+        cmd.args(["-c:a", "libopus", "-b:a", "160k"]);
+    } else {
+        cmd.args(["-c:a", "aac", "-b:a", "192k"]);
+    }
+    cmd.args(["-c:s", "copy"]);
+    if is_mp4_family(clip_path) {
+        cmd.args(["-movflags", "+faststart"]);
+    }
+
     let mut child = cmd
         .arg(tmp_guard.path())
         .stdout(Stdio::null())
@@ -973,6 +1217,7 @@ async fn apply_export_preset(
                 "+faststart",
             ]);
         }
+        ExportPreset::AudioOnly(_) => return Ok(()),
     }
 
     let mut child = cmd

@@ -3,18 +3,20 @@ use crate::widgets::hint;
 use iced::widget::{button, checkbox, column, container, row, rule, scrollable, text};
 use iced::{Alignment, Element, Font, Length};
 use media_core::{PeakStats, TrackInfo, TrackKind};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone)]
 pub enum StreamAction {
     ToggleExport(usize),
     SetPreviewAudio(usize),
+    AdjustAudioGain(usize, f32),
 }
 
 pub fn view<'a, Message: Clone + 'a>(
     tracks: &'a [TrackInfo],
     selected: &'a BTreeSet<usize>,
     active_audio_stream: Option<usize>,
+    audio_gains: &'a BTreeMap<usize, f32>,
     loudness: Option<PeakStats>,
     on_action: impl Fn(StreamAction) -> Message + Copy + 'a,
 ) -> Element<'a, Message> {
@@ -179,8 +181,41 @@ pub fn view<'a, Message: Clone + 'a>(
             inner_row = inner_row.push(monitor_btn);
         }
 
+        let mut card_col = column![inner_row].spacing(5);
+        if t.kind == TrackKind::Audio && is_selected {
+            let cur_gain = audio_gains.get(&idx).copied().unwrap_or(0.0);
+            let gain_label = if cur_gain.abs() < 0.05 {
+                "0 dB".to_string()
+            } else {
+                format!("{:+.0} dB", cur_gain)
+            };
+            let gain_row = row![
+                text("Export Gain").size(10).color(theme::TEXT_MUTED),
+                container(text("")).width(Length::Fill),
+                button(text("−3").size(9.5).font(Font::MONOSPACE))
+                    .padding([2, 6])
+                    .style(theme::ghost_button)
+                    .on_press(on_action(StreamAction::AdjustAudioGain(idx, -3.0))),
+                text(gain_label)
+                    .size(10)
+                    .font(theme::FONT_MONO_SEMIBOLD)
+                    .color(if cur_gain.abs() >= 0.05 {
+                        theme::ACCENT_TEAL
+                    } else {
+                        theme::TEXT_SECONDARY
+                    }),
+                button(text("+3").size(9.5).font(Font::MONOSPACE))
+                    .padding([2, 6])
+                    .style(theme::ghost_button)
+                    .on_press(on_action(StreamAction::AdjustAudioGain(idx, 3.0))),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center);
+            card_col = card_col.push(gain_row);
+        }
+
         let row_widget = hint::tip_left(
-            container(inner_row)
+            container(card_col)
                 .padding([8, 10])
                 .width(Length::Fill)
                 .style(theme::flat_row_card(is_monitored_audio, is_selected)),

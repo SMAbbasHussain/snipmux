@@ -1029,3 +1029,135 @@ async fn test_freeform_crop_and_privacy_blur_pixelate_export() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn test_audio_only_export_amix_mixdown_and_loudnorm() {
+    let tools = ToolPaths::discover(None).expect("ffmpeg/ffprobe must be installed");
+    let dir = std::env::temp_dir().join("snipmux_audio_fx_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Create a 2-second test clip with 1 video + 2 distinct audio tracks (simulating OBS Mic + Desktop).
+    let input = dir.join("dual_audio.mp4");
+    let st = Command::new(&tools.ffmpeg)
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=25:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=880:duration=2",
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-map",
+            "2:a:0",
+            "-c:v",
+            "libx264",
+            "-g",
+            "25",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            input.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    let info = probe_media(&tools, &input).await.unwrap();
+    let audio_ids: Vec<usize> = info
+        .tracks
+        .iter()
+        .filter(|t| t.kind == media_core::TrackKind::Audio)
+        .map(|t| t.index)
+        .collect();
+    assert_eq!(audio_ids.len(), 2);
+
+    let cuts = CutList::new(info.duration);
+    let eff = cuts.effective_cut_ranges(&info.keyframes, SnapMode::PreviousKeyframe);
+
+    // 1. Audio-Only WAV + FLAC extraction with multi-track mixdown + -14 LUFS loudnorm!
+    let mut audio_opts = media_core::AudioProcessingOptions {
+        mix_audio_tracks: true,
+        normalize_lufs: true,
+        target_lufs: -14.0,
+        ..Default::default()
+    };
+    audio_opts.track_gains_db.insert(audio_ids[0], 3.0);
+    audio_opts.track_gains_db.insert(audio_ids[1], -6.0);
+
+    let flac_out = dir.join("podcast.flac");
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let (_c, crx) = watch::channel(false);
+    run_lossless_export(
+        &tools,
+        ExportRequest {
+            input: input.clone(),
+            output: flac_out.clone(),
+            segments: eff.clone(),
+            smart_cut_hints: SmartCutCodecHints::from_media_info(&info),
+            selected_streams: info.default_selected_streams(),
+            mode: ExportMode::Merge,
+            export_preset: media_core::ExportPreset::AudioOnly(media_core::AudioExportFormat::Flac),
+            audio_options: audio_opts.clone(),
+            ..ExportRequest::default()
+        },
+        tx,
+        crx,
+    )
+    .await
+    .unwrap();
+    let flac_info = probe_with_ffprobe(&tools, &flac_out).await.unwrap();
+    assert!(flac_info.primary_video_track().is_none());
+    assert_eq!(flac_info.primary_audio_track().unwrap().codec_name, "flac");
+
+    // 2. Lossless-video MP4 with 2-track `amix` mixdown into 1 normalized audio track!
+    let mixed_mp4 = dir.join("mixed_video.mp4");
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    let (_c2, crx2) = watch::channel(false);
+    run_lossless_export(
+        &tools,
+        ExportRequest {
+            input,
+            output: mixed_mp4.clone(),
+            segments: eff,
+            smart_cut_hints: SmartCutCodecHints::from_media_info(&info),
+            selected_streams: info.default_selected_streams(),
+            mode: ExportMode::Merge,
+            export_preset: media_core::ExportPreset::LosslessCopy,
+            audio_options: audio_opts,
+            ..ExportRequest::default()
+        },
+        tx2,
+        crx2,
+    )
+    .await
+    .unwrap();
+    let mixed_info = probe_with_ffprobe(&tools, &mixed_mp4).await.unwrap();
+    assert!(mixed_info.primary_video_track().is_some());
+    let out_audio_tracks: Vec<_> = mixed_info
+        .tracks
+        .iter()
+        .filter(|t| t.kind == media_core::TrackKind::Audio)
+        .collect();
+    assert_eq!(
+        out_audio_tracks.len(),
+        1,
+        "2-track amix mixdown must produce exactly 1 combined stereo audio stream"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
