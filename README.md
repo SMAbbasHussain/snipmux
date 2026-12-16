@@ -174,6 +174,8 @@ You can also launch `snipmux` without arguments and drag-and-drop any media file
 | `I` / `O` | Set active segment In / Out point at playhead |
 | `S` | Split segment at playhead |
 | `M` | Cycle cut mode (`Prev KF` / `Nearest` / `Exact` / `Smart Cut`) |
+| `G` | Toggle 9:16 Shorts / Reels safe-zone guide |
+| `1` / `2` / `3` | Switch Segments / Subtitles / Streams inspector tab |
 | `Ctrl + Z` / `Ctrl + Shift + Z` (`Ctrl + Y`) | Context-aware Undo / Redo (Cuts or Subtitles) |
 | `+` / `-` / `0` | Zoom timeline in / out / fit |
 | `Mouse Wheel` / `Middle Drag` | Cursor-anchored zoom / horizontal pan |

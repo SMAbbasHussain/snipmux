@@ -803,20 +803,20 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
             {
                 let aspect =
                     (thumb.width.max(1) as f32 / thumb.height.max(1) as f32).clamp(0.5, 2.5);
-                let max_img_h = (track_h - 30.0).clamp(38.0, 74.0);
+                let max_img_h = (track_h - 48.0).clamp(36.0, 66.0);
                 let mut img_h = max_img_h;
                 let mut img_w = img_h * aspect;
-                if img_w > 136.0 {
-                    img_w = 136.0;
+                if img_w > 124.0 {
+                    img_w = 124.0;
                     img_h = (img_w / aspect).max(32.0);
                 }
                 let card_w = img_w + 8.0;
-                let card_h = img_h + 24.0;
+                let card_h = img_h + 22.0;
                 let card_x = (pos.x - card_w * 0.5).clamp(4.0, (w - card_w - 4.0).max(4.0));
-                let card_y = (sub_top - card_h - 4.0).max(track_top + 3.0);
+                let card_y = (track_top + (track_h - card_h) * 0.5).max(track_top + 4.0);
                 let card_rect =
                     Path::rectangle(Point::new(card_x, card_y), Size::new(card_w, card_h));
-                overlay.fill(&card_rect, Color::from_rgba(0.059, 0.063, 0.071, 0.96));
+                overlay.fill(&card_rect, Color::from_rgb(0.055, 0.062, 0.075));
                 overlay.stroke(
                     &card_rect,
                     Stroke::default()
@@ -834,7 +834,7 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
                     content: label,
                     position: Point::new(
                         card_x + (card_w - 78.0).max(6.0) * 0.5,
-                        card_y + img_h + 7.0,
+                        card_y + img_h + 6.0,
                     ),
                     color: theme::TEXT_PRIMARY,
                     size: 10.5.into(),

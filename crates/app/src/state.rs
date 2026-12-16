@@ -3459,6 +3459,16 @@ impl AppState {
                 "j" if !ctrl => self.update(Message::ShuttleReverse),
                 "k" if !ctrl => self.update(Message::TogglePlayPause),
                 "l" if !ctrl => self.update(Message::ShuttleForward),
+                "g" if !ctrl => {
+                    if self.session.as_ref().is_some_and(|s| s.decoder.is_some()) {
+                        self.update(Message::ToggleVerticalGuide)
+                    } else {
+                        Task::none()
+                    }
+                }
+                "1" if !ctrl => self.update(Message::SelectSidebarTab(SidebarTab::Segments)),
+                "2" if !ctrl => self.update(Message::SelectSidebarTab(SidebarTab::Subtitles)),
+                "3" if !ctrl => self.update(Message::SelectSidebarTab(SidebarTab::Streams)),
                 "=" | "+" => self.update(Message::ZoomBy(0.75)),
                 "-" => self.update(Message::ZoomBy(1.33)),
                 "0" => self.update(Message::ZoomFit),
@@ -4631,42 +4641,58 @@ impl AppState {
         );
 
         let guide_9x16_btn = hint::tip_top(
-            button(text("9:16").size(10).font(theme::FONT_MONO_SEMIBOLD))
-                .padding([4, 6])
-                .style(theme::tonal_toggle(self.show_vertical_guide))
-                .on_press_maybe(has_video.then_some(Message::ToggleVerticalGuide)),
+            button(
+                text("9:16 Guide")
+                    .size(10.5)
+                    .font(theme::FONT_MONO_SEMIBOLD),
+            )
+            .padding([3, 7])
+            .style(theme::tonal_toggle(self.show_vertical_guide))
+            .on_press_maybe(has_video.then_some(Message::ToggleVerticalGuide)),
             "9:16 Shorts Safe-Zone Guide",
             "Toggle vertical 9:16 crop overlay and TikTok/Reels/Shorts safe margins over the video preview.",
-            None,
+            Some("G"),
         );
 
-        let audio_speed_cluster = row![guide_9x16_btn, speed_btn, mute_btn, vol_slider]
-            .spacing(4)
+        let audio_speed_cluster = row![speed_btn, mute_btn, vol_slider]
+            .spacing(5)
             .align_y(Alignment::Center);
 
-        let deck_sep = container(rule::vertical(1).style(theme::inset_rule)).height(18);
-        let deck_sep_r = container(rule::vertical(1).style(theme::inset_rule)).height(18);
+        // Tier 1: Playback & Monitoring Transport Deck (always fits comfortably down to 880px width!)
         let transport = container(
             row![
                 tc_zone,
                 container(text("")).width(Length::Fill),
                 playback_cluster,
-                deck_sep,
-                edit_cluster,
                 container(text("")).width(Length::Fill),
                 audio_speed_cluster,
-                deck_sep_r,
-                zoom_cluster,
             ]
-            .spacing(6)
+            .spacing(8)
             .align_y(Alignment::Center),
         )
-        .padding([6, 10])
+        .padding([6, 12])
         .width(Length::Fill)
         .style(theme::transport_deck);
 
+        // Tier 2: Timeline Edit, Snapshot, 9:16 Guide & Zoom Sub-Bar (zero clipping at any DPI!)
+        let sub_sep = container(rule::vertical(1).style(theme::inset_rule)).height(16);
+        let timeline_toolbar = container(
+            row![
+                edit_cluster,
+                container(text("")).width(Length::Fill),
+                guide_9x16_btn,
+                sub_sep,
+                zoom_cluster,
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([4, 12])
+        .width(Length::Fill)
+        .style(theme::menu_bar_surface);
+
         let has_non_empty_subs = sess.subtitles.as_ref().is_some_and(|t| !t.is_empty());
-        let timeline_height = if has_non_empty_subs { 228 } else { 176 };
+        let timeline_height = if has_non_empty_subs { 222 } else { 172 };
         let timeline = container(
             TimelineCanvas {
                 duration: sess.info.duration,
@@ -4694,6 +4720,8 @@ impl AppState {
             viewport_box,
             rule::horizontal(1).style(theme::hairline_rule),
             transport,
+            rule::horizontal(1).style(theme::hairline_rule),
+            timeline_toolbar,
             rule::horizontal(1).style(theme::hairline_rule),
             timeline,
         ]
@@ -5632,5 +5660,22 @@ mod tests {
                 .id,
             c1
         );
+
+        // 4. NLE navigation shortcuts: G toggles 9:16 guide, 1/2/3 switch sidebar tabs, guarded when typing.
+        assert!(!app.show_vertical_guide);
+        let _ = app.handle_shortcut(Key::Character("g".into()), Modifiers::empty());
+        assert!(app.show_vertical_guide);
+        let _ = app.handle_shortcut(Key::Character("3".into()), Modifiers::empty());
+        assert_eq!(app.sidebar_tab, SidebarTab::Streams);
+        let _ = app.handle_shortcut(Key::Character("2".into()), Modifiers::empty());
+        assert_eq!(app.sidebar_tab, SidebarTab::Subtitles);
+        let _ = app.handle_shortcut(Key::Character("1".into()), Modifiers::empty());
+        assert_eq!(app.sidebar_tab, SidebarTab::Segments);
+
+        // Guarded during inline text editing so typing "g" or "3" never steals focus.
+        app.editing_cue = Some((c1, "draft".into()));
+        let _ = app.handle_shortcut(Key::Character("3".into()), Modifiers::empty());
+        assert_eq!(app.sidebar_tab, SidebarTab::Segments);
+        app.editing_cue = None;
     }
 }

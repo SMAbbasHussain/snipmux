@@ -694,7 +694,7 @@ pub fn view_dropdown_overlay<'a, Message: Clone + 'a>(
                 ),
                 menu_item(
                     "9:16 Shorts Safe-Zone Guide",
-                    None,
+                    Some("G"),
                     ctx.has_session && ctx.has_video,
                     ctx.show_vertical_guide,
                     on_command(MenuCommand::ToggleVerticalGuide),
@@ -702,21 +702,21 @@ pub fn view_dropdown_overlay<'a, Message: Clone + 'a>(
                 menu_sep(),
                 menu_item(
                     "Segments Inspector",
-                    None,
+                    Some("1"),
                     true,
                     ctx.sidebar_tab == SidebarTab::Segments,
                     on_command(MenuCommand::SelectSidebarTab(SidebarTab::Segments)),
                 ),
                 menu_item(
                     "Subtitles Workbench",
-                    None,
+                    Some("2"),
                     true,
                     ctx.sidebar_tab == SidebarTab::Subtitles,
                     on_command(MenuCommand::SelectSidebarTab(SidebarTab::Subtitles)),
                 ),
                 menu_item(
                     "Streams Selector",
-                    None,
+                    Some("3"),
                     true,
                     ctx.sidebar_tab == SidebarTab::Streams,
                     on_command(MenuCommand::SelectSidebarTab(SidebarTab::Streams)),
@@ -826,14 +826,16 @@ pub fn view_shortcuts_modal<'a, Message: Clone + 'a>(on_close: Message) -> Eleme
         shortcut_row("I / O", "Set active clip In / Out point"),
         shortcut_row("S", "Split clip at playhead"),
         shortcut_row("M", "Cycle cut mode (KF / Exact / Smart)"),
+        shortcut_row("G", "Toggle 9:16 Shorts safe-zone guide"),
+        shortcut_row("1 / 2 / 3", "Switch Segments / Subtitles / Streams tab"),
         shortcut_row("+ / - / 0", "Zoom timeline in / out / fit"),
         shortcut_row("Ctrl+Z / Ctrl+Y", "Undo / Redo"),
         shortcut_row("Ctrl+O / Ctrl+S", "Open media / Save project"),
         shortcut_row("Ctrl+Shift+S", "Save full-resolution frame snapshot"),
-        shortcut_row("Ctrl+E", "Open lossless export dialog"),
+        shortcut_row("Ctrl+E", "Open export dialog"),
         shortcut_row("F1 / Esc", "Toggle guide / Close dialog"),
     ]
-    .spacing(6)
+    .spacing(5)
     .width(Length::FillPortion(1));
 
     let guide_item = |title: &'static str, detail: &'static str| -> Element<'a, Message> {
@@ -892,7 +894,7 @@ pub fn view_shortcuts_modal<'a, Message: Clone + 'a>(on_close: Message) -> Eleme
 
     let body = row![
         left_col,
-        container(rule::vertical(1).style(theme::hairline_rule)).height(Length::Fixed(276.0)),
+        container(rule::vertical(1).style(theme::hairline_rule)).height(Length::Fixed(310.0)),
         right_col,
     ]
     .spacing(18);
@@ -914,18 +916,23 @@ pub fn view_shortcuts_modal<'a, Message: Clone + 'a>(on_close: Message) -> Eleme
             header,
             rule::horizontal(1).style(theme::hairline_rule),
             container(
-                scrollable(body)
-                    .height(Length::Shrink)
-                    .style(theme::studio_scrollable),
+                scrollable(container(body).padding(Padding {
+                    top: 0.0,
+                    right: 14.0,
+                    bottom: 4.0,
+                    left: 0.0,
+                }))
+                .height(Length::Shrink)
+                .style(theme::studio_scrollable),
             )
-            .max_height(380),
+            .max_height(435),
             rule::horizontal(1).style(theme::hairline_rule),
             footer,
         ]
         .spacing(14),
     )
     .padding(20)
-    .width(680)
+    .width(710)
     .style(theme::modal_card);
 
     opaque(
