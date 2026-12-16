@@ -64,6 +64,24 @@ impl WhisperModelPreset {
             }
         }
     }
+
+    pub fn expected_sha256(self) -> &'static str {
+        match self {
+            Self::TinyEn => "921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f",
+            Self::BaseEn => "a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002",
+            Self::Small => "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b",
+            Self::Medium => "6c14d5adee5f86394037b4e4e8b59f1673b6cee10e3cf0b11bbdbee79c156208",
+        }
+    }
+
+    pub fn expected_size_bytes(self) -> u64 {
+        match self {
+            Self::TinyEn => 77_704_715,
+            Self::BaseEn => 147_964_211,
+            Self::Small => 487_601_967,
+            Self::Medium => 1_533_763_059,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

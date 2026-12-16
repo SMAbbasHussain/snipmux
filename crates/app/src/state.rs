@@ -5,7 +5,7 @@ use crate::widgets::hint;
 use crate::widgets::join_modal::{self, JoinModalAction};
 use crate::widgets::menu_bar::{self, MenuCommand, MenuContext, TopMenu};
 use crate::widgets::segment_list::{self, SegmentAction};
-use crate::widgets::subtitle_panel::{self, SubtitleAction, TranscribePhase};
+use crate::widgets::subtitle_panel::{self, ModelDownloadPhase, SubtitleAction, TranscribePhase};
 use crate::widgets::timeline_canvas::{TimelineCanvas, TimelineEvent, TimelineThumbnail};
 use crate::widgets::track_panel::{self, StreamAction};
 use crate::widgets::video_viewport::VideoViewport;
@@ -21,12 +21,12 @@ use media_core::{
 };
 use media_engine::{
     AudioPlayer, ExportMode, ExportProgress, ExportRequest, HwAccelMode, MasterClock,
-    SmartCutCodecHints, SubtitleExportMode, ThumbnailStrip, ToolPaths, TranscribeProgress,
-    TranscribeRequest, VideoDecoderHandle, WhisperModelPreset, Yuv420Frame, capture_frame_snapshot,
-    default_snapshot_filename, detect_black_frames, detect_scene_changes, discover_local_models,
-    extract_embedded_subtitle, probe_media, ranges_from_split_points, run_batch_join,
-    run_lossless_export, run_whisper_transcription, spawn_thumbnail_extraction,
-    spawn_waveform_extraction,
+    ModelDownloadProgress, SmartCutCodecHints, SubtitleExportMode, ThumbnailStrip, ToolPaths,
+    TranscribeProgress, TranscribeRequest, VideoDecoderHandle, WhisperModelPreset, Yuv420Frame,
+    capture_frame_snapshot, default_snapshot_filename, detect_black_frames, detect_scene_changes,
+    discover_local_models, download_whisper_preset, extract_embedded_subtitle, probe_media,
+    ranges_from_split_points, run_batch_join, run_lossless_export, run_whisper_transcription,
+    spawn_thumbnail_extraction, spawn_waveform_extraction,
 };
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
@@ -104,6 +104,7 @@ pub enum Message {
     SubtitleExportPicked(u64, Option<PathBuf>, SubtitleFormat),
     EmbeddedSubtitleExtracted(u64, Result<SubtitleTrack, String>),
     WhisperModelPicked(Option<PathBuf>),
+    WhisperModelDownloadFinished(u64, Result<PathBuf, String>),
     TranscribeFinished(u64, Result<SubtitleTrack, String>),
     OpenExportModal,
     ExportModal(ExportModalAction),
@@ -253,6 +254,10 @@ pub struct AppState {
     whisper_language: String,
     whisper_use_gpu: bool,
     whisper_model_path: Option<PathBuf>,
+    model_download_job_id: u64,
+    model_download_phase: ModelDownloadPhase,
+    model_download_progress_rx: Option<mpsc::UnboundedReceiver<ModelDownloadProgress>>,
+    model_download_cancel_tx: Option<watch::Sender<bool>>,
     transcribe_phase: TranscribePhase,
     transcribe_progress_rx: Option<mpsc::UnboundedReceiver<TranscribeProgress>>,
     transcribe_cancel_tx: Option<watch::Sender<bool>>,
@@ -267,6 +272,9 @@ impl Drop for AppState {
             let _ = tx.send(true);
         }
         if let Some(tx) = self.transcribe_cancel_tx.take() {
+            let _ = tx.send(true);
+        }
+        if let Some(tx) = self.model_download_cancel_tx.take() {
             let _ = tx.send(true);
         }
     }
@@ -339,6 +347,10 @@ impl AppState {
             whisper_language: "en".to_string(),
             whisper_use_gpu: true,
             whisper_model_path: find_local_model_for_preset(default_preset),
+            model_download_job_id: 0,
+            model_download_phase: ModelDownloadPhase::Idle,
+            model_download_progress_rx: None,
+            model_download_cancel_tx: None,
             transcribe_phase: TranscribePhase::Idle,
             transcribe_progress_rx: None,
             transcribe_cancel_tx: None,
@@ -404,7 +416,11 @@ impl AppState {
                 self.join_phase,
                 ExportPhase::Running(_) | ExportPhase::Cancelling
             )
-            || matches!(self.transcribe_phase, TranscribePhase::Running(_));
+            || matches!(self.transcribe_phase, TranscribePhase::Running(_))
+            || matches!(
+                self.model_download_phase,
+                ModelDownloadPhase::Downloading(_)
+            );
         if has_bg_work {
             Some(Duration::from_millis(50))
         } else {
@@ -1020,6 +1036,16 @@ impl AppState {
                     while let Ok(prog) = rx.try_recv() {
                         if matches!(self.transcribe_phase, TranscribePhase::Running(_)) {
                             self.transcribe_phase = TranscribePhase::Running(prog);
+                        }
+                    }
+                }
+                if let Some(ref mut rx) = self.model_download_progress_rx {
+                    while let Ok(prog) = rx.try_recv() {
+                        if matches!(
+                            self.model_download_phase,
+                            ModelDownloadPhase::Downloading(_)
+                        ) {
+                            self.model_download_phase = ModelDownloadPhase::Downloading(prog);
                         }
                     }
                 }
@@ -1856,12 +1882,44 @@ impl AppState {
 
             Message::WhisperModelPicked(Some(path)) => {
                 self.whisper_model_path = Some(path.clone());
+                self.model_download_phase = ModelDownloadPhase::Idle;
                 self.status_message = Some(format!(
                     "Selected Whisper model: {}",
                     path.file_name()
                         .and_then(|n| n.to_str())
                         .unwrap_or("model.bin")
                 ));
+                Task::none()
+            }
+
+            Message::WhisperModelDownloadFinished(job_id, res) => {
+                if job_id != self.model_download_job_id {
+                    return Task::none();
+                }
+                self.model_download_cancel_tx = None;
+                self.model_download_progress_rx = None;
+                match res {
+                    Ok(path) => {
+                        self.model_download_phase = ModelDownloadPhase::Idle;
+                        self.whisper_model_path = Some(path.clone());
+                        self.status_message = Some(format!(
+                            "Downloaded & verified Whisper model: {}",
+                            path.file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("model.bin")
+                        ));
+                    }
+                    Err(err) => {
+                        if err.contains("cancelled") {
+                            self.model_download_phase = ModelDownloadPhase::Idle;
+                            self.status_message = Some("Whisper model download cancelled".into());
+                        } else {
+                            self.model_download_phase = ModelDownloadPhase::Error(err.clone());
+                            self.status_message =
+                                Some(format!("Whisper model download failed: {err}"));
+                        }
+                    }
+                }
                 Task::none()
             }
 
@@ -3037,6 +3095,12 @@ impl AppState {
             SubtitleAction::SetWhisperPreset(preset) => {
                 self.whisper_preset = preset;
                 self.whisper_model_path = find_local_model_for_preset(preset);
+                if !matches!(
+                    self.model_download_phase,
+                    ModelDownloadPhase::Downloading(_)
+                ) {
+                    self.model_download_phase = ModelDownloadPhase::Idle;
+                }
                 Task::none()
             }
             SubtitleAction::CycleWhisperLanguage => {
@@ -3063,6 +3127,49 @@ impl AppState {
                 },
                 Message::WhisperModelPicked,
             ),
+            SubtitleAction::DownloadWhisperModel => {
+                if matches!(
+                    self.model_download_phase,
+                    ModelDownloadPhase::Downloading(_)
+                ) {
+                    return Task::none();
+                }
+                self.model_download_job_id = self.model_download_job_id.saturating_add(1);
+                let job_id = self.model_download_job_id;
+                if let Some(tx) = self.model_download_cancel_tx.take() {
+                    let _ = tx.send(true);
+                }
+                let preset = self.whisper_preset;
+                let (prog_tx, prog_rx) = mpsc::unbounded_channel();
+                let (cancel_tx, cancel_rx) = watch::channel(false);
+                self.model_download_progress_rx = Some(prog_rx);
+                self.model_download_cancel_tx = Some(cancel_tx);
+                self.model_download_phase =
+                    ModelDownloadPhase::Downloading(ModelDownloadProgress {
+                        downloaded_bytes: 0,
+                        total_bytes: Some(preset.expected_size_bytes()),
+                        fraction: 0.0,
+                        status: format!("Starting download of {}…", preset.filename()),
+                    });
+                Task::perform(
+                    async move {
+                        download_whisper_preset(preset, prog_tx, cancel_rx)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    move |res| Message::WhisperModelDownloadFinished(job_id, res),
+                )
+            }
+            SubtitleAction::CancelWhisperDownload => {
+                self.model_download_job_id = self.model_download_job_id.saturating_add(1);
+                if let Some(tx) = self.model_download_cancel_tx.take() {
+                    let _ = tx.send(true);
+                }
+                self.model_download_progress_rx = None;
+                self.model_download_phase = ModelDownloadPhase::Idle;
+                self.status_message = Some("Whisper model download cancelled".into());
+                Task::none()
+            }
             SubtitleAction::StartTranscribe => {
                 let (Some(tools), Some(sess), Some(model_path)) = (
                     self.tools.clone(),
@@ -4515,6 +4622,7 @@ impl AppState {
                 &self.whisper_language,
                 self.whisper_use_gpu,
                 self.whisper_model_path.as_deref(),
+                &self.model_download_phase,
                 &self.transcribe_phase,
                 Message::Subtitle,
             ),

@@ -6,7 +6,7 @@ use iced::widget::{
 };
 use iced::{Alignment, Element, Font, Length};
 use media_core::{SubtitleFormat, SubtitleIssue, SubtitleIssueKind, SubtitleTrack, TimestampUs};
-use media_engine::{TranscribeProgress, WhisperModelPreset};
+use media_engine::{ModelDownloadProgress, TranscribeProgress, WhisperModelPreset};
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -37,8 +37,18 @@ pub enum SubtitleAction {
     CycleWhisperLanguage,
     ToggleWhisperGpu,
     PickWhisperModelFile,
+    DownloadWhisperModel,
+    CancelWhisperDownload,
     StartTranscribe,
     CancelTranscribe,
+}
+
+#[derive(Debug, Clone, Default)]
+pub enum ModelDownloadPhase {
+    #[default]
+    Idle,
+    Downloading(ModelDownloadProgress),
+    Error(String),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -80,15 +90,19 @@ pub fn view<'a, Message: Clone + 'a>(
     whisper_language: &'a str,
     whisper_use_gpu: bool,
     whisper_model_path: Option<&'a Path>,
+    model_download_phase: &'a ModelDownloadPhase,
     transcribe_phase: &'a TranscribePhase,
     on_action: impl Fn(SubtitleAction) -> Message + Copy + 'a,
 ) -> Element<'a, Message> {
     let cue_count = track.map_or(0, SubtitleTrack::len);
     let issue_count = issues.len();
     let is_transcribing = matches!(transcribe_phase, TranscribePhase::Running(_));
+    let is_downloading = matches!(model_download_phase, ModelDownloadPhase::Downloading(_));
+    let whisper_busy = is_transcribing || is_downloading;
     let show_whisper_body = whisper_expanded
-        || is_transcribing
-        || matches!(transcribe_phase, TranscribePhase::Error(_));
+        || whisper_busy
+        || matches!(transcribe_phase, TranscribePhase::Error(_))
+        || matches!(model_download_phase, ModelDownloadPhase::Error(_));
 
     let issue_badge = if issue_count == 0 {
         container(text("Clean").size(9.5).font(theme::FONT_MONO_MEDIUM))
@@ -250,8 +264,7 @@ pub fn view<'a, Message: Clone + 'a>(
                 .width(Length::Fill)
                 .style(theme::segmented_item(active))
                 .on_press_maybe(
-                    (!is_transcribing)
-                        .then(|| on_action(SubtitleAction::SetWhisperPreset(*preset))),
+                    (!whisper_busy).then(|| on_action(SubtitleAction::SetWhisperPreset(*preset))),
                 ),
             );
         }
@@ -306,7 +319,7 @@ pub fn view<'a, Message: Clone + 'a>(
                     .padding([4, 8])
                     .style(theme::secondary_button)
                     .on_press_maybe(
-                        (!is_transcribing).then(|| on_action(SubtitleAction::PickWhisperModelFile)),
+                        (!whisper_busy).then(|| on_action(SubtitleAction::PickWhisperModelFile)),
                     ),
                 "Select Local Whisper Model",
                 "Choose a downloaded GGML Whisper model (.bin) file from your computer.",
@@ -316,15 +329,90 @@ pub fn view<'a, Message: Clone + 'a>(
         .spacing(5)
         .align_y(Alignment::Center);
 
-        whisper_col = whisper_col.push(preset_track).push(whisper_controls).push(
-            text(model_label).size(10).font(Font::MONOSPACE).color(
+        whisper_col = whisper_col.push(preset_track).push(whisper_controls);
+
+        match model_download_phase {
+            ModelDownloadPhase::Downloading(dl) => {
+                whisper_col = whisper_col
+                    .push(
+                        progress_bar(0.0..=1.0, dl.fraction)
+                            .girth(6)
+                            .style(theme::studio_progress_bar),
+                    )
+                    .push(
+                        row![
+                            text(&dl.status).size(10.0).color(theme::TEXT_SECONDARY),
+                            container(text("")).width(Length::Fill),
+                            button(text("Cancel").size(10.0))
+                                .padding([2, 7])
+                                .style(theme::danger_button)
+                                .on_press(on_action(SubtitleAction::CancelWhisperDownload)),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    );
+            }
+            ModelDownloadPhase::Error(err) => {
+                whisper_col = whisper_col
+                    .push(
+                        container(
+                            text(err)
+                                .size(10)
+                                .font(Font::MONOSPACE)
+                                .color(theme::ACCENT_RAZOR),
+                        )
+                        .padding([5, 7])
+                        .width(Length::Fill)
+                        .style(theme::callout_banner(theme::ACCENT_RAZOR)),
+                    )
+                    .push(hint::tip_left(
+                        button(
+                            text(format!("Retry Download ({})", whisper_preset.label()))
+                                .size(10.5)
+                                .font(theme::FONT_UI_MEDIUM)
+                                .align_x(Alignment::Center)
+                                .width(Length::Fill),
+                        )
+                        .padding([5, 8])
+                        .width(Length::Fill)
+                        .style(theme::secondary_button)
+                        .on_press(on_action(SubtitleAction::DownloadWhisperModel)),
+                        "Download Verified Whisper Model",
+                        "Downloads the official GGML model from Hugging Face with SHA-256 checksum verification.",
+                        None,
+                    ));
+            }
+            ModelDownloadPhase::Idle => {
                 if whisper_model_path.is_some() {
-                    theme::TEXT_MUTED
+                    whisper_col = whisper_col.push(
+                        text(model_label)
+                            .size(10)
+                            .font(Font::MONOSPACE)
+                            .color(theme::TEXT_MUTED),
+                    );
                 } else {
-                    theme::ACCENT_AMBER
-                },
-            ),
-        );
+                    whisper_col = whisper_col.push(hint::tip_left(
+                        button(
+                            text(format!("Download {}", whisper_preset.label()))
+                                .size(10.5)
+                                .font(theme::FONT_UI_SEMIBOLD)
+                                .align_x(Alignment::Center)
+                                .width(Length::Fill),
+                        )
+                        .padding([5, 8])
+                        .width(Length::Fill)
+                        .style(theme::tonal_toggle(true))
+                        .on_press_maybe(
+                            (!is_transcribing)
+                                .then(|| on_action(SubtitleAction::DownloadWhisperModel)),
+                        ),
+                        "One-Click Whisper Model Download",
+                        "Downloads the official GGML model locally with live progress and SHA-256 verification.",
+                        None,
+                    ));
+                }
+            }
+        }
 
         match transcribe_phase {
             TranscribePhase::Running(prog) => {
