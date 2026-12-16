@@ -1,16 +1,17 @@
 use crate::MediaEngineError;
 use crate::discovery::{ToolPaths, configure_command};
 use crate::hw_encode::{
-    DetectedHwEncoders, HwEncodeBackend, build_h264_encode_args, build_hevc_encode_args,
-    detect_hw_encoders,
+    DetectedHwEncoders, HwEncodeBackend, build_av1_encode_args, build_h264_encode_args,
+    build_hevc_encode_args, build_prores_encode_args, detect_hw_encoders,
 };
 use crate::subtitles::{SubtitleExportMode, apply_subtitle_to_clip_with_video_flag, replace_file};
 use media_core::{
     AudioExportFormat, AudioFilterPlan, AudioProcessingOptions, CaptionStylePreset, Chapter,
     ContainerMetadata, DEFAULT_FILENAME_TEMPLATE, EffectiveSegment, ExportPreset, ExternalTrack,
     ExternalTrackKind, MediaInfo, Rotation, SmartCutPlan, StreamMetadataOverride, SubtitleTrack,
-    TimeRange, TimestampUs, TrackKind, VideoEffects, build_audio_filter_plan,
-    build_video_fx_filter_complex, compute_target_video_bitrate_kbps, demux_extension_for_track,
+    TimeRange, TimestampUs, TrackKind, TranscodeOptions, VideoCodecChoice, VideoEffects,
+    build_audio_fade_filter, build_audio_filter_plan, build_video_fx_filter_complex,
+    build_video_transcode_filter, compute_target_video_bitrate_kbps, demux_extension_for_track,
     format_segment_filename, remap_chapters_for_merged_ranges, serialize_ffmetadata,
 };
 use std::collections::{BTreeMap, HashMap};
@@ -297,6 +298,8 @@ pub struct ExportRequest {
     /// Per-source-stream metadata, disposition (`default`/`forced`), and sync delay (`±ms`) overrides,
     /// keyed by source stream index (`TrackInfo::index`).
     pub stream_overrides: BTreeMap<usize, StreamMetadataOverride>,
+    /// Custom transcode codec/CRF/bitrate/resolution, HDR→SDR tone-map, and video/audio fade options.
+    pub transcode: TranscodeOptions,
 }
 
 impl Default for ExportRequest {
@@ -325,6 +328,7 @@ impl Default for ExportRequest {
             cover_frame_pts: None,
             external_tracks: Vec::new(),
             stream_overrides: BTreeMap::new(),
+            transcode: TranscodeOptions::default(),
         }
     }
 }
@@ -489,6 +493,14 @@ pub async fn run_lossless_export(
     let has_audio_stream = !selected_audio_streams.is_empty();
     let hw_enc = if req.use_hw_encode {
         detect_hw_encoders(tools).await
+    } else if req.export_preset == ExportPreset::CustomTranscode
+        && req.transcode.codec == VideoCodecChoice::Av1
+    {
+        let probed = detect_hw_encoders(tools).await;
+        DetectedHwEncoders {
+            cpu_av1: probed.cpu_av1,
+            ..DetectedHwEncoders::default()
+        }
     } else {
         DetectedHwEncoders::default()
     };
@@ -581,6 +593,7 @@ pub async fn run_lossless_export(
                 clip_path,
                 ExportPreset::Shorts9x16,
                 req.shorts_crop_x,
+                &req.transcode,
                 hw_enc,
                 dur,
                 has_audio_stream,
@@ -700,14 +713,19 @@ pub async fn run_lossless_export(
         }
     }
 
-    // Apply post-subtitle delivery presets (Discord 10 MB, Animated GIF, Animated WebP, H.265 Archive).
-    if matches!(
+    // Apply post-subtitle delivery presets (Discord 10 MB, Animated GIF, Animated WebP, H.265 Archive,
+    // Custom Transcode workbench, or Lossless with standalone HDR→SDR / fade-in/out filters).
+    let run_post_video_preset = matches!(
         req.export_preset,
         ExportPreset::Discord10MB
             | ExportPreset::AnimatedGif
             | ExportPreset::AnimatedWebp
             | ExportPreset::HevcArchive
-    ) {
+            | ExportPreset::CustomTranscode
+    ) || (req.export_preset == ExportPreset::LosslessCopy
+        && req.transcode.has_video_post_filters()
+        && has_video_stream);
+    if run_post_video_preset {
         if !has_video_stream {
             return Err(MediaEngineError::InvalidExport(format!(
                 "{} preset requires a video stream",
@@ -750,7 +768,11 @@ pub async fn run_lossless_export(
                 total_segments: total,
                 status: format!(
                     "Encoding {} ({}/{total})…",
-                    req.export_preset.short_label(),
+                    if req.export_preset == ExportPreset::LosslessCopy {
+                        "HDR/Fades"
+                    } else {
+                        req.export_preset.short_label()
+                    },
                     i + 1
                 ),
             });
@@ -764,6 +786,7 @@ pub async fn run_lossless_export(
                 &target_path,
                 req.export_preset,
                 req.shorts_crop_x,
+                &req.transcode,
                 hw_enc,
                 dur,
                 has_audio_stream,
@@ -1528,6 +1551,7 @@ async fn apply_export_preset(
     output_path: &Path,
     preset: ExportPreset,
     shorts_crop_x: f32,
+    transcode: &TranscodeOptions,
     hw_enc: DetectedHwEncoders,
     duration: TimestampUs,
     has_audio: bool,
@@ -1539,6 +1563,7 @@ async fn apply_export_preset(
         output_path,
         preset,
         shorts_crop_x,
+        transcode,
         hw_enc,
         duration,
         has_audio,
@@ -1557,7 +1582,11 @@ async fn apply_export_preset(
             output_path,
             preset,
             shorts_crop_x,
-            DetectedHwEncoders::default(),
+            transcode,
+            DetectedHwEncoders {
+                cpu_av1: hw_enc.cpu_av1,
+                ..DetectedHwEncoders::default()
+            },
             duration,
             has_audio,
             cancel_rx,
@@ -1574,6 +1603,7 @@ async fn run_export_preset_once(
     output_path: &Path,
     preset: ExportPreset,
     shorts_crop_x: f32,
+    transcode: &TranscodeOptions,
     hw_enc: DetectedHwEncoders,
     duration: TimestampUs,
     has_audio: bool,
@@ -1594,38 +1624,107 @@ async fn run_export_preset_once(
     cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
         .arg(input_path);
 
+    let extra_vf =
+        build_video_transcode_filter(transcode, preset == ExportPreset::CustomTranscode, duration);
+    let extra_af = if has_audio {
+        build_audio_fade_filter(transcode.fade_in_ms, transcode.fade_out_ms, duration)
+    } else {
+        None
+    };
+    let mp4_out = is_mp4_family(dest);
+
     match preset {
-        ExportPreset::LosslessCopy => return Ok(()),
+        ExportPreset::LosslessCopy => {
+            if !transcode.has_video_post_filters() {
+                return Ok(());
+            }
+            cmd.args(["-map", "0:v:0", "-map", "0:a?", "-map", "0:s?"]);
+            if let Some(ref vf) = extra_vf {
+                cmd.args(["-vf", vf]);
+            }
+            let enc_args = build_h264_encode_args(hw_enc.h264, 18, None);
+            cmd.args(&enc_args);
+            if let Some(ref af) = extra_af {
+                cmd.args(["-af", af, "-c:a", "aac", "-b:a", "192k"]);
+            } else {
+                cmd.args(["-c:a", "copy"]);
+            }
+            cmd.args(["-c:s", "copy"]);
+            if mp4_out {
+                cmd.args(["-movflags", "+faststart"]);
+            }
+        }
+        ExportPreset::CustomTranscode => {
+            cmd.args(["-map", "0:v:0", "-map", "0:a?", "-map", "0:s?"]);
+            if let Some(ref vf) = extra_vf {
+                cmd.args(["-vf", vf]);
+            }
+            let kbps = transcode.target_bitrate_kbps();
+            let enc_args = match transcode.codec {
+                VideoCodecChoice::H264 => build_h264_encode_args(hw_enc.h264, transcode.crf, kbps),
+                VideoCodecChoice::Hevc => build_hevc_encode_args(hw_enc.hevc, transcode.crf),
+                VideoCodecChoice::Av1 => {
+                    build_av1_encode_args(hw_enc.av1, hw_enc.cpu_av1, transcode.crf, kbps)
+                }
+                VideoCodecChoice::ProRes422 => build_prores_encode_args(),
+            };
+            cmd.args(&enc_args);
+            if let Some(ref af) = extra_af {
+                if transcode.codec == VideoCodecChoice::ProRes422 {
+                    cmd.args(["-af", af, "-c:a", "pcm_s16le"]);
+                } else {
+                    cmd.args(["-af", af, "-c:a", "aac", "-b:a", "192k"]);
+                }
+            } else {
+                cmd.args(["-c:a", "copy"]);
+            }
+            cmd.args(["-c:s", "copy"]);
+            if mp4_out {
+                cmd.args(["-movflags", "+faststart"]);
+            }
+        }
         ExportPreset::Discord10MB => {
             let audio_kbps = if has_audio { 96 } else { 0 };
             let video_kbps = compute_target_video_bitrate_kbps(9_500_000, duration, audio_kbps);
             cmd.args(["-map", "0:v:0", "-map", "0:a?"]);
+            let mut vfs = Vec::new();
+            if let Some(ref ef) = extra_vf {
+                vfs.push(ef.clone());
+            }
             if video_kbps < 900 {
-                cmd.args(["-vf", "scale='min(1280,iw)':-2:flags=lanczos"]);
+                vfs.push("scale='min(1280,iw)':-2:flags=lanczos".to_string());
+            }
+            if !vfs.is_empty() {
+                cmd.args(["-vf", &vfs.join(",")]);
             }
             let enc_args = build_h264_encode_args(hw_enc.h264, 23, Some(video_kbps));
             cmd.args(&enc_args);
             if has_audio {
+                if let Some(ref af) = extra_af {
+                    cmd.args(["-af", af]);
+                }
                 cmd.args(["-c:a", "aac", "-b:a", "96k", "-ac", "2"]);
             }
             cmd.args(["-movflags", "+faststart"]);
         }
         ExportPreset::AnimatedGif => {
+            let prefix = extra_vf.map(|f| format!("{f},")).unwrap_or_default();
             cmd.args([
                 "-an",
                 "-sn",
                 "-vf",
-                "fps=12,scale='min(640,iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3",
+                &format!("{prefix}fps=12,scale='min(640,iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3"),
                 "-loop",
                 "0",
             ]);
         }
         ExportPreset::AnimatedWebp => {
+            let prefix = extra_vf.map(|f| format!("{f},")).unwrap_or_default();
             cmd.args([
                 "-an",
                 "-sn",
                 "-vf",
-                "fps=15,scale='min(720,iw)':-1:flags=lanczos",
+                &format!("{prefix}fps=15,scale='min(720,iw)':-1:flags=lanczos"),
                 "-c:v",
                 "libwebp",
                 "-lossless",
@@ -1640,16 +1739,33 @@ async fn run_export_preset_once(
         }
         ExportPreset::HevcArchive => {
             let enc_args = build_hevc_encode_args(hw_enc.hevc, 24);
-            cmd.args(["-map", "0:v:0", "-map", "0:a?", "-map", "0:s?"])
-                .args(&enc_args)
-                .args(["-c:a", "copy", "-c:s", "copy", "-movflags", "+faststart"]);
+            cmd.args(["-map", "0:v:0", "-map", "0:a?", "-map", "0:s?"]);
+            if let Some(ref vf) = extra_vf {
+                cmd.args(["-vf", vf]);
+            }
+            cmd.args(&enc_args);
+            if let Some(ref af) = extra_af {
+                cmd.args(["-af", af, "-c:a", "aac", "-b:a", "192k"]);
+            } else {
+                cmd.args(["-c:a", "copy"]);
+            }
+            cmd.args(["-c:s", "copy", "-movflags", "+faststart"]);
         }
         ExportPreset::Shorts9x16 => {
-            let vf = build_shorts_9x16_filter(shorts_crop_x);
+            let base_vf = build_shorts_9x16_filter(shorts_crop_x);
+            let vf = match extra_vf {
+                Some(ef) => format!("{ef},{base_vf}"),
+                None => base_vf,
+            };
             let enc_args = build_h264_encode_args(hw_enc.h264, 19, None);
             cmd.args(["-map", "0:v:0", "-map", "0:a?", "-vf", &vf])
-                .args(&enc_args)
-                .args(["-c:a", "copy", "-movflags", "+faststart"]);
+                .args(&enc_args);
+            if let Some(ref af) = extra_af {
+                cmd.args(["-af", af, "-c:a", "aac", "-b:a", "192k"]);
+            } else {
+                cmd.args(["-c:a", "copy"]);
+            }
+            cmd.args(["-movflags", "+faststart"]);
         }
         ExportPreset::AudioOnly(_) => return Ok(()),
     }

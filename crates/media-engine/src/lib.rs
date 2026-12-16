@@ -33,8 +33,8 @@ pub use export::{
 };
 pub use ffprobe::probe_with_ffprobe;
 pub use hw_encode::{
-    DetectedHwEncoders, HwEncodeBackend, build_h264_encode_args, build_hevc_encode_args,
-    detect_hw_encoders,
+    CpuAv1Encoder, DetectedHwEncoders, HwEncodeBackend, build_av1_encode_args,
+    build_h264_encode_args, build_hevc_encode_args, build_prores_encode_args, detect_hw_encoders,
 };
 pub use join::run_batch_join;
 pub use model_manager::{

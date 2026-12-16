@@ -8,8 +8,8 @@ use iced::widget::{
 use iced::{Alignment, Element, Font, Length};
 use media_core::{
     AudioExportFormat, AudioProcessingOptions, CaptionStylePreset, ContainerMetadata, CutMode,
-    EffectiveSegment, ExportPreset, Rotation, SubtitleFormat, TimestampUs, format_bytes_human,
-    format_segment_filename,
+    EffectiveSegment, ExportPreset, ResolutionScale, Rotation, SubtitleFormat, TimestampUs,
+    TranscodeOptions, VideoCodecChoice, format_bytes_human, format_segment_filename,
 };
 use media_engine::{ExportMode, ExportProgress, SubtitleExportMode};
 use std::path::PathBuf;
@@ -28,8 +28,15 @@ pub enum ExportModalAction {
     SetMetadataTitle(String),
     ToggleWriteChapters(bool),
     ToggleMixAudioTracks(bool),
+    ToggleVoiceDenoise(bool),
     ToggleNormalizeLufs(bool),
     ToggleHwEncode(bool),
+    SetTranscodeCodec(VideoCodecChoice),
+    AdjustTranscodeCrf(i32),
+    AdjustTranscodeBitrateMbps(i32),
+    SetResolutionScale(ResolutionScale),
+    ToggleHdrToSdr(bool),
+    SetFadeDurationMs(u32),
     SetSpeedFactor(f64),
     ToggleReverse(bool),
     ToggleEmbedCoverFrame(bool),
@@ -70,6 +77,7 @@ pub fn view<'a, Message: Clone + 'a>(
     write_chapters: bool,
     has_video_fx: bool,
     audio_options: &'a AudioProcessingOptions,
+    transcode: &'a TranscodeOptions,
     use_hw_encode: bool,
     detected_hw_badge: Option<&'a str>,
     speed_factor: f64,
@@ -381,6 +389,14 @@ pub fn view<'a, Message: Clone + 'a>(
                     .size(14)
                     .text_size(11.5)
                     .style(theme::studio_checkbox),
+                checkbox(audio_options.voice_denoise)
+                    .label("Voice denoise (80 Hz high-pass + FFT noise reduction)")
+                    .on_toggle_maybe((!is_running).then_some(move |v| {
+                        on_action(ExportModalAction::ToggleVoiceDenoise(v))
+                    }),)
+                    .size(14)
+                    .text_size(11.5)
+                    .style(theme::studio_checkbox),
             ]
             .spacing(5);
         if selected_audio_count >= 2 {
@@ -424,6 +440,161 @@ pub fn view<'a, Message: Clone + 'a>(
         .spacing(8)
         .align_y(Alignment::Center);
         body = body.push(setting_row("GPU encode", hw_row.into()));
+    }
+
+    if export_preset == ExportPreset::CustomTranscode && has_video_stream {
+        let mut codec_btns = row![].spacing(2);
+        for &codec in VideoCodecChoice::ALL {
+            let active = transcode.codec == codec;
+            codec_btns = codec_btns.push(
+                button(text(codec.label()).size(10.5).font(if active {
+                    theme::FONT_MONO_SEMIBOLD
+                } else {
+                    Font::MONOSPACE
+                }))
+                .padding([4, 8])
+                .style(theme::segmented_item(active))
+                .on_press_maybe(
+                    (!is_running).then(|| on_action(ExportModalAction::SetTranscodeCodec(codec))),
+                ),
+            );
+        }
+        let mut scale_btns = row![].spacing(2);
+        for &res in ResolutionScale::ALL {
+            let active = transcode.resolution == res;
+            scale_btns = scale_btns.push(
+                button(text(res.label()).size(10.5).font(if active {
+                    theme::FONT_MONO_SEMIBOLD
+                } else {
+                    Font::MONOSPACE
+                }))
+                .padding([4, 7])
+                .style(theme::segmented_item(active))
+                .on_press_maybe(
+                    (!is_running).then(|| on_action(ExportModalAction::SetResolutionScale(res))),
+                ),
+            );
+        }
+        let crf_row =
+            if transcode.codec == VideoCodecChoice::ProRes422 {
+                row![
+                    text("ProRes 422 (yuv422p10le intermediate)")
+                        .size(11)
+                        .font(Font::MONOSPACE)
+                        .color(theme::TEXT_MUTED),
+                ]
+            } else {
+                let mbps_label = if transcode.target_bitrate_mbps == 0 {
+                    "Auto".to_string()
+                } else {
+                    format!("{} Mbps", transcode.target_bitrate_mbps)
+                };
+                row![
+                    text("CRF").size(10.5).color(theme::TEXT_MUTED),
+                    button(text("−").size(11).font(Font::MONOSPACE))
+                        .padding([2, 7])
+                        .style(theme::secondary_button)
+                        .on_press_maybe(
+                            (!is_running)
+                                .then(|| on_action(ExportModalAction::AdjustTranscodeCrf(-2))),
+                        ),
+                    text(format!("{}", transcode.crf))
+                        .size(11)
+                        .font(theme::FONT_MONO_SEMIBOLD)
+                        .color(theme::ACCENT_TEAL),
+                    button(text("+").size(11).font(Font::MONOSPACE))
+                        .padding([2, 7])
+                        .style(theme::secondary_button)
+                        .on_press_maybe(
+                            (!is_running)
+                                .then(|| on_action(ExportModalAction::AdjustTranscodeCrf(2))),
+                        ),
+                    container(text("")).width(Length::Fixed(10.0)),
+                    text("Bitrate").size(10.5).color(theme::TEXT_MUTED),
+                    button(text("−").size(11).font(Font::MONOSPACE))
+                        .padding([2, 7])
+                        .style(theme::secondary_button)
+                        .on_press_maybe((!is_running).then(|| {
+                            on_action(ExportModalAction::AdjustTranscodeBitrateMbps(-2))
+                        })),
+                    text(mbps_label)
+                        .size(10.5)
+                        .font(theme::FONT_MONO_SEMIBOLD)
+                        .color(if transcode.target_bitrate_mbps > 0 {
+                            theme::ACCENT_TEAL
+                        } else {
+                            theme::TEXT_SECONDARY
+                        }),
+                    button(text("+").size(11).font(Font::MONOSPACE))
+                        .padding([2, 7])
+                        .style(theme::secondary_button)
+                        .on_press_maybe((!is_running).then(|| {
+                            on_action(ExportModalAction::AdjustTranscodeBitrateMbps(2))
+                        })),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center)
+            };
+
+        let quality_col = column![
+            row![
+                container(codec_btns)
+                    .padding(2)
+                    .style(theme::segmented_track),
+            ],
+            crf_row,
+            container(scale_btns)
+                .padding(2)
+                .style(theme::segmented_track),
+        ]
+        .spacing(6);
+        body = body.push(setting_row("Custom enc", quality_col.into()));
+    }
+
+    if has_video_stream && !export_preset.is_audio_only() {
+        let mut fade_btns = row![].spacing(2);
+        for &(ms, lbl) in &[
+            (0u32, "Off"),
+            (300u32, "0.3s"),
+            (500u32, "0.5s"),
+            (1000u32, "1.0s"),
+        ] {
+            let active = transcode.fade_in_ms == ms && transcode.fade_out_ms == ms;
+            fade_btns = fade_btns.push(hint::tip_top(
+                button(text(lbl).size(10.5).font(if active {
+                    theme::FONT_MONO_SEMIBOLD
+                } else {
+                    Font::MONOSPACE
+                }))
+                .padding([3, 7])
+                .style(theme::segmented_item(active))
+                .on_press_maybe(
+                    (!is_running).then(|| on_action(ExportModalAction::SetFadeDurationMs(ms))),
+                ),
+                "Video & Audio Fade In/Out",
+                "Apply smooth fade-in at clip start and fade-out at clip end (Off keeps zero-reencode stream copy).",
+                None,
+            ));
+        }
+        let color_fade_row = row![
+            checkbox(transcode.hdr_to_sdr)
+                .label("HDR → SDR")
+                .on_toggle_maybe(
+                    (!is_running)
+                        .then_some(move |v| on_action(ExportModalAction::ToggleHdrToSdr(v))),
+                )
+                .size(14)
+                .text_size(11.5)
+                .style(theme::studio_checkbox),
+            container(text("")).width(Length::Fixed(8.0)),
+            text("Fades").size(10.5).color(theme::TEXT_MUTED),
+            container(fade_btns)
+                .padding(2)
+                .style(theme::segmented_track),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        body = body.push(setting_row("Color / Fade", color_fade_row.into()));
     }
 
     if !export_preset.is_audio_only() {
@@ -491,7 +662,8 @@ pub fn view<'a, Message: Clone + 'a>(
         body = body.push(setting_row("Cover art", cover_toggle.into()));
     }
 
-    if export_preset == ExportPreset::LosslessCopy {
+    if export_preset == ExportPreset::LosslessCopy || export_preset == ExportPreset::CustomTranscode
+    {
         body = body.push(setting_row("Container", container_control.into()));
     } else if let Some(ext) = export_preset.fixed_extension() {
         body = body.push(setting_row(

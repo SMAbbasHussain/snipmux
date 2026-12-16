@@ -1476,3 +1476,119 @@ async fn test_external_tracks_stream_delay_flags_and_demux_all() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn test_custom_transcode_scale_hdr_to_sdr_fades_and_voice_denoise() {
+    let tools = ToolPaths::discover(None).expect("ffmpeg + ffprobe must be installed");
+    let dir = std::env::temp_dir().join("snipmux_custom_transcode_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let input = dir.join("src_1080.mp4");
+    let st = Command::new(&tools.ffmpeg)
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=640x360:rate=25:duration=3",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=3",
+            "-c:v",
+            "libx264",
+            "-g",
+            "25",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            input.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    let info = probe_media(&tools, &input).await.unwrap();
+    let cut = CutList::new(info.duration);
+    let eff = cut.effective_cut_ranges(&info.keyframes, SnapMode::Exact);
+
+    // 1. Custom transcode with H.264 CRF 24 + 480p max height + HDR->SDR tone-map + 300ms fades + voice denoise!
+    let custom_out = dir.join("custom_hdr_fade.mp4");
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let (_c, crx) = watch::channel(false);
+    run_lossless_export(
+        &tools,
+        ExportRequest {
+            input: input.clone(),
+            output: custom_out.clone(),
+            segments: eff.clone(),
+            smart_cut_hints: SmartCutCodecHints::from_media_info(&info),
+            selected_streams: info.default_selected_streams(),
+            mode: ExportMode::Merge,
+            export_preset: media_core::ExportPreset::CustomTranscode,
+            transcode: media_core::TranscodeOptions {
+                codec: media_core::VideoCodecChoice::H264,
+                crf: 24,
+                target_bitrate_mbps: 0,
+                resolution: media_core::ResolutionScale::P480,
+                hdr_to_sdr: true,
+                fade_in_ms: 300,
+                fade_out_ms: 300,
+            },
+            audio_options: media_core::AudioProcessingOptions {
+                voice_denoise: true,
+                ..Default::default()
+            },
+            ..ExportRequest::default()
+        },
+        tx,
+        crx,
+    )
+    .await
+    .unwrap();
+
+    let out_info = probe_with_ffprobe(&tools, &custom_out).await.unwrap();
+    assert!(out_info.primary_video_track().is_some());
+    assert!(out_info.primary_audio_track().is_some());
+    assert!((out_info.duration.as_secs_f64() - 3.0).abs() < 0.45);
+
+    // 2. ProRes 422 editing intermediate into `.mov` container.
+    let prores_out = dir.join("intermediate.mov");
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    let (_c2, crx2) = watch::channel(false);
+    run_lossless_export(
+        &tools,
+        ExportRequest {
+            input,
+            output: prores_out.clone(),
+            segments: eff,
+            smart_cut_hints: SmartCutCodecHints::from_media_info(&info),
+            selected_streams: info.default_selected_streams(),
+            mode: ExportMode::Merge,
+            export_preset: media_core::ExportPreset::CustomTranscode,
+            transcode: media_core::TranscodeOptions {
+                codec: media_core::VideoCodecChoice::ProRes422,
+                ..Default::default()
+            },
+            ..ExportRequest::default()
+        },
+        tx2,
+        crx2,
+    )
+    .await
+    .unwrap();
+    let prores_info = probe_with_ffprobe(&tools, &prores_out).await.unwrap();
+    assert_eq!(
+        prores_info
+            .primary_video_track()
+            .map(|t| t.codec_name.as_str()),
+        Some("prores")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -21,8 +21,9 @@ pub use cutlist_export::{
     export_youtube_chapters, format_smpte_tc, format_youtube_ts,
 };
 pub use export_preset::{
-    AudioExportFormat, AudioFilterPlan, AudioProcessingOptions, ExportPreset,
-    build_audio_filter_plan, compute_target_video_bitrate_kbps, estimate_export_bytes,
+    AudioExportFormat, AudioFilterPlan, AudioProcessingOptions, ExportPreset, ResolutionScale,
+    TranscodeOptions, VideoCodecChoice, build_audio_fade_filter, build_audio_filter_plan,
+    build_video_transcode_filter, compute_target_video_bitrate_kbps, estimate_export_bytes,
     format_bytes_human,
 };
 pub use joiner::{JoinCompatibility, JoinItem, validate_join_compatibility};

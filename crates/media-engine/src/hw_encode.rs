@@ -46,8 +46,34 @@ impl HwEncodeBackend {
         }
     }
 
+    pub fn av1_codec(self, cpu_fallback: CpuAv1Encoder) -> &'static str {
+        match self {
+            Self::Nvenc => "av1_nvenc",
+            Self::Qsv => "av1_qsv",
+            Self::Amf => "av1_amf",
+            Self::VideoToolbox | Self::Cpu => cpu_fallback.codec(),
+        }
+    }
+
     pub fn is_gpu(self) -> bool {
         self != Self::Cpu
+    }
+}
+
+/// Available software AV1 encoder discovered from `ffmpeg -encoders`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CpuAv1Encoder {
+    #[default]
+    LibSvtAv1,
+    LibAomAv1,
+}
+
+impl CpuAv1Encoder {
+    pub fn codec(self) -> &'static str {
+        match self {
+            Self::LibSvtAv1 => "libsvtav1",
+            Self::LibAomAv1 => "libaom-av1",
+        }
     }
 }
 
@@ -55,11 +81,13 @@ impl HwEncodeBackend {
 pub struct DetectedHwEncoders {
     pub h264: HwEncodeBackend,
     pub hevc: HwEncodeBackend,
+    pub av1: HwEncodeBackend,
+    pub cpu_av1: CpuAv1Encoder,
 }
 
 impl DetectedHwEncoders {
     pub fn has_gpu(&self) -> bool {
-        self.h264.is_gpu() || self.hevc.is_gpu()
+        self.h264.is_gpu() || self.hevc.is_gpu() || self.av1.is_gpu()
     }
 
     pub fn summary_badge(&self) -> String {
@@ -125,10 +153,34 @@ async fn probe_hw_encoders_uncached(tools: &ToolPaths) -> DetectedHwEncoders {
         }
     }
 
-    let res = DetectedHwEncoders { h264, hevc };
+    let cpu_av1 = if encoder_list.contains("libsvtav1") {
+        CpuAv1Encoder::LibSvtAv1
+    } else {
+        CpuAv1Encoder::LibAomAv1
+    };
+
+    let mut av1 = HwEncodeBackend::Cpu;
+    for &backend in candidates {
+        if backend == HwEncodeBackend::VideoToolbox {
+            continue;
+        }
+        let codec = backend.av1_codec(cpu_av1);
+        if encoder_list.contains(codec) && validate_single_frame_encoder(tools, codec).await {
+            av1 = backend;
+            break;
+        }
+    }
+
+    let res = DetectedHwEncoders {
+        h264,
+        hevc,
+        av1,
+        cpu_av1,
+    };
     tracing::info!(
         h264 = res.h264.h264_codec(),
         hevc = res.hevc.hevc_codec(),
+        av1 = res.av1.av1_codec(res.cpu_av1),
         "probed hardware video encoders"
     );
     res
@@ -261,6 +313,81 @@ pub fn build_hevc_encode_args(backend: HwEncodeBackend, crf: u32) -> Vec<String>
         "yuv420p".into(),
     ]);
     args
+}
+
+/// Generates FFmpeg video encoder arguments for AV1 on GPU (`av1_nvenc`/`av1_qsv`/`av1_amf`)
+/// or CPU (`libsvtav1` / `libaom-av1`).
+pub fn build_av1_encode_args(
+    backend: HwEncodeBackend,
+    cpu_fallback: CpuAv1Encoder,
+    crf: u32,
+    target_bitrate_kbps: Option<u32>,
+) -> Vec<String> {
+    let codec = backend.av1_codec(cpu_fallback);
+    let mut args = vec!["-c:v".to_string(), codec.to_string()];
+    if let Some(kbps) = target_bitrate_kbps {
+        args.extend([
+            "-b:v".into(),
+            format!("{kbps}k"),
+            "-pix_fmt".into(),
+            "yuv420p".into(),
+        ]);
+        if !backend.is_gpu() && cpu_fallback == CpuAv1Encoder::LibAomAv1 {
+            args.extend(["-cpu-used".into(), "8".into(), "-row-mt".into(), "1".into()]);
+        } else if !backend.is_gpu() && cpu_fallback == CpuAv1Encoder::LibSvtAv1 {
+            args.extend(["-preset".into(), "8".into()]);
+        }
+        return args;
+    }
+
+    let q = crf.clamp(18, 42).to_string();
+    match backend {
+        HwEncodeBackend::Nvenc => args.extend(["-preset".into(), "p4".into(), "-cq".into(), q]),
+        HwEncodeBackend::Qsv => {
+            args.extend(["-preset".into(), "fast".into(), "-global_quality".into(), q])
+        }
+        HwEncodeBackend::Amf => args.extend([
+            "-quality".into(),
+            "balanced".into(),
+            "-rc".into(),
+            "cqp".into(),
+            "-qp_i".into(),
+            q.clone(),
+            "-qp_p".into(),
+            q,
+        ]),
+        HwEncodeBackend::VideoToolbox | HwEncodeBackend::Cpu => match cpu_fallback {
+            CpuAv1Encoder::LibSvtAv1 => {
+                args.extend(["-crf".into(), q, "-preset".into(), "8".into()])
+            }
+            CpuAv1Encoder::LibAomAv1 => args.extend([
+                "-crf".into(),
+                q,
+                "-b:v".into(),
+                "0".into(),
+                "-cpu-used".into(),
+                "8".into(),
+                "-row-mt".into(),
+                "1".into(),
+            ]),
+        },
+    }
+    args.extend(["-pix_fmt".into(), "yuv420p".into()]);
+    args
+}
+
+/// Generates FFmpeg video encoder arguments for Apple ProRes 422 (editing intermediate).
+pub fn build_prores_encode_args() -> Vec<String> {
+    vec![
+        "-c:v".into(),
+        "prores_ks".into(),
+        "-profile:v".into(),
+        "2".into(),
+        "-vendor".into(),
+        "apl0".into(),
+        "-pix_fmt".into(),
+        "yuv422p10le".into(),
+    ]
 }
 
 #[cfg(test)]

@@ -59,6 +59,8 @@ pub enum ExportPreset {
     HevcArchive,
     /// Center-cropped 9:16 vertical 1080×1920 MP4 ready for Shorts / Reels / TikTok.
     Shorts9x16,
+    /// Custom transcode workbench (H.264 / H.265 / AV1 / ProRes, CRF/bitrate, resolution scale, HDR→SDR, fades).
+    CustomTranscode,
     /// Audio-only extraction (`.mp3`, `.wav`, `.flac`, `.m4a`) with video stripped.
     AudioOnly(AudioExportFormat),
 }
@@ -71,6 +73,7 @@ impl ExportPreset {
         Self::AnimatedWebp,
         Self::HevcArchive,
         Self::Shorts9x16,
+        Self::CustomTranscode,
     ];
 
     pub fn short_label(self) -> &'static str {
@@ -81,6 +84,7 @@ impl ExportPreset {
             Self::AnimatedWebp => "WebP",
             Self::HevcArchive => "H.265",
             Self::Shorts9x16 => "9:16 Shorts",
+            Self::CustomTranscode => "Custom",
             Self::AudioOnly(AudioExportFormat::Mp3) => "Audio MP3",
             Self::AudioOnly(AudioExportFormat::Wav) => "Audio WAV",
             Self::AudioOnly(AudioExportFormat::Flac) => "Audio FLAC",
@@ -104,6 +108,9 @@ impl ExportPreset {
             Self::Shorts9x16 => {
                 "Center-crops video to vertical 9:16 (1080×1920) for YouTube Shorts, Reels, and TikTok."
             }
+            Self::CustomTranscode => {
+                "Custom codec (H.264/H.265/AV1/ProRes), CRF/bitrate, resolution scale, HDR→SDR tone-map, and fades."
+            }
             Self::AudioOnly(fmt) => fmt.description(),
         }
     }
@@ -111,7 +118,7 @@ impl ExportPreset {
     /// Fixed file extension enforced by the preset, or `None` when the user's container choice applies.
     pub fn fixed_extension(self) -> Option<&'static str> {
         match self {
-            Self::LosslessCopy => None,
+            Self::LosslessCopy | Self::CustomTranscode => None,
             Self::Discord10MB | Self::HevcArchive | Self::Shorts9x16 => Some("mp4"),
             Self::AnimatedGif => Some("gif"),
             Self::AnimatedWebp => Some("webp"),
@@ -135,6 +142,7 @@ impl ExportPreset {
             "webp" => Some(Self::AnimatedWebp),
             "hevc" | "h265" | "x265" => Some(Self::HevcArchive),
             "9x16" | "9:16" | "shorts" | "vertical" => Some(Self::Shorts9x16),
+            "custom" | "transcode" | "av1" | "prores" => Some(Self::CustomTranscode),
             "mp3" | "audio-mp3" => Some(Self::AudioOnly(AudioExportFormat::Mp3)),
             "wav" | "audio-wav" => Some(Self::AudioOnly(AudioExportFormat::Wav)),
             "flac" | "audio-flac" => Some(Self::AudioOnly(AudioExportFormat::Flac)),
@@ -195,6 +203,12 @@ pub fn estimate_export_bytes(
             Some(est.max(4096))
         }
         ExportPreset::Shorts9x16 => Some((kept_secs * 620_000.0).round().max(8192.0) as u64),
+        ExportPreset::CustomTranscode => {
+            let est = lossless_est
+                .map(|b| ((b as f64) * 0.72).round() as u64)
+                .unwrap_or_else(|| (kept_secs * 500_000.0).round() as u64);
+            Some(est.max(8192))
+        }
         ExportPreset::AudioOnly(AudioExportFormat::Mp3 | AudioExportFormat::M4a) => {
             Some((kept_secs * 24_000.0).round().max(2048.0) as u64)
         }
@@ -207,13 +221,197 @@ pub fn estimate_export_bytes(
     }
 }
 
+/// Target video codec for [`ExportPreset::CustomTranscode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum VideoCodecChoice {
+    #[default]
+    H264,
+    Hevc,
+    Av1,
+    ProRes422,
+}
+
+impl VideoCodecChoice {
+    pub const ALL: &'static [Self] = &[Self::H264, Self::Hevc, Self::Av1, Self::ProRes422];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::H264 => "H.264",
+            Self::Hevc => "H.265",
+            Self::Av1 => "AV1",
+            Self::ProRes422 => "ProRes",
+        }
+    }
+
+    pub fn preferred_container(self) -> &'static str {
+        match self {
+            Self::ProRes422 => "mov",
+            Self::Av1 => "mkv",
+            Self::H264 | Self::Hevc => "mp4",
+        }
+    }
+}
+
+/// Output resolution downscale target (never upscales smaller sources; guarantees even dimensions).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ResolutionScale {
+    #[default]
+    Source,
+    P2160,
+    P1080,
+    P720,
+    P480,
+}
+
+impl ResolutionScale {
+    pub const ALL: &'static [Self] = &[
+        Self::Source,
+        Self::P2160,
+        Self::P1080,
+        Self::P720,
+        Self::P480,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Source => "Source",
+            Self::P2160 => "4K",
+            Self::P1080 => "1080p",
+            Self::P720 => "720p",
+            Self::P480 => "480p",
+        }
+    }
+
+    pub fn max_height(self) -> Option<u32> {
+        match self {
+            Self::Source => None,
+            Self::P2160 => Some(2160),
+            Self::P1080 => Some(1080),
+            Self::P720 => Some(720),
+            Self::P480 => Some(480),
+        }
+    }
+
+    pub fn filter_expr(self) -> Option<String> {
+        self.max_height()
+            .map(|h| format!("scale=-2:'min({h},ih)':flags=lanczos"))
+    }
+}
+
+/// Custom transcode, color tone-mapping, and fade options.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TranscodeOptions {
+    pub codec: VideoCodecChoice,
+    /// Quality CRF (`14..=36`; lower = higher quality; default `20`).
+    pub crf: u32,
+    /// Explicit target bitrate in Mbps (`0` = use CRF mode).
+    pub target_bitrate_mbps: u32,
+    pub resolution: ResolutionScale,
+    /// Converts HDR10/PQ Rec.2020 footage into SDR Rec.709 via `zscale` + Hable `tonemap`.
+    pub hdr_to_sdr: bool,
+    /// Video & audio fade-in duration in milliseconds (`0` = disabled).
+    pub fade_in_ms: u32,
+    /// Video & audio fade-out duration in milliseconds (`0` = disabled).
+    pub fade_out_ms: u32,
+}
+
+impl Default for TranscodeOptions {
+    fn default() -> Self {
+        Self {
+            codec: VideoCodecChoice::H264,
+            crf: 20,
+            target_bitrate_mbps: 0,
+            resolution: ResolutionScale::Source,
+            hdr_to_sdr: false,
+            fade_in_ms: 0,
+            fade_out_ms: 0,
+        }
+    }
+}
+
+impl TranscodeOptions {
+    pub fn has_video_post_filters(&self) -> bool {
+        self.hdr_to_sdr || self.fade_in_ms > 0 || self.fade_out_ms > 0
+    }
+
+    pub fn has_fades(&self) -> bool {
+        self.fade_in_ms > 0 || self.fade_out_ms > 0
+    }
+
+    pub fn target_bitrate_kbps(&self) -> Option<u32> {
+        (self.target_bitrate_mbps > 0).then(|| self.target_bitrate_mbps.clamp(1, 100) * 1000)
+    }
+}
+
+/// Builds the FFmpeg `-vf` filter chain for HDR→SDR tone-mapping, resolution scaling, and
+/// video fade-in/fade-out. Returns `None` if no video filters are needed.
+pub fn build_video_transcode_filter(
+    opts: &TranscodeOptions,
+    include_scale: bool,
+    clip_duration: TimestampUs,
+) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if opts.hdr_to_sdr {
+        // Stamp BT.2020/PQ frame properties before `zscale` so untagged or HDR10 streams always
+        // have a valid libzimg colorspace path through Hable tone-mapping into Rec.709 SDR.
+        parts.push(
+            "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc,zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
+                .to_string(),
+        );
+    }
+    if include_scale && let Some(sc) = opts.resolution.filter_expr() {
+        parts.push(sc);
+    }
+    let dur_s = clip_duration.as_secs_f64().max(0.1);
+    if opts.fade_in_ms > 0 {
+        let d = ((opts.fade_in_ms as f64) / 1000.0).min(dur_s * 0.49);
+        parts.push(format!("fade=t=in:st=0:d={d:.3}"));
+    }
+    if opts.fade_out_ms > 0 {
+        let d = ((opts.fade_out_ms as f64) / 1000.0).min(dur_s * 0.49);
+        let st = (dur_s - d).max(0.0);
+        parts.push(format!("fade=t=out:st={st:.3}:d={d:.3}"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(","))
+    }
+}
+
+/// Builds an FFmpeg audio fade filter chain (`afade`) for `fade_in_ms` / `fade_out_ms`.
+pub fn build_audio_fade_filter(
+    fade_in_ms: u32,
+    fade_out_ms: u32,
+    clip_duration: TimestampUs,
+) -> Option<String> {
+    let dur_s = clip_duration.as_secs_f64().max(0.1);
+    let mut parts = Vec::new();
+    if fade_in_ms > 0 {
+        let d = ((fade_in_ms as f64) / 1000.0).min(dur_s * 0.49);
+        parts.push(format!("afade=t=in:st=0:d={d:.3}"));
+    }
+    if fade_out_ms > 0 {
+        let d = ((fade_out_ms as f64) / 1000.0).min(dur_s * 0.49);
+        let st = (dur_s - d).max(0.0);
+        parts.push(format!("afade=t=out:st={st:.3}:d={d:.3}"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(","))
+    }
+}
+
 /// Optional audio export processing: multi-track mixdown (`amix`), per-track dB gain,
-/// and one-click EBU R128 loudness normalization (`loudnorm`, default `-14 LUFS`).
+/// voice noise reduction (`highpass` + `afftdn`), and EBU R128 loudness normalization (`-14 LUFS`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AudioProcessingOptions {
     pub mix_audio_tracks: bool,
     pub track_gains_db: BTreeMap<usize, f32>,
+    pub voice_denoise: bool,
     pub normalize_lufs: bool,
     pub target_lufs: f32,
 }
@@ -223,6 +421,7 @@ impl Default for AudioProcessingOptions {
         Self {
             mix_audio_tracks: false,
             track_gains_db: BTreeMap::new(),
+            voice_denoise: false,
             normalize_lufs: false,
             target_lufs: -14.0,
         }
@@ -247,7 +446,7 @@ impl AudioProcessingOptions {
         let has_gain = selected_audio_streams
             .iter()
             .any(|&idx| self.gain_for_stream(idx).abs() >= 0.05);
-        has_mix || has_gain || self.normalize_lufs
+        has_mix || has_gain || self.voice_denoise || self.normalize_lufs
     }
 }
 
@@ -279,10 +478,17 @@ pub fn build_audio_filter_plan(
         for (pos, &src_idx) in selected_audio_source_indices.iter().enumerate() {
             let gain = opts.gain_for_stream(src_idx);
             let pad = format!("ag{pos}");
+            let mut pre: Vec<String> = Vec::new();
+            if opts.voice_denoise {
+                pre.push("highpass=f=80,afftdn=nf=-25".to_string());
+            }
             if gain.abs() >= 0.05 {
-                stages.push(format!("[0:a:{pos}]volume={gain:.1}dB[{pad}]"));
-            } else {
+                pre.push(format!("volume={gain:.1}dB"));
+            }
+            if pre.is_empty() {
                 stages.push(format!("[0:a:{pos}]anull[{pad}]"));
+            } else {
+                stages.push(format!("[0:a:{pos}]{}[{pad}]", pre.join(",")));
             }
             mix_inputs.push_str(&format!("[{pad}]"));
         }
@@ -305,6 +511,9 @@ pub fn build_audio_filter_plan(
     for (pos, &src_idx) in selected_audio_source_indices.iter().enumerate() {
         let gain = opts.gain_for_stream(src_idx);
         let mut chain: Vec<String> = Vec::new();
+        if opts.voice_denoise {
+            chain.push("highpass=f=80,afftdn=nf=-25".to_string());
+        }
         if gain.abs() >= 0.05 {
             chain.push(format!("volume={gain:.1}dB"));
         }
@@ -477,5 +686,44 @@ mod tests {
         opts.mix_audio_tracks = false;
         let split_plan = build_audio_filter_plan(&[1, 2], &opts).unwrap();
         assert_eq!(split_plan.output_pads, vec!["[aout0]", "[aout1]"]);
+
+        // Voice denoise activates audio filter graph even without mixdown or loudnorm.
+        let dn = AudioProcessingOptions {
+            voice_denoise: true,
+            ..Default::default()
+        };
+        let dn_plan = build_audio_filter_plan(&[1], &dn).unwrap();
+        assert!(
+            dn_plan
+                .filter_complex
+                .contains("highpass=f=80,afftdn=nf=-25")
+        );
+    }
+
+    #[test]
+    fn test_custom_transcode_hdr_scale_and_fade_filters() {
+        let opts = TranscodeOptions {
+            codec: VideoCodecChoice::Av1,
+            crf: 26,
+            target_bitrate_mbps: 0,
+            resolution: ResolutionScale::P720,
+            hdr_to_sdr: true,
+            fade_in_ms: 500,
+            fade_out_ms: 500,
+        };
+        let vf =
+            build_video_transcode_filter(&opts, true, TimestampUs::from_millis(4_000)).unwrap();
+        assert!(vf.contains("tonemap=hable"));
+        assert!(vf.contains("scale=-2:'min(720,ih)'"));
+        assert!(vf.contains("fade=t=in:st=0:d=0.500"));
+        assert!(vf.contains("fade=t=out:st=3.500:d=0.500"));
+
+        let af = build_audio_fade_filter(500, 500, TimestampUs::from_millis(4_000)).unwrap();
+        assert!(af.contains("afade=t=in:st=0:d=0.500"));
+        assert!(af.contains("afade=t=out:st=3.500:d=0.500"));
+        assert_eq!(
+            ExportPreset::parse_cli("custom"),
+            Some(ExportPreset::CustomTranscode)
+        );
     }
 }

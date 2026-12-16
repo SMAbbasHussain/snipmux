@@ -21,8 +21,8 @@ use media_core::{
     ContainerMetadata, CutList, CutListExportFormat, CutMode, ExportPreset, ExternalTrack,
     JoinItem, MAX_RECENT_FILES, MediaInfo, PeakPyramid, PreviewCutsAction, ProbeSource,
     ProjectFile, SilenceConfig, SnapMode, StreamMetadataOverride, SubtitleFormat, SubtitleIssue,
-    SubtitleLintConfig, SubtitleTrack, TimeRange, TimestampUs, TrackKind, VideoEffects,
-    add_chapter_marker, chapters_from_segments, default_autosave_path,
+    SubtitleLintConfig, SubtitleTrack, TimeRange, TimestampUs, TrackKind, TranscodeOptions,
+    VideoEffects, add_chapter_marker, chapters_from_segments, default_autosave_path,
     detect_silences_from_pyramid, estimate_export_bytes, export_cut_list, next_common_language,
     non_silent_ranges, strip_markup_tags,
 };
@@ -77,6 +77,7 @@ pub struct ExportSnapshot {
     pub write_chapters: bool,
     pub external_tracks: Vec<ExternalTrack>,
     pub stream_overrides: BTreeMap<usize, StreamMetadataOverride>,
+    pub transcode: TranscodeOptions,
 }
 
 #[derive(Debug, Clone)]
@@ -274,6 +275,7 @@ pub struct AppState {
     shorts_crop_x: f32,
     video_effects: VideoEffects,
     audio_options: AudioProcessingOptions,
+    transcode_options: TranscodeOptions,
     blur_style: BlurStyle,
     sidebar_tab: SidebarTab,
     open_menu: Option<TopMenu>,
@@ -427,6 +429,7 @@ impl AppState {
             shorts_crop_x: 0.0,
             video_effects: VideoEffects::default(),
             audio_options: AudioProcessingOptions::default(),
+            transcode_options: TranscodeOptions::default(),
             blur_style: BlurStyle::Gaussian,
             sidebar_tab: SidebarTab::Segments,
             open_menu: None,
@@ -1050,6 +1053,7 @@ impl AppState {
                 self.shorts_crop_x = 0.0;
                 self.video_effects.clear();
                 self.audio_options.track_gains_db.clear();
+                self.transcode_options = TranscodeOptions::default();
                 self.export_speed_factor = 1.0;
                 self.export_reverse = false;
                 self.export_embed_cover = false;
@@ -2839,6 +2843,10 @@ impl AppState {
                     self.audio_options.mix_audio_tracks = enabled;
                     Task::none()
                 }
+                ExportModalAction::ToggleVoiceDenoise(enabled) => {
+                    self.audio_options.voice_denoise = enabled;
+                    Task::none()
+                }
                 ExportModalAction::ToggleNormalizeLufs(enabled) => {
                     self.audio_options.normalize_lufs = enabled;
                     Task::none()
@@ -2846,6 +2854,37 @@ impl AppState {
                 ExportModalAction::ToggleHwEncode(enabled) => {
                     self.hw_encode = enabled;
                     self.persist_prefs();
+                    Task::none()
+                }
+                ExportModalAction::SetTranscodeCodec(codec) => {
+                    self.transcode_options.codec = codec;
+                    if self.export_preset == ExportPreset::CustomTranscode {
+                        self.export_container = codec.preferred_container().to_string();
+                    }
+                    Task::none()
+                }
+                ExportModalAction::AdjustTranscodeCrf(delta) => {
+                    let next = (self.transcode_options.crf as i32 + delta).clamp(14, 36) as u32;
+                    self.transcode_options.crf = next;
+                    Task::none()
+                }
+                ExportModalAction::AdjustTranscodeBitrateMbps(delta) => {
+                    let next = (self.transcode_options.target_bitrate_mbps as i32 + delta)
+                        .clamp(0, 60) as u32;
+                    self.transcode_options.target_bitrate_mbps = next;
+                    Task::none()
+                }
+                ExportModalAction::SetResolutionScale(res) => {
+                    self.transcode_options.resolution = res;
+                    Task::none()
+                }
+                ExportModalAction::ToggleHdrToSdr(enabled) => {
+                    self.transcode_options.hdr_to_sdr = enabled;
+                    Task::none()
+                }
+                ExportModalAction::SetFadeDurationMs(ms) => {
+                    self.transcode_options.fade_in_ms = ms;
+                    self.transcode_options.fade_out_ms = ms;
                     Task::none()
                 }
                 ExportModalAction::SetSpeedFactor(rate) => {
@@ -2918,6 +2957,7 @@ impl AppState {
                         write_chapters: self.export_write_chapters,
                         external_tracks: sess.external_tracks.clone(),
                         stream_overrides: sess.stream_overrides.clone(),
+                        transcode: self.transcode_options.clone(),
                     };
                     let stem = sess
                         .info
@@ -3033,6 +3073,7 @@ impl AppState {
                     cover_frame_pts: snapshot.cover_frame_pts,
                     external_tracks: snapshot.external_tracks,
                     stream_overrides: snapshot.stream_overrides,
+                    transcode: snapshot.transcode,
                 };
 
                 Task::perform(
@@ -5317,6 +5358,7 @@ impl AppState {
                 self.export_write_chapters,
                 !self.video_effects.is_empty(),
                 &self.audio_options,
+                &self.transcode_options,
                 self.hw_encode,
                 self.detected_hw_badge.as_deref(),
                 self.export_speed_factor,
@@ -7802,5 +7844,40 @@ mod tests {
         let _ = app.update(Message::Subtitle(SubtitleAction::ConvertFpsDrift(
             25.0, 23.976,
         )));
+
+        // Custom transcode workbench options (AV1, CRF, 720p, HDR->SDR, fades, voice denoise).
+        let _ = app.update(Message::ExportModal(ExportModalAction::SetPreset(
+            ExportPreset::CustomTranscode,
+        )));
+        let _ = app.update(Message::ExportModal(ExportModalAction::SetTranscodeCodec(
+            media_core::VideoCodecChoice::Av1,
+        )));
+        let _ = app.update(Message::ExportModal(ExportModalAction::AdjustTranscodeCrf(
+            4,
+        )));
+        let _ = app.update(Message::ExportModal(ExportModalAction::SetResolutionScale(
+            media_core::ResolutionScale::P720,
+        )));
+        let _ = app.update(Message::ExportModal(ExportModalAction::ToggleHdrToSdr(
+            true,
+        )));
+        let _ = app.update(Message::ExportModal(ExportModalAction::SetFadeDurationMs(
+            500,
+        )));
+        let _ = app.update(Message::ExportModal(ExportModalAction::ToggleVoiceDenoise(
+            true,
+        )));
+        assert_eq!(
+            app.transcode_options.codec,
+            media_core::VideoCodecChoice::Av1
+        );
+        assert_eq!(app.transcode_options.crf, 24);
+        assert_eq!(
+            app.transcode_options.resolution,
+            media_core::ResolutionScale::P720
+        );
+        assert!(app.transcode_options.hdr_to_sdr);
+        assert_eq!(app.transcode_options.fade_in_ms, 500);
+        assert!(app.audio_options.voice_denoise);
     }
 }
