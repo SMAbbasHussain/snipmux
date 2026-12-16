@@ -29,6 +29,7 @@ pub enum ExportModalAction {
     ToggleWriteChapters(bool),
     ToggleMixAudioTracks(bool),
     ToggleNormalizeLufs(bool),
+    ToggleHwEncode(bool),
     StartExport,
     CancelExport,
     Close,
@@ -66,6 +67,8 @@ pub fn view<'a, Message: Clone + 'a>(
     write_chapters: bool,
     has_video_fx: bool,
     audio_options: &'a AudioProcessingOptions,
+    use_hw_encode: bool,
+    detected_hw_badge: Option<&'a str>,
     phase: &'a ExportPhase,
     on_action: impl Fn(ExportModalAction) -> Message + Copy + 'a,
 ) -> Element<'a, Message> {
@@ -390,6 +393,31 @@ pub fn view<'a, Message: Clone + 'a>(
                 );
         }
         body = body.push(setting_row("Audio FX", audio_fx_col.into()));
+    }
+
+    if has_video_stream && !export_preset.is_image_animation() && !export_preset.is_audio_only() {
+        let gpu_badge = detected_hw_badge.unwrap_or("Probing…");
+        let hw_row = row![
+            checkbox(use_hw_encode)
+                .label("GPU hardware encoder (with automatic CPU fallback)")
+                .on_toggle_maybe(
+                    (!is_running)
+                        .then_some(move |v| on_action(ExportModalAction::ToggleHwEncode(v))),
+                )
+                .size(14)
+                .text_size(11.5)
+                .style(theme::studio_checkbox),
+            container(text(gpu_badge).size(9.5).font(theme::FONT_MONO_SEMIBOLD))
+                .padding([2, 6])
+                .style(theme::micro_badge(if gpu_badge == "CPU" {
+                    theme::TEXT_MUTED
+                } else {
+                    theme::ACCENT_TEAL
+                })),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        body = body.push(setting_row("GPU encode", hw_row.into()));
     }
 
     if export_preset == ExportPreset::LosslessCopy {

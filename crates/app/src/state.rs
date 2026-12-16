@@ -25,14 +25,14 @@ use media_core::{
     non_silent_ranges, strip_markup_tags,
 };
 use media_engine::{
-    AudioPlayer, ExportMode, ExportProgress, ExportRequest, HwAccelMode, MasterClock,
-    ModelDownloadProgress, SmartCutCodecHints, SubtitleExportMode, ThumbnailStrip, ToolPaths,
-    TranscribeProgress, TranscribeRequest, VideoDecoderHandle, WhisperModelPreset, Yuv420Frame,
-    capture_frame_snapshot, default_snapshot_filename, detect_black_frames, detect_scene_changes,
-    discover_local_models, discover_whisper_cli, download_whisper_preset,
-    extract_embedded_subtitle, install_whisper_cli, probe_media, ranges_from_split_points,
-    run_batch_join, run_lossless_export, run_whisper_transcription, spawn_thumbnail_extraction,
-    spawn_waveform_extraction,
+    AudioPlayer, DetectedHwEncoders, ExportMode, ExportProgress, ExportRequest, HwAccelMode,
+    MasterClock, ModelDownloadProgress, SmartCutCodecHints, SubtitleExportMode, ThumbnailStrip,
+    ToolPaths, TranscribeProgress, TranscribeRequest, VideoDecoderHandle, WhisperModelPreset,
+    Yuv420Frame, capture_frame_snapshot, default_snapshot_filename, detect_black_frames,
+    detect_hw_encoders, detect_scene_changes, discover_local_models, discover_whisper_cli,
+    download_whisper_preset, extract_embedded_subtitle, install_whisper_cli, probe_media,
+    ranges_from_split_points, run_batch_join, run_lossless_export, run_whisper_transcription,
+    spawn_thumbnail_extraction, spawn_waveform_extraction,
 };
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
@@ -66,6 +66,7 @@ pub struct ExportSnapshot {
     pub shorts_crop_x: f32,
     pub video_effects: VideoEffects,
     pub audio_options: AudioProcessingOptions,
+    pub use_hw_encode: bool,
     pub metadata: ContainerMetadata,
     pub write_chapters: bool,
 }
@@ -87,6 +88,7 @@ pub enum Message {
     LoadProjectDialog,
     LoadProjectFrom(Option<PathBuf>),
     MediaProbed(u64, Result<MediaInfo, String>),
+    HwEncodersDetected(DetectedHwEncoders),
     Tick,
     TogglePlayPause,
     TogglePreviewCutsOnly,
@@ -245,6 +247,8 @@ pub struct AppState {
     playback_rate: f64,
     preview_cuts_only: bool,
     hw_accel: HwAccelMode,
+    hw_encode: bool,
+    detected_hw_badge: Option<String>,
     show_timeline_thumbnails: bool,
     show_vertical_guide: bool,
     overlay_mode: ViewportOverlayMode,
@@ -374,6 +378,8 @@ impl AppState {
             } else {
                 HwAccelMode::Off
             },
+            hw_encode: prefs.hw_encode,
+            detected_hw_badge: cfg!(test).then(|| "CPU".to_string()),
             show_timeline_thumbnails: prefs.show_timeline_thumbnails,
             show_vertical_guide: false,
             overlay_mode: ViewportOverlayMode::Off,
@@ -434,7 +440,7 @@ impl AppState {
             transcribe_cancel_tx: None,
         };
 
-        let task = match initial_path {
+        let open_task = match initial_path {
             Some(p)
                 if p.extension()
                     .and_then(|e| e.to_str())
@@ -452,7 +458,17 @@ impl AppState {
             Some(p) => Task::done(Message::OpenPath(p)),
             None => Task::none(),
         };
-        (state, task)
+        let hw_probe_task = if cfg!(test) {
+            Task::none()
+        } else if let Some(tools) = state.tools.clone() {
+            Task::perform(
+                async move { detect_hw_encoders(&tools).await },
+                Message::HwEncodersDetected,
+            )
+        } else {
+            Task::none()
+        };
+        (state, Task::batch([open_task, hw_probe_task]))
     }
 
     pub fn title(&self) -> String {
@@ -1002,6 +1018,11 @@ impl AppState {
                 self.loading_path = None;
                 self.pending_project = None;
                 self.status_message = Some(format!("Failed to open media: {err}"));
+                Task::none()
+            }
+
+            Message::HwEncodersDetected(detected) => {
+                self.detected_hw_badge = Some(detected.summary_badge());
                 Task::none()
             }
 
@@ -2380,6 +2401,11 @@ impl AppState {
                     self.audio_options.normalize_lufs = enabled;
                     Task::none()
                 }
+                ExportModalAction::ToggleHwEncode(enabled) => {
+                    self.hw_encode = enabled;
+                    self.persist_prefs();
+                    Task::none()
+                }
                 ExportModalAction::Close => {
                     if !matches!(
                         self.export_phase,
@@ -2430,6 +2456,7 @@ impl AppState {
                         shorts_crop_x: self.shorts_crop_x,
                         video_effects: self.video_effects.clone(),
                         audio_options: self.audio_options.clone(),
+                        use_hw_encode: self.hw_encode,
                         metadata: self.export_metadata.clone(),
                         write_chapters: self.export_write_chapters,
                     };
@@ -2541,6 +2568,7 @@ impl AppState {
                     shorts_crop_x: snapshot.shorts_crop_x,
                     video_effects: snapshot.video_effects,
                     audio_options: snapshot.audio_options,
+                    use_hw_encode: snapshot.use_hw_encode,
                 };
 
                 Task::perform(
@@ -4174,7 +4202,7 @@ impl AppState {
             cut_mode: self.cut_mode,
             preview_cuts_only: self.preview_cuts_only,
             hw_decode: self.hw_accel == HwAccelMode::Auto,
-            hw_encode: false,
+            hw_encode: self.hw_encode,
             show_timeline_thumbnails: self.show_timeline_thumbnails,
             export_container: self.export_container.clone(),
             caption_style: self.caption_style,
@@ -4407,6 +4435,8 @@ impl AppState {
                 self.export_write_chapters,
                 !self.video_effects.is_empty(),
                 &self.audio_options,
+                self.hw_encode,
+                self.detected_hw_badge.as_deref(),
                 &self.export_phase,
                 Message::ExportModal,
             );
@@ -6724,5 +6754,11 @@ mod tests {
             ExportPreset::AudioOnly(media_core::AudioExportFormat::Mp3),
         )));
         assert_eq!(app.export_container, "mp3");
+
+        // GPU hardware encode toggle persists cleanly on AppState.
+        let _ = app.update(Message::ExportModal(ExportModalAction::ToggleHwEncode(
+            true,
+        )));
+        assert!(app.hw_encode);
     }
 }

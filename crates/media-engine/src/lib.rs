@@ -7,6 +7,7 @@ pub mod decoder;
 pub mod discovery;
 pub mod export;
 pub mod ffprobe;
+pub mod hw_encode;
 pub mod join;
 pub mod model_manager;
 pub mod probe_pipeline;
@@ -27,6 +28,10 @@ pub use export::{
     run_lossless_export,
 };
 pub use ffprobe::probe_with_ffprobe;
+pub use hw_encode::{
+    DetectedHwEncoders, HwEncodeBackend, build_h264_encode_args, build_hevc_encode_args,
+    detect_hw_encoders,
+};
 pub use join::run_batch_join;
 pub use model_manager::{
     ModelDownloadProgress, download_whisper_model, download_whisper_preset, install_whisper_cli,

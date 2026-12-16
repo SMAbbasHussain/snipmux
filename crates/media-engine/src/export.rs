@@ -1,5 +1,9 @@
 use crate::MediaEngineError;
 use crate::discovery::{ToolPaths, configure_command};
+use crate::hw_encode::{
+    DetectedHwEncoders, HwEncodeBackend, build_h264_encode_args, build_hevc_encode_args,
+    detect_hw_encoders,
+};
 use crate::subtitles::{SubtitleExportMode, apply_subtitle_to_clip_with_video_flag, replace_file};
 use media_core::{
     AudioExportFormat, AudioFilterPlan, AudioProcessingOptions, CaptionStylePreset, Chapter,
@@ -278,6 +282,9 @@ pub struct ExportRequest {
     pub video_effects: VideoEffects,
     /// Optional multi-track audio mixdown (`amix`), per-track dB gains, and `-14 LUFS` normalization.
     pub audio_options: AudioProcessingOptions,
+    /// When true, uses verified GPU hardware encoding (NVENC / QSV / AMF / VideoToolbox) for
+    /// transcoding steps with transparent CPU fallback if the GPU encoder declines.
+    pub use_hw_encode: bool,
 }
 
 impl Default for ExportRequest {
@@ -300,6 +307,7 @@ impl Default for ExportRequest {
             shorts_crop_x: 0.0,
             video_effects: VideoEffects::default(),
             audio_options: AudioProcessingOptions::default(),
+            use_hw_encode: false,
         }
     }
 }
@@ -451,6 +459,11 @@ pub async fn run_lossless_export(
         .collect();
     selected_audio_streams.sort_unstable();
     let has_audio_stream = !selected_audio_streams.is_empty();
+    let hw_enc = if req.use_hw_encode {
+        detect_hw_encoders(tools).await
+    } else {
+        DetectedHwEncoders::default()
+    };
 
     // Apply optional visual freeform crop and/or privacy blur/pixelate masks BEFORE 9:16 crop,
     // subtitle burn-in, and GIF/WebP/Discord transcodes so censored regions stay masked everywhere!
@@ -478,7 +491,14 @@ pub async fn run_lossless_export(
                     total_segments: total,
                     status: format!("Applying crop & privacy blur ({}/{total})…", i + 1),
                 });
-                apply_video_effects_filter(tools, clip_path, &filter_graph, &mut cancel_rx).await?;
+                apply_video_effects_filter(
+                    tools,
+                    clip_path,
+                    &filter_graph,
+                    hw_enc.h264,
+                    &mut cancel_rx,
+                )
+                .await?;
             }
         }
     }
@@ -508,6 +528,7 @@ pub async fn run_lossless_export(
                 clip_path,
                 ExportPreset::Shorts9x16,
                 req.shorts_crop_x,
+                hw_enc,
                 dur,
                 has_audio_stream,
                 &mut cancel_rx,
@@ -690,6 +711,7 @@ pub async fn run_lossless_export(
                 &target_path,
                 req.export_preset,
                 req.shorts_crop_x,
+                hw_enc,
                 dur,
                 has_audio_stream,
                 &mut cancel_rx,
@@ -846,6 +868,33 @@ async fn apply_video_effects_filter(
     tools: &ToolPaths,
     clip_path: &Path,
     filter_complex: &str,
+    backend: HwEncodeBackend,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<(), MediaEngineError> {
+    let res =
+        run_video_effects_filter_once(tools, clip_path, filter_complex, backend, cancel_rx).await;
+    if backend.is_gpu() && matches!(res, Err(MediaEngineError::ProcessFailed { .. })) {
+        tracing::warn!(
+            backend = backend.label(),
+            "GPU video FX encode failed; transparently retrying with CPU libx264"
+        );
+        return run_video_effects_filter_once(
+            tools,
+            clip_path,
+            filter_complex,
+            HwEncodeBackend::Cpu,
+            cancel_rx,
+        )
+        .await;
+    }
+    res
+}
+
+async fn run_video_effects_filter_once(
+    tools: &ToolPaths,
+    clip_path: &Path,
+    filter_complex: &str,
+    backend: HwEncodeBackend,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), MediaEngineError> {
     if *cancel_rx.borrow() {
@@ -853,6 +902,7 @@ async fn apply_video_effects_filter(
     }
     let mut tmp_guard = TempFileGuard::new(sibling_temp_output(clip_path));
     let mut cmd = configure_command(&tools.ffmpeg);
+    let enc_args = build_h264_encode_args(backend, 18, None);
     cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
         .arg(clip_path)
         .args([
@@ -864,19 +914,9 @@ async fn apply_video_effects_filter(
             "0:a?",
             "-map",
             "0:s?",
-            "-c:v",
-            "libx264",
-            "-crf",
-            "18",
-            "-preset",
-            "fast",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:a",
-            "copy",
-            "-c:s",
-            "copy",
-        ]);
+        ])
+        .args(&enc_args)
+        .args(["-c:a", "copy", "-c:s", "copy"]);
     if is_mp4_family(clip_path) {
         cmd.args(["-movflags", "+faststart"]);
     }
@@ -1093,6 +1133,53 @@ async fn apply_export_preset(
     output_path: &Path,
     preset: ExportPreset,
     shorts_crop_x: f32,
+    hw_enc: DetectedHwEncoders,
+    duration: TimestampUs,
+    has_audio: bool,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<(), MediaEngineError> {
+    let res = run_export_preset_once(
+        tools,
+        input_path,
+        output_path,
+        preset,
+        shorts_crop_x,
+        hw_enc,
+        duration,
+        has_audio,
+        cancel_rx,
+    )
+    .await;
+    if hw_enc.has_gpu() && matches!(res, Err(MediaEngineError::ProcessFailed { .. })) {
+        tracing::warn!(
+            preset = preset.short_label(),
+            gpu = %hw_enc.summary_badge(),
+            "GPU hardware preset encode failed; transparently retrying on CPU"
+        );
+        return run_export_preset_once(
+            tools,
+            input_path,
+            output_path,
+            preset,
+            shorts_crop_x,
+            DetectedHwEncoders::default(),
+            duration,
+            has_audio,
+            cancel_rx,
+        )
+        .await;
+    }
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_export_preset_once(
+    tools: &ToolPaths,
+    input_path: &Path,
+    output_path: &Path,
+    preset: ExportPreset,
+    shorts_crop_x: f32,
+    hw_enc: DetectedHwEncoders,
     duration: TimestampUs,
     has_audio: bool,
     cancel_rx: &mut watch::Receiver<bool>,
@@ -1121,20 +1208,8 @@ async fn apply_export_preset(
             if video_kbps < 900 {
                 cmd.args(["-vf", "scale='min(1280,iw)':-2:flags=lanczos"]);
             }
-            cmd.args([
-                "-c:v",
-                "libx264",
-                "-preset",
-                "fast",
-                "-b:v",
-                &format!("{video_kbps}k"),
-                "-maxrate",
-                &format!("{}k", (video_kbps * 11 / 10).max(video_kbps + 32)),
-                "-bufsize",
-                &format!("{}k", video_kbps * 2),
-                "-pix_fmt",
-                "yuv420p",
-            ]);
+            let enc_args = build_h264_encode_args(hw_enc.h264, 23, Some(video_kbps));
+            cmd.args(&enc_args);
             if has_audio {
                 cmd.args(["-c:a", "aac", "-b:a", "96k", "-ac", "2"]);
             }
@@ -1169,53 +1244,17 @@ async fn apply_export_preset(
             ]);
         }
         ExportPreset::HevcArchive => {
-            cmd.args([
-                "-map",
-                "0:v:0",
-                "-map",
-                "0:a?",
-                "-map",
-                "0:s?",
-                "-c:v",
-                "libx265",
-                "-crf",
-                "24",
-                "-preset",
-                "fast",
-                "-tag:v",
-                "hvc1",
-                "-pix_fmt",
-                "yuv420p",
-                "-c:a",
-                "copy",
-                "-c:s",
-                "copy",
-                "-movflags",
-                "+faststart",
-            ]);
+            let enc_args = build_hevc_encode_args(hw_enc.hevc, 24);
+            cmd.args(["-map", "0:v:0", "-map", "0:a?", "-map", "0:s?"])
+                .args(&enc_args)
+                .args(["-c:a", "copy", "-c:s", "copy", "-movflags", "+faststart"]);
         }
         ExportPreset::Shorts9x16 => {
             let vf = build_shorts_9x16_filter(shorts_crop_x);
-            cmd.args([
-                "-map",
-                "0:v:0",
-                "-map",
-                "0:a?",
-                "-vf",
-                &vf,
-                "-c:v",
-                "libx264",
-                "-crf",
-                "19",
-                "-preset",
-                "fast",
-                "-pix_fmt",
-                "yuv420p",
-                "-c:a",
-                "copy",
-                "-movflags",
-                "+faststart",
-            ]);
+            let enc_args = build_h264_encode_args(hw_enc.h264, 19, None);
+            cmd.args(["-map", "0:v:0", "-map", "0:a?", "-vf", &vf])
+                .args(&enc_args)
+                .args(["-c:a", "copy", "-movflags", "+faststart"]);
         }
         ExportPreset::AudioOnly(_) => return Ok(()),
     }
