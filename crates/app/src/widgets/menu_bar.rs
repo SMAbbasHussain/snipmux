@@ -736,10 +736,15 @@ pub fn view_dropdown_overlay<'a, Message: Clone + 'a>(
     };
 
     let dropdown_card = opaque(
-        container(column(list).spacing(2))
-            .padding(5)
-            .width(Length::Fixed(width))
-            .style(theme::menu_dropdown),
+        container(
+            scrollable(column(list).spacing(2))
+                .height(Length::Shrink)
+                .style(theme::studio_scrollable),
+        )
+        .padding(5)
+        .width(Length::Fixed(width))
+        .max_height(460.0)
+        .style(theme::menu_dropdown),
     );
 
     let positioned = container(dropdown_card)
@@ -874,8 +879,12 @@ pub fn view_shortcuts_modal<'a, Message: Clone + 'a>(on_close: Message) -> Eleme
             "Re-encodes only the tiny leading partial GOP; copies the rest losslessly.",
         ),
         guide_item(
-            "Auto-Cut Silences & Offline Whisper",
-            "Detect quiet gaps in Segments or transcribe local .bin models in Subtitles.",
+            "Auto-Cut, Scenes & Text Editing",
+            "Auto-cut silences, scenes, or black frames in Segments; cut spoken cues or fillers in Subtitles.",
+        ),
+        guide_item(
+            "Multi-Track Audio, Shorts & Batch Join",
+            "Switch monitored audio + LUFS in Streams, toggle 9:16 guide, or join/export GIF, Discord 10MB & EDL.",
         ),
     ]
     .spacing(8)

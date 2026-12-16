@@ -75,21 +75,37 @@ cargo run --release -p media-engine --example perf_bench
 - **Automatic `ffprobe` Fallback:** Transparently handles MPEG-TS, AVI, fragmented MP4 (`mvex`), or live-streamed MKV files lacking `Cues`, normalizing shifted `start_time` PTS offsets to a zero-based integer microsecond timeline.
 
 ### GPU Video Viewport & 2-Layer Cached Timeline (`app`)
-- **Color-Accurate WGSL YUV420p Shader:** Hardware studio-swing `BT.709`, `BT.601`, and `BT.2020` conversion with automatic sRGB target linearization (`format.is_srgb()`), letterboxed aspect-ratio preservation, and generation-gated `R8Unorm` uploads.
+- **Color-Accurate WGSL YUV420p Shader:** Hardware studio-swing `BT.709`, `BT.601`, and `BT.2020` conversion with automatic sRGB target linearization (`format.is_srgb()`), letterboxed aspect-ratio preservation, toggleable **4K GPU Hardware Decode** (`-hwaccel auto` with CPU fallback), and toggleable **9:16 Vertical Shorts/Reels Safe-Zone Crop Guide**.
+- **Synchronized A/V Playback & NLE Shuttle:** Prerolled Frame-0 + audio clock sync gate, variable playback speed (`0.5×`–`2.0×`) with pitch-preserving `atempo`, `J/K/L` shuttle controls, preview volume/mute, and instant full-resolution frame snapshot capture (`Ctrl+Shift+S`, PNG/JPG/WebP).
 - **Zero-Idle-CPU Architecture:** Adaptive `subscription()` runs at 60 Hz during playback/scrubbing, 20 Hz for background progress bars, and **0 Hz (0% idle CPU)** once paused and settled.
-- **2-Layer Cached Canvas:** Background, ruler, 1,600-bar `PeakPyramid` waveform, segments, keyframe ticks, chapter markers, and subtitle cues are cached on the GPU (`canvas::Cache`); playback and playhead scrubbing re-tessellate only the ~6-primitive overlay.
-- **Latest-Wins Coalesced Scrubbing:** Dragging the playhead never spawns FFmpeg process storms—at most **1** active decode worker runs at any instant.
+- **2-Layer Cached Canvas + Hover Filmstrip:** Background, ruler, progressive timeline filmstrip, 1,600-bar `PeakPyramid` waveform, segments, keyframe ticks, chapter markers, and subtitle cues are cached on the GPU (`canvas::Cache`); hovering any point on the timeline pops up an instant framed video thumbnail preview card.
+- **Multi-Track Audio Switcher & Live Loudness Meter:** Switch live monitored audio streams on multi-track recordings (updating playback, waveform, and Whisper input on the fly) with live zero-extra-pass **Integrated LUFS**, **Peak dBFS**, and **CLIP** warning telemetry.
 
-### Lossless Cutting, Smart Cut & Automation (`media-engine`)
-- **Parallel Multi-Segment `-c copy` Export:** Bounded parallel segment extraction (`Separate` and `Merge`), per-stream track mapping, container remuxing (`.mp4`, `.mkv`, `.mov`, `.webm`), atomic backup-swap file replacement, and cross-platform quote/Unicode-safe concat manifests.
+### Lossless Cutting, Smart Cut, Batch Join & Automation (`media-engine`)
+- **Parallel Multi-Segment `-c copy` Export:** Bounded parallel segment extraction (`Separate` and `Merge`), per-stream track mapping, container remuxing (`.mp4`, `.mkv`, `.mov`, `.webm`), lossless **display-matrix rotation** (`0°/90°/180°/270°`), container title tags & chapter writing, atomic backup-swap file replacement, and cross-platform quote/Unicode-safe concat manifests.
 - **Frame-Accurate Smart Cut:** Re-encodes *only* the leading partial GOP before the next keyframe (matching source codec, pixel format, rational FPS, and per-stream audio hints) while stream-copying the remaining body losslessly—running leading re-encode and body stream copy concurrently with single-pass final concatenation.
-- **Silence Auto-Cut & Chapters:** One-click silence detection directly from the `PeakPyramid` (`-40 dB` / `-32 dB` / `-24 dB`) with configurable padding, MP4/MKV chapter-to-segment loading, inline segment renaming, and `.snipmux.json` project save/load (including UTF-8 BOM tolerance).
+- **Multi-File Lossless Batch Joiner:** Drag-and-drop multiple clips into the Batch Join queue, reorder freely, inspect codec/resolution compatibility automatically, and concatenate losslessly (or optionally normalize & re-encode).
+- **Smart Auto-Cut Automation:** One-click **Silence Auto-Cut** directly from the `PeakPyramid` (`-40 dB` / `-32 dB` / `-24 dB`), **Scene-Change Auto-Split** (`gt(scene,0.35)`), **Black-Frame Auto-Trim**, and editable **Chapter Markers** (`Add`, `From Clips`, `Load as Clips`).
+- **Quick-Share & Target-Size Presets:** One-click delivery presets alongside lossless copy: **Discord <10 MB** (auto-calculated bitrate), **Animated GIF** (palette-optimized), **Animated WebP**, **H.265 Archive**, and **9:16 Vertical Shorts** (`1080×1920`).
+- **Pro NLE Cut-List Exporters:** Export your cut list cleanly to **CMX 3600 EDL** (DaVinci Resolve / Premiere Pro), **FCPXML v1.10**, **YouTube Chapters (`.txt`)**, and **RFC 4180 CSV**.
 
-### Integrated Subtitle Workbench & Offline Whisper AI
+### Integrated Subtitle Workbench, Text-Driven Editing & Offline Whisper AI
 - **Native SRT / VTT / ASS Engine:** Full parse/serialize round-trip, `O(log N + k)` active cue lookup, live bottom-center video caption overlay, draggable timeline cue lane with edge resize handles, inline text editor with shortcut focus guards, cue nudge/split/merge/shift, and context-aware Undo/Redo.
+- **Transcript-Driven Video Editing (Local Descript-Style):** Click **Cut Video** on any spoken cue to carve that sentence straight out of the lossless video cut list, **Cut Fillers** to strip `"um"`/`"uh"`/`"erm"` hesitations from both transcript and video, or **Keep Spoken** for instant podcast jump-cuts.
+- **Shorts/Reels Karaoke & Styled Captions:** Burn in captions with **Broadcast**, **Shorts Bold Yellow**, animated word-by-word **Karaoke (`\kf`)**, or **Minimal Mono Box** ASS presets—composed cleanly over 9:16 vertical, Discord 10 MB, or GIF exports.
 - **Real-Time CPS & Overlap Linter:** Flags high reading speed (`>20 CPS`), overlaps, empty text, short/long cues, and `>2` lines directly on the timeline and inspector, with one-click **Fix Overlaps** and chronological **Next Issue** navigation.
-- **Cut-Synchronized Subtitle Export:** Automatically clips, shifts, and coalesces cues across edited segments for **Sidecar** (`.srt` / `.vtt`), **Soft-Mux** (`mov_text` / `webvtt` / `srt` / `ass`), or **Burn-In** (hardcoded video filter with full Windows/special-character path escaping).
-- **100% Local Offline Whisper Transcription:** Extracts 16 kHz mono WAV and orchestrates `whisper-cli` (from `whisper.cpp`) out of the box—or compiles in-process GPU inference via optional `--features whisper` / `--features whisper-vulkan` (`whisper-rs`) while keeping the default build 100% C-header-free.
+- **100% Local Offline Whisper + One-Click Model Manager:** Built-in streaming model downloader for `tiny.en`, `base.en`, `small`, and `medium` GGML models with live progress, instant cancellation, and verified **SHA-256** checksum validation; orchestrates `whisper-cli` out of the box or optional in-process `--features whisper-vulkan` (`whisper-rs`).
+
+### Headless CLI (`snipmux-cli`)
+Automate probing, rendering saved `.snipmux.json` projects, batch joining, and exporting EDL/YouTube/CSV/FCPXML cut lists in scripts and CI:
+
+```bash
+snipmux-cli probe video.mp4 --json
+snipmux-cli render edit.snipmux.json -o output.mp4 --preset lossless
+snipmux-cli render edit.snipmux.json -o short.mp4 --preset 9x16 --subtitles burn --caption-style karaoke
+snipmux-cli join part1.mp4 part2.mp4 -o combined.mp4
+snipmux-cli export-cutlist edit.snipmux.json --format edl -o timeline.edl
+```
 
 ---
 
@@ -151,6 +167,7 @@ You can also launch `snipmux` without arguments and drag-and-drop any media file
 | Shortcut | Action |
 |---|---|
 | `Space` | Play / Pause |
+| `J` / `K` / `L` | Shuttle slower/back · Pause · Faster (up to `2×`) |
 | `Left` / `Right` | Step 1 frame backward / forward |
 | `Shift + Left` / `Shift + Right` | Jump to previous / next keyframe |
 | `Home` / `End` | Jump to start / end of media |
@@ -162,8 +179,9 @@ You can also launch `snipmux` without arguments and drag-and-drop any media file
 | `Mouse Wheel` / `Middle Drag` | Cursor-anchored zoom / horizontal pan |
 | `Ctrl + O` | Open media file |
 | `Ctrl + S` / `Ctrl + Shift + O` | Save / Load `.snipmux.json` project |
-| `Ctrl + E` | Open lossless / Smart Cut export modal |
-| `Esc` | Cancel inline edit or close modal |
+| `Ctrl + Shift + S` | Save full-resolution frame snapshot (PNG/JPG/WebP) |
+| `Ctrl + E` | Open export dialog (Lossless / Smart Cut / Presets) |
+| `F1` / `Esc` | Open Keyboard Shortcuts Guide / Close modal or menu |
 
 ---
 
@@ -194,6 +212,9 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for crate boundaries and invari
 - [x] **v0.1 — Pure-Rust Lossless Trimmer & Remuxer:** Zero-scan MP4/MKV keyframe parsers, GPU YUV420p viewport, multi-LOD waveform timeline, keyframe snapping, multi-segment lossless merge/separate export, Windows + Linux CI.
 - [x] **v0.2 — Smart Cut & Automation:** Frame-accurate partial-GOP re-encoding only on non-keyframe cut edges, silence-based auto-split, MP4 `chpl` / MKV chapter markers & chapter-to-segment loading, inline segment renaming, and `.snipmux.json` project save/load.
 - [x] **v0.3 — Subtitle & Offline Whisper AI Workbench:** Native SRT/VTT/ASS parser/serializer, `O(log N)` live caption overlay, draggable timeline cue lane, real-time CPS/overlap linter, embedded subtitle extraction, cut-synchronized Sidecar/Soft-Mux/Burn-In export, offline `whisper-cli` + optional `--features whisper-vulkan` (`whisper-rs`), full-app audit, and parallel export / zero-idle-CPU performance release.
+- [x] **v0.4 — Daily-Driver NLE Polish:** Synchronized A/V playback clock, variable playback speed (`0.5×–2×`), `J/K/L` shuttle, volume/mute, hover tooltips & top dropdown menu bar (`F1` shortcuts), full-res frame snapshots (`Ctrl+Shift+S`), progressive timeline filmstrip & hover thumbnail preview, scene-change & black-frame auto-cut, multi-file lossless Batch Joiner, and 4K hardware decode toggle.
+- [x] **v0.5 — Power-User & Pro Interop:** Lossless display-matrix rotation (`0°/90°/180°/270°`), container title & chapter editor, multi-track audio monitor switcher with live LUFS/Peak dBFS loudness meter, CMX 3600 EDL / FCPXML v1.10 / YouTube Chapters / CSV cut-list exporters, and one-click SHA-256 verified Whisper model downloader.
+- [x] **v0.6 — Creator & Automation Powerhouse:** Descript-style transcript-driven video cutting (Cut Cue From Video, Cut Fillers, Keep Spoken), Shorts/Reels animated Karaoke (`\kf`) & styled ASS presets, 9:16 vertical safe-zone guide overlay, Quick-Share target-size presets (Discord 10 MB, GIF, WebP, H.265, 9:16 Shorts), and headless `snipmux-cli` workspace binary.
 
 ---
 

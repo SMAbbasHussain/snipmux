@@ -450,7 +450,7 @@ pub fn view<'a, Message: Clone + 'a>(
                         .width(Length::Fill)
                         .style(theme::callout_banner(theme::ACCENT_RAZOR)),
                     )
-                    .push(
+                    .push(hint::tip_left(
                         button(
                             text("Transcribe Offline")
                                 .size(11.5)
@@ -465,10 +465,13 @@ pub fn view<'a, Message: Clone + 'a>(
                             (has_audio_stream && whisper_model_path.is_some())
                                 .then(|| on_action(SubtitleAction::StartTranscribe)),
                         ),
-                    );
+                        "Run Local Whisper AI",
+                        "Generates time-synced captions 100% locally from the active monitored audio track (no cloud upload).",
+                        None,
+                    ));
             }
             TranscribePhase::Idle => {
-                whisper_col = whisper_col.push(
+                whisper_col = whisper_col.push(hint::tip_left(
                     button(
                         text("Transcribe Offline")
                             .size(11.5)
@@ -483,7 +486,10 @@ pub fn view<'a, Message: Clone + 'a>(
                         (has_audio_stream && whisper_model_path.is_some())
                             .then(|| on_action(SubtitleAction::StartTranscribe)),
                     ),
-                );
+                    "Run Local Whisper AI",
+                    "Generates time-synced captions 100% locally from the active monitored audio track (no cloud upload).",
+                    None,
+                ));
             }
         }
     }
@@ -643,10 +649,15 @@ pub fn view<'a, Message: Clone + 'a>(
                         .size(12)
                         .color(theme::TEXT_PRIMARY)
                         .width(Length::Fill),
-                    button(icons::icon(icons::EDIT, 13.0, theme::TEXT_SECONDARY))
-                        .padding([4, 6])
-                        .style(theme::ghost_button)
-                        .on_press(on_action(SubtitleAction::StartEditCue(cid))),
+                    hint::tip_left(
+                        button(icons::icon(icons::EDIT, 13.0, theme::TEXT_SECONDARY))
+                            .padding([4, 6])
+                            .style(theme::ghost_button)
+                            .on_press(on_action(SubtitleAction::StartEditCue(cid))),
+                        "Edit Cue Text",
+                        "Edit this subtitle caption inline (Enter to save, Esc to cancel).",
+                        None,
+                    ),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center)
