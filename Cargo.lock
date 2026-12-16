@@ -4514,6 +4514,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "snipmux-cli"
+version = "0.1.0"
+dependencies = [
+ "media-core",
+ "media-engine",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "socket2"
 version = "0.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -3,6 +3,7 @@
 
 pub mod container;
 pub mod cutlist_export;
+pub mod export_preset;
 pub mod joiner;
 pub mod metadata;
 pub mod probe;
@@ -17,6 +18,7 @@ pub use cutlist_export::{
     CutListExportFormat, export_csv, export_cut_list, export_edl, export_fcpxml,
     export_youtube_chapters, format_smpte_tc, format_youtube_ts,
 };
+pub use export_preset::{ExportPreset, compute_target_video_bitrate_kbps};
 pub use joiner::{JoinCompatibility, JoinItem, validate_join_compatibility};
 pub use metadata::{
     ContainerMetadata, Rotation, add_chapter_marker, chapters_from_segments,
@@ -25,8 +27,8 @@ pub use metadata::{
 pub use probe::{Chapter, ColorSpace, KeyframeIndex, MediaInfo, ProbeSource, TrackInfo, TrackKind};
 pub use silence::{SilenceConfig, detect_silences_from_pyramid, non_silent_ranges};
 pub use subtitle::{
-    SubtitleCue, SubtitleError, SubtitleFormat, SubtitleIssue, SubtitleIssueKind,
-    SubtitleLintConfig, SubtitleTrack, is_filler_text, strip_markup_tags,
+    CaptionStylePreset, SubtitleCue, SubtitleError, SubtitleFormat, SubtitleIssue,
+    SubtitleIssueKind, SubtitleLintConfig, SubtitleTrack, is_filler_text, strip_markup_tags,
 };
 pub use time::{TimeParseError, TimeRange, TimestampUs, US_PER_MS, US_PER_SEC};
 pub use timeline::{

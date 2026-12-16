@@ -118,6 +118,7 @@ pub enum MenuCommand {
     ZoomOut,
     ZoomFit,
     ToggleTimelineThumbnails,
+    ToggleVerticalGuide,
     SelectSidebarTab(SidebarTab),
     OpenShortcutsModal,
 }
@@ -140,6 +141,7 @@ pub struct MenuContext {
     pub cut_mode: CutMode,
     pub sidebar_tab: SidebarTab,
     pub show_thumbnails: bool,
+    pub show_vertical_guide: bool,
     pub open_menu: Option<TopMenu>,
 }
 
@@ -689,6 +691,13 @@ pub fn view_dropdown_overlay<'a, Message: Clone + 'a>(
                     true,
                     ctx.show_thumbnails,
                     on_command(MenuCommand::ToggleTimelineThumbnails),
+                ),
+                menu_item(
+                    "9:16 Shorts Safe-Zone Guide",
+                    None,
+                    ctx.has_session && ctx.has_video,
+                    ctx.show_vertical_guide,
+                    on_command(MenuCommand::ToggleVerticalGuide),
                 ),
                 menu_sep(),
                 menu_item(

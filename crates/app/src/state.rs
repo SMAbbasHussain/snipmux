@@ -1,5 +1,6 @@
 use crate::icons;
 use crate::theme;
+use crate::widgets::crop_guide;
 use crate::widgets::export_modal::{self, ExportModalAction, ExportPhase};
 use crate::widgets::hint;
 use crate::widgets::join_modal::{self, JoinModalAction};
@@ -13,11 +14,11 @@ use iced::keyboard::{self, Key, Modifiers, key::Named};
 use iced::widget::{button, canvas, column, container, image, row, rule, slider, stack, text};
 use iced::{Alignment, Color, Element, Event, Font, Length, Padding, Subscription, Task, window};
 use media_core::{
-    Chapter, ContainerMetadata, CutList, CutListExportFormat, CutMode, JoinItem, MediaInfo,
-    PeakPyramid, ProbeSource, ProjectFile, SilenceConfig, SnapMode, SubtitleFormat, SubtitleIssue,
-    SubtitleLintConfig, SubtitleTrack, TimeRange, TimestampUs, TrackKind, add_chapter_marker,
-    chapters_from_segments, detect_silences_from_pyramid, export_cut_list, non_silent_ranges,
-    strip_markup_tags,
+    CaptionStylePreset, Chapter, ContainerMetadata, CutList, CutListExportFormat, CutMode,
+    ExportPreset, JoinItem, MediaInfo, PeakPyramid, ProbeSource, ProjectFile, SilenceConfig,
+    SnapMode, SubtitleFormat, SubtitleIssue, SubtitleLintConfig, SubtitleTrack, TimeRange,
+    TimestampUs, TrackKind, add_chapter_marker, chapters_from_segments,
+    detect_silences_from_pyramid, export_cut_list, non_silent_ranges, strip_markup_tags,
 };
 use media_engine::{
     AudioPlayer, ExportMode, ExportProgress, ExportRequest, HwAccelMode, MasterClock,
@@ -52,8 +53,10 @@ pub struct ExportSnapshot {
     pub session_id: u64,
     pub cut_mode: CutMode,
     pub export_mode: ExportMode,
+    pub export_preset: ExportPreset,
     pub export_container: String,
     pub subtitle_export: SubtitleExportMode,
+    pub caption_style: CaptionStylePreset,
     pub metadata: ContainerMetadata,
     pub write_chapters: bool,
 }
@@ -93,6 +96,7 @@ pub enum Message {
     ZoomFit,
     ZoomBy(f64),
     ToggleTimelineThumbnails,
+    ToggleVerticalGuide,
     Stream(StreamAction),
     SelectSidebarTab(SidebarTab),
     Timeline(TimelineEvent),
@@ -223,6 +227,7 @@ pub struct AppState {
     playback_rate: f64,
     hw_accel: HwAccelMode,
     show_timeline_thumbnails: bool,
+    show_vertical_guide: bool,
     sidebar_tab: SidebarTab,
     open_menu: Option<TopMenu>,
     shortcuts_open: bool,
@@ -232,10 +237,12 @@ pub struct AppState {
     session: Option<LoadedSession>,
     export_open: bool,
     export_mode: ExportMode,
+    export_preset: ExportPreset,
     export_container: String,
     export_metadata: ContainerMetadata,
     export_write_chapters: bool,
     subtitle_export: SubtitleExportMode,
+    caption_style: CaptionStylePreset,
     export_phase: ExportPhase,
     export_progress_rx: Option<mpsc::UnboundedReceiver<ExportProgress>>,
     export_cancel_tx: Option<watch::Sender<bool>>,
@@ -316,6 +323,7 @@ impl AppState {
             playback_rate: 1.0,
             hw_accel: HwAccelMode::Off,
             show_timeline_thumbnails: true,
+            show_vertical_guide: false,
             sidebar_tab: SidebarTab::Segments,
             open_menu: None,
             shortcuts_open: false,
@@ -325,10 +333,12 @@ impl AppState {
             session: None,
             export_open: false,
             export_mode: ExportMode::Merge,
+            export_preset: ExportPreset::LosslessCopy,
             export_container: "mp4".to_string(),
             export_metadata: ContainerMetadata::default(),
             export_write_chapters: true,
             subtitle_export: SubtitleExportMode::None,
+            caption_style: CaptionStylePreset::BroadcastClean,
             export_phase: ExportPhase::Ready,
             export_progress_rx: None,
             export_cancel_tx: None,
@@ -1308,6 +1318,16 @@ impl AppState {
                 Task::none()
             }
 
+            Message::ToggleVerticalGuide => {
+                self.show_vertical_guide = !self.show_vertical_guide;
+                self.status_message = Some(if self.show_vertical_guide {
+                    "9:16 Shorts / Reels safe-zone guide enabled".into()
+                } else {
+                    "9:16 Shorts safe-zone guide hidden".into()
+                });
+                Task::none()
+            }
+
             Message::Stream(action) => match action {
                 StreamAction::ToggleExport(idx) => {
                     if let Some(ref mut sess) = self.session
@@ -1990,12 +2010,25 @@ impl AppState {
                     self.export_mode = m;
                     Task::none()
                 }
+                ExportModalAction::SetPreset(preset) => {
+                    self.export_preset = preset;
+                    if let Some(ext) = preset.fixed_extension() {
+                        self.export_container = ext.to_string();
+                    } else if matches!(self.export_container.as_str(), "gif" | "webp") {
+                        self.export_container = "mp4".to_string();
+                    }
+                    Task::none()
+                }
                 ExportModalAction::SetContainer(ext) => {
                     self.export_container = ext;
                     Task::none()
                 }
                 ExportModalAction::SetSubtitleExport(sub_mode) => {
                     self.subtitle_export = sub_mode;
+                    Task::none()
+                }
+                ExportModalAction::SetCaptionStyle(style) => {
+                    self.caption_style = style;
                     Task::none()
                 }
                 ExportModalAction::SetRotation(rot) => {
@@ -2043,12 +2076,19 @@ impl AppState {
                         return Task::none();
                     };
                     self.export_dialog_open = true;
+                    let effective_ext = self
+                        .export_preset
+                        .fixed_extension()
+                        .unwrap_or(self.export_container.as_str())
+                        .to_string();
                     let snapshot = ExportSnapshot {
                         session_id: self.session_id,
                         cut_mode: self.cut_mode,
                         export_mode: self.export_mode,
-                        export_container: self.export_container.clone(),
+                        export_preset: self.export_preset,
+                        export_container: effective_ext,
                         subtitle_export: self.subtitle_export,
+                        caption_style: self.caption_style,
                         metadata: self.export_metadata.clone(),
                         write_chapters: self.export_write_chapters,
                     };
@@ -2148,6 +2188,8 @@ impl AppState {
                     } else {
                         SubtitleExportMode::None
                     },
+                    caption_style: snapshot.caption_style,
+                    export_preset: snapshot.export_preset,
                     metadata: snapshot.metadata,
                     chapters: if snapshot.write_chapters {
                         sess.chapters.clone()
@@ -2569,6 +2611,7 @@ impl AppState {
                     MenuCommand::ToggleTimelineThumbnails => {
                         self.update(Message::ToggleTimelineThumbnails)
                     }
+                    MenuCommand::ToggleVerticalGuide => self.update(Message::ToggleVerticalGuide),
                     MenuCommand::SelectSidebarTab(tab) => {
                         self.update(Message::SelectSidebarTab(tab))
                     }
@@ -3706,6 +3749,7 @@ impl AppState {
                 cut_mode: self.cut_mode,
                 sidebar_tab: self.sidebar_tab,
                 show_thumbnails: self.show_timeline_thumbnails,
+                show_vertical_guide: self.show_vertical_guide,
                 open_menu: self.open_menu,
             };
             if let Some(dropdown) =
@@ -3753,9 +3797,11 @@ impl AppState {
                 sess.selected_streams.len(),
                 sess.has_selected_video(),
                 self.export_mode,
+                self.export_preset,
                 &self.export_container,
                 has_subtitles,
                 self.subtitle_export,
+                self.caption_style,
                 &self.export_metadata,
                 sess.chapters.len(),
                 self.export_write_chapters,
@@ -4262,10 +4308,19 @@ impl AppState {
             })
             .unwrap_or_default();
 
-        // Keep the video viewport 100% pure & unobstructed — only show live broadcast captions when active.
-        let viewport_content: Element<'a, Message> = if active_captions.trim().is_empty() {
-            video
-        } else {
+        // Layer optional 9:16 Shorts safe-zone guide and live broadcast captions cleanly over video.
+        let mut vp_layers: Vec<Element<'a, Message>> = vec![video];
+        if has_video && self.show_vertical_guide {
+            let vid_aspect = sess
+                .info
+                .primary_video_track()
+                .and_then(|v| v.width.zip(v.height))
+                .filter(|&(w, h)| w > 0 && h > 0)
+                .map(|(w, h)| w as f32 / h as f32)
+                .unwrap_or(16.0 / 9.0);
+            vp_layers.push(crop_guide::view(vid_aspect));
+        }
+        if !active_captions.trim().is_empty() {
             let caption_overlay = container(
                 container(
                     text(active_captions)
@@ -4287,7 +4342,12 @@ impl AppState {
                 bottom: 20.0,
                 left: 28.0,
             });
-            stack![video, caption_overlay].into()
+            vp_layers.push(caption_overlay.into());
+        }
+        let viewport_content: Element<'a, Message> = if vp_layers.len() == 1 {
+            vp_layers.pop().expect("video layer")
+        } else {
+            stack(vp_layers).into()
         };
 
         let viewport_box = container(viewport_content)
@@ -4570,7 +4630,17 @@ impl AppState {
             None,
         );
 
-        let audio_speed_cluster = row![speed_btn, mute_btn, vol_slider]
+        let guide_9x16_btn = hint::tip_top(
+            button(text("9:16").size(10).font(theme::FONT_MONO_SEMIBOLD))
+                .padding([4, 6])
+                .style(theme::tonal_toggle(self.show_vertical_guide))
+                .on_press_maybe(has_video.then_some(Message::ToggleVerticalGuide)),
+            "9:16 Shorts Safe-Zone Guide",
+            "Toggle vertical 9:16 crop overlay and TikTok/Reels/Shorts safe margins over the video preview.",
+            None,
+        );
+
+        let audio_speed_cluster = row![guide_9x16_btn, speed_btn, mute_btn, vol_slider]
             .spacing(4)
             .align_y(Alignment::Center);
 

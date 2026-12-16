@@ -1,0 +1,17 @@
+[package]
+name = "snipmux-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "snipmux-cli"
+path = "src/main.rs"
+
+[dependencies]
+media-core.workspace = true
+media-engine.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

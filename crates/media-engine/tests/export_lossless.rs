@@ -85,6 +85,8 @@ async fn test_lossless_single_cut_zero_reencode() {
         mode: ExportMode::Merge,
         subtitles: None,
         subtitle_export: SubtitleExportMode::None,
+        caption_style: Default::default(),
+        export_preset: Default::default(),
         metadata: Default::default(),
         chapters: Vec::new(),
     };
@@ -175,6 +177,8 @@ async fn test_lossless_multi_segment_merge_with_tricky_filename() {
         mode: ExportMode::Merge,
         subtitles: None,
         subtitle_export: SubtitleExportMode::None,
+        caption_style: Default::default(),
+        export_preset: Default::default(),
         metadata: Default::default(),
         chapters: Vec::new(),
     };
@@ -277,6 +281,8 @@ async fn test_shifted_start_time_cut_alignment() {
         mode: ExportMode::Merge,
         subtitles: None,
         subtitle_export: SubtitleExportMode::None,
+        caption_style: Default::default(),
+        export_preset: Default::default(),
         metadata: Default::default(),
         chapters: Vec::new(),
     };
@@ -379,6 +385,8 @@ async fn test_smart_cut_mid_gop_frame_accurate_and_decodable() {
         mode: ExportMode::Merge,
         subtitles: None,
         subtitle_export: SubtitleExportMode::None,
+        caption_style: Default::default(),
+        export_preset: Default::default(),
         metadata: Default::default(),
         chapters: Vec::new(),
     };
@@ -469,6 +477,8 @@ async fn test_export_rejects_same_input_output_and_handles_relative_merge_path()
             mode: ExportMode::Merge,
             subtitles: None,
             subtitle_export: SubtitleExportMode::None,
+            caption_style: Default::default(),
+            export_preset: Default::default(),
             metadata: Default::default(),
             chapters: Vec::new(),
         },
@@ -501,6 +511,8 @@ async fn test_export_rejects_same_input_output_and_handles_relative_merge_path()
             mode: ExportMode::Merge,
             subtitles: None,
             subtitle_export: SubtitleExportMode::None,
+            caption_style: Default::default(),
+            export_preset: Default::default(),
             metadata: Default::default(),
             chapters: Vec::new(),
         },
@@ -631,6 +643,8 @@ async fn test_lossless_rotation_metadata_and_chapters_export() {
         mode: ExportMode::Merge,
         subtitles: None,
         subtitle_export: SubtitleExportMode::None,
+        caption_style: Default::default(),
+        export_preset: Default::default(),
         metadata: media_core::ContainerMetadata {
             title: "SnipMux Rotated Demo".into(),
             artist: String::new(),
@@ -668,6 +682,145 @@ async fn test_lossless_rotation_metadata_and_chapters_export() {
     let probed_out = probe_with_ffprobe(&tools, &output).await.unwrap();
     assert_eq!(probed_out.chapters.len(), 2);
     assert_eq!(probed_out.chapters[1].title, "Part Two");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_export_presets_gif_discord_and_shorts_9x16_with_karaoke() {
+    let tools = ToolPaths::discover(None).expect("ffmpeg/ffprobe required");
+    let dir = std::env::temp_dir().join(format!("snipmux_presets_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let input = dir.join("landscape.mp4");
+    let st = Command::new(&tools.ffmpeg)
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=640x360:rate=25:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2",
+            "-c:v",
+            "libx264",
+            "-g",
+            "25",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            input.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    let info = probe_media(&tools, &input).await.unwrap();
+    let cuts = CutList::new(info.duration);
+    let eff = cuts.effective_cut_ranges(&info.keyframes, SnapMode::PreviousKeyframe);
+
+    // 1. Animated GIF preset -> authentic GIF89a binary!
+    let gif_out = dir.join("clip.gif");
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let (_c, crx) = watch::channel(false);
+    run_lossless_export(
+        &tools,
+        ExportRequest {
+            input: input.clone(),
+            output: gif_out.clone(),
+            segments: eff.clone(),
+            smart_cut_plans: None,
+            smart_cut_hints: SmartCutCodecHints::from_media_info(&info),
+            selected_streams: info.default_selected_streams(),
+            mode: ExportMode::Merge,
+            subtitles: None,
+            subtitle_export: SubtitleExportMode::None,
+            caption_style: media_core::CaptionStylePreset::BroadcastClean,
+            export_preset: media_core::ExportPreset::AnimatedGif,
+            metadata: media_core::ContainerMetadata::default(),
+            chapters: Vec::new(),
+        },
+        tx,
+        crx,
+    )
+    .await
+    .unwrap();
+    let gif_bytes = std::fs::read(&gif_out).unwrap();
+    assert!(gif_bytes.starts_with(b"GIF89a"), "expected GIF89a header");
+
+    // 2. Discord 10 MB preset -> valid MP4 cleanly under 10 MB!
+    let discord_out = dir.join("discord.mp4");
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    let (_c2, crx2) = watch::channel(false);
+    run_lossless_export(
+        &tools,
+        ExportRequest {
+            input: input.clone(),
+            output: discord_out.clone(),
+            segments: eff.clone(),
+            smart_cut_plans: None,
+            smart_cut_hints: SmartCutCodecHints::from_media_info(&info),
+            selected_streams: info.default_selected_streams(),
+            mode: ExportMode::Merge,
+            subtitles: None,
+            subtitle_export: SubtitleExportMode::None,
+            caption_style: media_core::CaptionStylePreset::BroadcastClean,
+            export_preset: media_core::ExportPreset::Discord10MB,
+            metadata: media_core::ContainerMetadata::default(),
+            chapters: Vec::new(),
+        },
+        tx2,
+        crx2,
+    )
+    .await
+    .unwrap();
+    let discord_size = std::fs::metadata(&discord_out).unwrap().len();
+    assert!(discord_size > 1_000 && discord_size < 10_000_000);
+
+    // 3. 9:16 Vertical Shorts + Karaoke ASS Burn-In -> 1080×1920 portrait MP4!
+    let mut sub = media_core::SubtitleTrack::new(media_core::SubtitleFormat::Srt);
+    sub.add_cue(
+        TimestampUs::from_millis(100),
+        TimestampUs::from_millis(1_800),
+        "Fast Rust Video Cutter",
+    )
+    .unwrap();
+    let shorts_out = dir.join("shorts.mp4");
+    let (tx3, _rx3) = mpsc::unbounded_channel();
+    let (_c3, crx3) = watch::channel(false);
+    run_lossless_export(
+        &tools,
+        ExportRequest {
+            input,
+            output: shorts_out.clone(),
+            segments: eff,
+            smart_cut_plans: None,
+            smart_cut_hints: SmartCutCodecHints::from_media_info(&info),
+            selected_streams: info.default_selected_streams(),
+            mode: ExportMode::Merge,
+            subtitles: Some(sub),
+            subtitle_export: SubtitleExportMode::BurnIn,
+            caption_style: media_core::CaptionStylePreset::KaraokeHighlight,
+            export_preset: media_core::ExportPreset::Shorts9x16,
+            metadata: media_core::ContainerMetadata::default(),
+            chapters: Vec::new(),
+        },
+        tx3,
+        crx3,
+    )
+    .await
+    .unwrap();
+    let shorts_info = probe_with_ffprobe(&tools, &shorts_out).await.unwrap();
+    let v = shorts_info.primary_video_track().unwrap();
+    assert_eq!(v.width, Some(1080));
+    assert_eq!(v.height, Some(1920));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

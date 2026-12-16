@@ -7,7 +7,8 @@ use iced::widget::{
 };
 use iced::{Alignment, Element, Font, Length};
 use media_core::{
-    ContainerMetadata, CutMode, EffectiveSegment, Rotation, SubtitleFormat, TimestampUs,
+    CaptionStylePreset, ContainerMetadata, CutMode, EffectiveSegment, ExportPreset, Rotation,
+    SubtitleFormat, TimestampUs,
 };
 use media_engine::{ExportMode, ExportProgress, SubtitleExportMode};
 use std::path::PathBuf;
@@ -17,8 +18,10 @@ pub const CONTAINERS: &[&str] = &["mp4", "mkv", "mov", "webm"];
 #[derive(Debug, Clone)]
 pub enum ExportModalAction {
     SetMode(ExportMode),
+    SetPreset(ExportPreset),
     SetContainer(String),
     SetSubtitleExport(SubtitleExportMode),
+    SetCaptionStyle(CaptionStylePreset),
     SetRotation(Rotation),
     SetMetadataTitle(String),
     ToggleWriteChapters(bool),
@@ -45,9 +48,11 @@ pub fn view<'a, Message: Clone + 'a>(
     stream_count: usize,
     has_video_stream: bool,
     mode: ExportMode,
+    export_preset: ExportPreset,
     container_ext: &str,
     has_subtitles: bool,
     subtitle_mode: SubtitleExportMode,
+    caption_style: CaptionStylePreset,
     metadata: &'a ContainerMetadata,
     chapter_count: usize,
     write_chapters: bool,
@@ -60,26 +65,32 @@ pub fn view<'a, Message: Clone + 'a>(
     let is_running = matches!(phase, ExportPhase::Running(_) | ExportPhase::Cancelling);
     let is_burn_in = has_subtitles && subtitle_mode == SubtitleExportMode::BurnIn;
 
-    let (title_label, badge_text, badge_color) = if is_burn_in {
+    let (title_label, badge_text, badge_color) = if export_preset != ExportPreset::LosslessCopy {
         (
-            "Export with Burned-In Subtitles",
+            format!("Export — {}", export_preset.short_label()),
+            "QUICK-SHARE PRESET".to_string(),
+            theme::ACCENT_ICE,
+        )
+    } else if is_burn_in {
+        (
+            "Export with Burned-In Subtitles".to_string(),
             "VIDEO RE-ENCODE · AUDIO COPY".to_string(),
             theme::ACCENT_ICE,
         )
     } else {
         match cut_mode {
             CutMode::SmartCut if smart_reencode_edges > 0 => (
-                "Smart Cut Export",
+                "Smart Cut Export".to_string(),
                 format!("{smart_reencode_edges} PARTIAL GOP"),
                 theme::ACCENT_ICE,
             ),
             CutMode::SmartCut => (
-                "Smart Cut Export",
+                "Smart Cut Export".to_string(),
                 "100% STREAM COPY".to_string(),
                 theme::ACCENT_TEAL,
             ),
             CutMode::KeyframeSnap(_) => (
-                "Lossless Stream Copy Export",
+                "Lossless Stream Copy Export".to_string(),
                 "ZERO RE-ENCODE".to_string(),
                 theme::ACCENT_TEAL,
             ),
@@ -233,11 +244,49 @@ pub fn view<'a, Message: Clone + 'a>(
         .padding(2)
         .style(theme::segmented_track);
 
-    body = body
-        .push(setting_row("Output mode", mode_control.into()))
-        .push(setting_row("Container", container_control.into()));
+    body = body.push(setting_row("Output mode", mode_control.into()));
 
     if has_video_stream {
+        let mut preset_btns = row![].spacing(2);
+        for &p in ExportPreset::ALL {
+            let active = export_preset == p;
+            preset_btns = preset_btns.push(hint::tip_top(
+                button(text(p.short_label()).size(10.5).font(if active {
+                    theme::FONT_UI_SEMIBOLD
+                } else {
+                    theme::FONT_UI_MEDIUM
+                }))
+                .padding([4, 7])
+                .style(theme::segmented_item(active))
+                .on_press_maybe((!is_running).then(|| on_action(ExportModalAction::SetPreset(p)))),
+                p.short_label(),
+                p.description(),
+                None,
+            ));
+        }
+        let preset_control = container(preset_btns)
+            .padding(2)
+            .style(theme::segmented_track);
+        body = body.push(setting_row("Preset", preset_control.into()));
+    }
+
+    if export_preset == ExportPreset::LosslessCopy {
+        body = body.push(setting_row("Container", container_control.into()));
+    } else if let Some(ext) = export_preset.fixed_extension() {
+        body = body.push(setting_row(
+            "Container",
+            text(format!(
+                ".{ext} (managed by {} preset)",
+                export_preset.short_label()
+            ))
+            .size(11.5)
+            .font(Font::MONOSPACE)
+            .color(theme::TEXT_MUTED)
+            .into(),
+        ));
+    }
+
+    if has_video_stream && !export_preset.is_image_animation() {
         let mut rot_btns = row![].spacing(2);
         for &rot in Rotation::ALL {
             let active = metadata.rotation == rot;
@@ -261,17 +310,19 @@ pub fn view<'a, Message: Clone + 'a>(
         body = body.push(setting_row("Rotation", rot_control.into()));
     }
 
-    let title_input = text_input("Optional container title tag…", &metadata.title)
-        .size(11.5)
-        .padding([5, 8])
-        .width(Length::Fill)
-        .style(theme::studio_text_input)
-        .on_input_maybe(
-            (!is_running).then_some(move |s| on_action(ExportModalAction::SetMetadataTitle(s))),
-        );
-    body = body.push(setting_row("Title tag", title_input.into()));
+    if !export_preset.is_image_animation() {
+        let title_input = text_input("Optional container title tag…", &metadata.title)
+            .size(11.5)
+            .padding([5, 8])
+            .width(Length::Fill)
+            .style(theme::studio_text_input)
+            .on_input_maybe(
+                (!is_running).then_some(move |s| on_action(ExportModalAction::SetMetadataTitle(s))),
+            );
+        body = body.push(setting_row("Title tag", title_input.into()));
+    }
 
-    if chapter_count > 0 && mode == ExportMode::Merge {
+    if chapter_count > 0 && mode == ExportMode::Merge && !export_preset.is_image_animation() {
         let chap_toggle = checkbox(write_chapters)
             .label(format!(
                 "Embed {chapter_count} chapter marker(s) in container"
@@ -343,9 +394,33 @@ pub fn view<'a, Message: Clone + 'a>(
         body = body.push(setting_row("Subtitles", sub_control.into()));
 
         if subtitle_mode == SubtitleExportMode::BurnIn {
+            let mut style_btns = row![].spacing(2);
+            for &st in CaptionStylePreset::ALL {
+                let active = caption_style == st;
+                style_btns = style_btns.push(hint::tip_top(
+                    button(text(st.label()).size(10.5).font(if active {
+                        theme::FONT_UI_SEMIBOLD
+                    } else {
+                        theme::FONT_UI_MEDIUM
+                    }))
+                    .padding([4, 8])
+                    .style(theme::segmented_item(active))
+                    .on_press_maybe(
+                        (!is_running).then(|| on_action(ExportModalAction::SetCaptionStyle(st))),
+                    ),
+                    st.label(),
+                    st.description(),
+                    None,
+                ));
+            }
+            let style_control = container(style_btns)
+                .padding(2)
+                .style(theme::segmented_track);
+            body = body.push(setting_row("Caption style", style_control.into()));
+
             body = body.push(
                 container(
-                    text("Burn-In hardcodes remapped ASS captions into video pixels (re-encodes video, stream-copies audio).")
+                    text(caption_style.description())
                         .size(11)
                         .color(theme::ACCENT_ICE),
                 )
@@ -513,7 +588,7 @@ pub fn view<'a, Message: Clone + 'a>(
         .spacing(16),
     )
     .padding(22)
-    .width(548)
+    .width(620)
     .style(theme::modal_card);
 
     opaque(

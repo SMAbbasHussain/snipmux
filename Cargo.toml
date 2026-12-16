@@ -4,6 +4,7 @@ members = [
     "crates/media-core",
     "crates/media-engine",
     "crates/app",
+    "crates/cli",
 ]
 
 [workspace.package]

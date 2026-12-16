@@ -23,6 +23,51 @@ pub enum SubtitleError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CaptionStylePreset {
+    #[default]
+    BroadcastClean,
+    /// Large uppercase bold yellow with thick stroke & elevated Shorts/Reels safe margin.
+    ShortsBoldYellow,
+    /// Word-by-word animated `\kf` karaoke highlight fill (teal/yellow active sweep).
+    KaraokeHighlight,
+    /// Clean monospace translucent dark pill box ideal for coding tutorials & demos.
+    MinimalMono,
+}
+
+impl CaptionStylePreset {
+    pub const ALL: &'static [Self] = &[
+        Self::BroadcastClean,
+        Self::ShortsBoldYellow,
+        Self::KaraokeHighlight,
+        Self::MinimalMono,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::BroadcastClean => "Broadcast",
+            Self::ShortsBoldYellow => "Shorts Yellow",
+            Self::KaraokeHighlight => "Karaoke",
+            Self::MinimalMono => "Mono Box",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::BroadcastClean => "Clean white broadcast captions with subtle dark outline.",
+            Self::ShortsBoldYellow => {
+                "Bold uppercase gold-yellow captions with thick outline positioned in Shorts/Reels safe area."
+            }
+            Self::KaraokeHighlight => {
+                "Word-by-word animated ASS karaoke highlight sweep across each spoken line."
+            }
+            Self::MinimalMono => {
+                "Monospace white text on a crisp dark translucent pill background."
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum SubtitleFormat {
     #[default]
     Srt,
@@ -988,11 +1033,37 @@ impl SubtitleTrack {
     }
 
     pub fn to_ass(&self) -> String {
+        self.to_styled_ass(CaptionStylePreset::BroadcastClean)
+    }
+
+    /// Serializes the subtitle track into an ASS v4.00+ script styled with `preset`.
+    /// When `KaraokeHighlight` is selected, distributes `{\kf<cs>}` word-level sweep tags
+    /// proportionally across each cue's spoken duration.
+    pub fn to_styled_ass(&self, preset: CaptionStylePreset) -> String {
         let title = self
             .title
             .as_deref()
             .unwrap_or("SnipMux Subtitles")
             .replace(['\r', '\n'], " ");
+        let style_line = match preset {
+            CaptionStylePreset::BroadcastClean => {
+                "Style: Default,Arial,54,&H00FFFFFF,&H000000FF,&H0010141A,&H80000000,-1,0,0,0,100,100,0,0,1,2.5,1,2,40,40,48,1"
+            }
+            CaptionStylePreset::ShortsBoldYellow => {
+                // Vivid gold-yellow (&H0000EAFF in ASS AABBGGRR), thick outline, elevated MarginV=140
+                "Style: Default,Arial,74,&H0000EAFF,&H00FFFFFF,&H00000000,&H96000000,-1,0,0,0,100,100,0.5,0,1,5.0,2,2,60,60,140,1"
+            }
+            CaptionStylePreset::KaraokeHighlight => {
+                // Active highlight color = PrimaryColour (yellow &H0000EAFF),
+                // Pre-spoken color = SecondaryColour (crisp white &H00FFFFFF) so \kf sweeps smoothly!
+                "Style: Default,Arial,70,&H0000EAFF,&H00FFFFFF,&H00080A0E,&H96000000,-1,0,0,0,100,100,0.5,0,1,4.5,1.5,2,60,60,130,1"
+            }
+            CaptionStylePreset::MinimalMono => {
+                // BorderStyle=3 opaque/translucent box around monospace text
+                "Style: Default,Consolas,46,&H00F4F6F9,&H00B0B8C4,&H900B0F14,&H900B0F14,0,0,0,0,100,100,0,0,3,10.0,0,2,50,50,54,1"
+            }
+        };
+
         let mut out = format!(
             "[Script Info]\n\
              Title: {title}\n\
@@ -1003,32 +1074,85 @@ impl SubtitleTrack {
              PlayResY: 1080\n\n\
              [V4+ Styles]\n\
              Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
-             Style: Default,Arial,54,&H00FFFFFF,&H000000FF,&H0010141A,&H80000000,-1,0,0,0,100,100,0,0,1,2.5,1,2,40,40,48,1\n\n\
+             {style_line}\n\n\
              [Events]\n\
              Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
         );
         for cue in &self.cues {
-            let style = cue
-                .style
-                .as_deref()
-                .map(|s| s.replace([',', '\r', '\n'], ""))
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "Default".to_string());
-            let escaped = cue
-                .text
-                .replace("\r\n", "\n")
-                .replace('\r', "\n")
-                .replace('\n', r"\N");
+            let style = if preset == CaptionStylePreset::BroadcastClean {
+                cue.style
+                    .as_deref()
+                    .map(|s| s.replace([',', '\r', '\n'], ""))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "Default".to_string())
+            } else {
+                "Default".to_string()
+            };
+            let normalized = cue.text.replace("\r\n", "\n").replace('\r', "\n");
+            let rendered = match preset {
+                CaptionStylePreset::ShortsBoldYellow => strip_markup_tags(&normalized)
+                    .to_uppercase()
+                    .replace('\n', r"\N"),
+                CaptionStylePreset::KaraokeHighlight => {
+                    build_karaoke_ass_text(&strip_markup_tags(&normalized), cue.duration())
+                }
+                CaptionStylePreset::BroadcastClean | CaptionStylePreset::MinimalMono => {
+                    normalized.replace('\n', r"\N")
+                }
+            };
             out.push_str(&format!(
                 "Dialogue: 0,{},{},{},,0,0,0,,{}\n",
                 format_ass_ts(cue.start),
                 format_ass_ts(cue.end),
                 style,
-                escaped
+                rendered
             ));
         }
         out
     }
+}
+
+/// Distributes ASS `{\kf<cs>}` karaoke fill durations across every spoken word proportionally
+/// to character length so the total centiseconds match `cue_duration`.
+fn build_karaoke_ass_text(text: &str, cue_duration: TimestampUs) -> String {
+    let total_cs = ((cue_duration.0.max(10_000) + 5_000) / 10_000) as usize;
+    let lines: Vec<Vec<&str>> = text
+        .split('\n')
+        .map(|l| l.split_whitespace().collect())
+        .collect();
+    let total_words: usize = lines.iter().map(Vec::len).sum();
+    if total_words == 0 {
+        return text.replace('\n', r"\N");
+    }
+    let weights: Vec<usize> = lines
+        .iter()
+        .flat_map(|l| l.iter())
+        .map(|w| w.chars().count().max(1))
+        .collect();
+    let weight_sum: usize = weights.iter().sum::<usize>().max(1);
+
+    let mut remaining_cs = total_cs.max(total_words);
+    let mut word_idx = 0usize;
+    let mut rendered_lines = Vec::with_capacity(lines.len());
+
+    for line_words in lines {
+        let mut parts = Vec::with_capacity(line_words.len());
+        for word in line_words {
+            let words_left = total_words - word_idx;
+            let cs = if words_left <= 1 {
+                remaining_cs.max(1)
+            } else {
+                let proportional = (total_cs * weights[word_idx] / weight_sum).max(1);
+                let max_allowed = remaining_cs.saturating_sub(words_left - 1).max(1);
+                proportional.min(max_allowed)
+            };
+            remaining_cs = remaining_cs.saturating_sub(cs);
+            word_idx += 1;
+            parts.push(format!("{{\\kf{cs}}}{word}"));
+        }
+        rendered_lines.push(parts.join(" "));
+    }
+    rendered_lines.join(r"\N")
 }
 
 fn normalize_newlines(content: &str) -> String {
@@ -1527,5 +1651,36 @@ mod tests {
         assert_eq!(spoken[0].end, TimestampUs::from_millis(2_650));
         assert_eq!(spoken[1].start, TimestampUs::from_millis(4_850));
         assert_eq!(spoken[1].end, TimestampUs::from_millis(6_650));
+    }
+
+    #[test]
+    fn test_styled_ass_presets_and_karaoke_tags() {
+        let mut track = SubtitleTrack::new(SubtitleFormat::Srt);
+        track
+            .add_cue(
+                TimestampUs::from_millis(1_000),
+                TimestampUs::from_millis(3_000),
+                "Hello Rust\nWorld",
+            )
+            .unwrap();
+
+        let shorts = track.to_styled_ass(CaptionStylePreset::ShortsBoldYellow);
+        assert!(shorts.contains("&H0000EAFF"));
+        assert!(shorts.contains(r"HELLO RUST\NWORLD"));
+
+        let karaoke = track.to_styled_ass(CaptionStylePreset::KaraokeHighlight);
+        assert!(karaoke.contains(r"{\kf"));
+        assert!(karaoke.contains(r"\N"));
+        // Verify centisecond durations sum to 200 cs (= 2.0s).
+        let sum_cs: usize = karaoke
+            .split(r"{\kf")
+            .skip(1)
+            .map(|part| part.split('}').next().unwrap().parse::<usize>().unwrap())
+            .sum();
+        assert_eq!(sum_cs, 200);
+
+        let mono = track.to_styled_ass(CaptionStylePreset::MinimalMono);
+        assert!(mono.contains("Consolas"));
+        assert!(mono.contains(",3,10.0,"));
     }
 }

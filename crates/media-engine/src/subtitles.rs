@@ -1,6 +1,6 @@
 use crate::MediaEngineError;
 use crate::discovery::{ToolPaths, configure_command};
-use media_core::{SubtitleFormat, SubtitleTrack};
+use media_core::{CaptionStylePreset, SubtitleFormat, SubtitleTrack};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -109,7 +109,16 @@ pub async fn apply_subtitle_to_clip(
     mode: SubtitleExportMode,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<Option<PathBuf>, MediaEngineError> {
-    apply_subtitle_to_clip_with_video_flag(tools, video_path, track, mode, true, cancel_rx).await
+    apply_subtitle_to_clip_with_video_flag(
+        tools,
+        video_path,
+        track,
+        mode,
+        CaptionStylePreset::BroadcastClean,
+        true,
+        cancel_rx,
+    )
+    .await
 }
 
 pub(crate) async fn apply_subtitle_to_clip_with_video_flag(
@@ -117,6 +126,7 @@ pub(crate) async fn apply_subtitle_to_clip_with_video_flag(
     video_path: &Path,
     track: &SubtitleTrack,
     mode: SubtitleExportMode,
+    caption_style: CaptionStylePreset,
     has_video: bool,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<Option<PathBuf>, MediaEngineError> {
@@ -145,7 +155,7 @@ pub(crate) async fn apply_subtitle_to_clip_with_video_flag(
                     "cannot burn subtitles into an output with no video stream".into(),
                 ));
             }
-            burn_in_subtitle(tools, video_path, track, cancel_rx).await?;
+            burn_in_subtitle(tools, video_path, track, caption_style, cancel_rx).await?;
             Ok(None)
         }
     }
@@ -231,6 +241,7 @@ async fn burn_in_subtitle(
     tools: &ToolPaths,
     video_path: &Path,
     track: &SubtitleTrack,
+    caption_style: CaptionStylePreset,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), MediaEngineError> {
     let uid = SUB_TEMP_ID.fetch_add(1, Ordering::Relaxed);
@@ -251,7 +262,11 @@ async fn burn_in_subtitle(
         parent.join(format!(".snipmux_burn_{}_{uid}.{ext}", std::process::id())),
     );
 
-    tokio::fs::write(tmp_ass_guard.path(), track.to_ass().as_bytes()).await?;
+    tokio::fs::write(
+        tmp_ass_guard.path(),
+        track.to_styled_ass(caption_style).as_bytes(),
+    )
+    .await?;
     let escaped = escape_ffmpeg_filter_path(tmp_ass_guard.path());
     let vf = format!("ass=filename='{escaped}'");
 

@@ -1,3 +1,4 @@
+pub mod crop_guide;
 pub mod export_modal;
 pub mod hint;
 pub mod join_modal;
