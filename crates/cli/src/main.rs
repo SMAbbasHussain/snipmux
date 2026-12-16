@@ -260,6 +260,7 @@ async fn cmd_render(args: &[String]) -> Result<(), String> {
         metadata: project.metadata,
         chapters: project.chapters,
         filename_template,
+        ..ExportRequest::default()
     };
 
     let outputs = run_lossless_export(&tools, req, tx, cancel_rx)

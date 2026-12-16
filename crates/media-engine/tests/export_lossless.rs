@@ -818,6 +818,7 @@ async fn test_export_presets_gif_discord_and_shorts_9x16_with_karaoke() {
             subtitle_export: SubtitleExportMode::BurnIn,
             caption_style: media_core::CaptionStylePreset::KaraokeHighlight,
             export_preset: media_core::ExportPreset::Shorts9x16,
+            shorts_crop_x: 0.65,
             metadata: media_core::ContainerMetadata::default(),
             chapters: Vec::new(),
             ..ExportRequest::default()

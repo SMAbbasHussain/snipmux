@@ -267,6 +267,8 @@ pub struct ExportRequest {
     pub chapters: Vec<Chapter>,
     /// Custom naming template for `ExportMode::Separate` (`{name}`, `{num}`, `{label}`, `{start}`, `{end}`).
     pub filename_template: String,
+    /// Horizontal pan offset in `[-1.0, 1.0]` for `ExportPreset::Shorts9x16` (`-1.0` = left, `0.0` = center, `+1.0` = right).
+    pub shorts_crop_x: f32,
 }
 
 impl Default for ExportRequest {
@@ -286,6 +288,7 @@ impl Default for ExportRequest {
             metadata: ContainerMetadata::default(),
             chapters: Vec::new(),
             filename_template: DEFAULT_FILENAME_TEMPLATE.to_string(),
+            shorts_crop_x: 0.0,
         }
     }
 }
@@ -457,6 +460,7 @@ pub async fn run_lossless_export(
                 clip_path,
                 clip_path,
                 ExportPreset::Shorts9x16,
+                req.shorts_crop_x,
                 dur,
                 has_audio_stream,
                 &mut cancel_rx,
@@ -636,6 +640,7 @@ pub async fn run_lossless_export(
                 clip_path,
                 &target_path,
                 req.export_preset,
+                req.shorts_crop_x,
                 dur,
                 has_audio_stream,
                 &mut cancel_rx,
@@ -708,11 +713,27 @@ pub async fn run_lossless_export(
     Ok(all_outputs)
 }
 
+/// Builds the FFmpeg `-vf` filtergraph for vertical 9:16 Shorts/Reels/TikTok reframing,
+/// applying normalized horizontal offset `offset_x` in `[-1.0, 1.0]` (`0.0` = centered).
+pub fn build_shorts_9x16_filter(offset_x: f32) -> String {
+    let clamped = if offset_x.is_finite() {
+        offset_x.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let frac = (0.5 + clamped * 0.5).clamp(0.0, 1.0);
+    format!(
+        "crop='min(iw,ih*9/16)':'min(ih,iw*16/9)':'(iw-ow)*{frac:.4}':'(ih-oh)/2',scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2,setsar=1"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn apply_export_preset(
     tools: &ToolPaths,
     input_path: &Path,
     output_path: &Path,
     preset: ExportPreset,
+    shorts_crop_x: f32,
     duration: TimestampUs,
     has_audio: bool,
     cancel_rx: &mut watch::Receiver<bool>,
@@ -815,13 +836,14 @@ async fn apply_export_preset(
             ]);
         }
         ExportPreset::Shorts9x16 => {
+            let vf = build_shorts_9x16_filter(shorts_crop_x);
             cmd.args([
                 "-map",
                 "0:v:0",
                 "-map",
                 "0:a?",
                 "-vf",
-                "crop='min(iw,ih*9/16)':'min(ih,iw*16/9)',scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2,setsar=1",
+                &vf,
                 "-c:v",
                 "libx264",
                 "-crf",
@@ -1940,4 +1962,18 @@ fn build_segment_output_path(
         .unwrap_or("mkv");
     let filename = format_segment_filename(filename_template, stem, number, label, start, end, ext);
     parent.join(filename)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_shorts_9x16_crop_filter_clamps_offset() {
+        assert!(build_shorts_9x16_filter(0.0).contains("'(iw-ow)*0.5000'"));
+        assert!(build_shorts_9x16_filter(-1.0).contains("'(iw-ow)*0.0000'"));
+        assert!(build_shorts_9x16_filter(1.0).contains("'(iw-ow)*1.0000'"));
+        assert!(build_shorts_9x16_filter(99.0).contains("'(iw-ow)*1.0000'"));
+        assert!(build_shorts_9x16_filter(f32::NAN).contains("'(iw-ow)*0.5000'"));
+    }
 }

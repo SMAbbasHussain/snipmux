@@ -5,7 +5,10 @@ use iced::widget::{
     button, column, container, progress_bar, row, rule, scrollable, text, text_input,
 };
 use iced::{Alignment, Element, Font, Length};
-use media_core::{SubtitleFormat, SubtitleIssue, SubtitleIssueKind, SubtitleTrack, TimestampUs};
+use media_core::{
+    CaptionStylePreset, SubtitleFormat, SubtitleIssue, SubtitleIssueKind, SubtitleTrack,
+    TimestampUs,
+};
 use media_engine::{ModelDownloadProgress, TranscribeProgress, WhisperModelPreset};
 use std::collections::HashSet;
 use std::path::Path;
@@ -32,6 +35,7 @@ pub enum SubtitleAction {
     CutCueFromVideo(u64),
     CutFillerCues,
     KeepSpokenRanges,
+    SetCaptionStyle(CaptionStylePreset),
     ShiftAll(i64),
     FixOverlaps,
     JumpToNextIssue,
@@ -88,6 +92,7 @@ pub fn view<'a, Message: Clone + 'a>(
     embedded_sub_stream: Option<usize>,
     has_audio_stream: bool,
     editing_cue: Option<(u64, &'a str)>,
+    caption_style: CaptionStylePreset,
     whisper_expanded: bool,
     whisper_preset: WhisperModelPreset,
     whisper_language: &'a str,
@@ -549,6 +554,43 @@ pub fn view<'a, Message: Clone + 'a>(
         .spacing(4)
         .align_y(Alignment::Center);
         content = content.push(lint_bar);
+
+        // Live WYSIWYG caption style preview selector (also used for Burn-In ASS export)
+        let mut style_btns = row![].spacing(2);
+        for &style in CaptionStylePreset::ALL {
+            let active = caption_style == style;
+            let short = match style {
+                CaptionStylePreset::BroadcastClean => "Clean",
+                CaptionStylePreset::ShortsBoldYellow => "Shorts",
+                CaptionStylePreset::KaraokeHighlight => "Karaoke",
+                CaptionStylePreset::MinimalMono => "Mono",
+            };
+            style_btns = style_btns.push(hint::tip_bottom(
+                button(text(short).size(10).font(if active {
+                    theme::FONT_UI_SEMIBOLD
+                } else {
+                    theme::FONT_UI_MEDIUM
+                }))
+                .padding([3, 6])
+                .style(theme::segmented_item(active))
+                .on_press(on_action(SubtitleAction::SetCaptionStyle(style))),
+                style.label(),
+                "Updates the live video caption preview immediately and sets the Burn-In export style.",
+                None,
+            ));
+        }
+        let style_bar = row![
+            text("STYLE")
+                .size(9.5)
+                .font(theme::FONT_MONO_SEMIBOLD)
+                .color(theme::TEXT_MUTED),
+            container(style_btns)
+                .padding(2)
+                .style(theme::segmented_track),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        content = content.push(style_bar);
 
         // Descript-style transcript video editing toolbar
         let filler_count = sub_track.find_filler_cue_ids().len();

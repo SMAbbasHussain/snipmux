@@ -11,7 +11,9 @@ use crate::widgets::timeline_canvas::{TimelineCanvas, TimelineEvent, TimelineThu
 use crate::widgets::track_panel::{self, StreamAction};
 use crate::widgets::video_viewport::VideoViewport;
 use iced::keyboard::{self, Key, Modifiers, key::Named};
-use iced::widget::{button, canvas, column, container, image, row, rule, slider, stack, text};
+use iced::widget::{
+    button, canvas, column, container, image, rich_text, row, rule, slider, span, stack, text,
+};
 use iced::{Alignment, Color, Element, Event, Font, Length, Padding, Subscription, Task, window};
 use media_core::{
     AppPreferences, CaptionStylePreset, Chapter, ContainerMetadata, CutList, CutListExportFormat,
@@ -59,6 +61,7 @@ pub struct ExportSnapshot {
     pub filename_template: String,
     pub subtitle_export: SubtitleExportMode,
     pub caption_style: CaptionStylePreset,
+    pub shorts_crop_x: f32,
     pub metadata: ContainerMetadata,
     pub write_chapters: bool,
 }
@@ -103,6 +106,7 @@ pub enum Message {
     ZoomBy(f64),
     ToggleTimelineThumbnails,
     ToggleVerticalGuide,
+    CropGuide(crop_guide::CropGuideEvent),
     Stream(StreamAction),
     SelectSidebarTab(SidebarTab),
     Timeline(TimelineEvent),
@@ -235,6 +239,7 @@ pub struct AppState {
     hw_accel: HwAccelMode,
     show_timeline_thumbnails: bool,
     show_vertical_guide: bool,
+    shorts_crop_x: f32,
     sidebar_tab: SidebarTab,
     open_menu: Option<TopMenu>,
     shortcuts_open: bool,
@@ -355,6 +360,7 @@ impl AppState {
             },
             show_timeline_thumbnails: prefs.show_timeline_thumbnails,
             show_vertical_guide: false,
+            shorts_crop_x: 0.0,
             sidebar_tab: SidebarTab::Segments,
             open_menu: None,
             shortcuts_open: false,
@@ -924,6 +930,7 @@ impl AppState {
                 };
 
                 self.recoverable_autosave = None;
+                self.shorts_crop_x = 0.0;
                 let opened_path = info.path.clone();
                 self.session = Some(LoadedSession {
                     info,
@@ -1459,10 +1466,23 @@ impl AppState {
             Message::ToggleVerticalGuide => {
                 self.show_vertical_guide = !self.show_vertical_guide;
                 self.status_message = Some(if self.show_vertical_guide {
-                    "9:16 Shorts / Reels safe-zone guide enabled".into()
+                    "9:16 Shorts safe-zone guide ON — drag horizontally on video to pan crop (double-click to center)".into()
                 } else {
                     "9:16 Shorts safe-zone guide hidden".into()
                 });
+                Task::none()
+            }
+
+            Message::CropGuide(ev) => {
+                match ev {
+                    crop_guide::CropGuideEvent::SetShortsOffset(off) => {
+                        self.shorts_crop_x = if off.is_finite() {
+                            off.clamp(-1.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                    }
+                }
                 Task::none()
             }
 
@@ -2253,6 +2273,7 @@ impl AppState {
                         filename_template: self.filename_template.clone(),
                         subtitle_export: self.subtitle_export,
                         caption_style: self.caption_style,
+                        shorts_crop_x: self.shorts_crop_x,
                         metadata: self.export_metadata.clone(),
                         write_chapters: self.export_write_chapters,
                     };
@@ -2361,6 +2382,7 @@ impl AppState {
                         Vec::new()
                     },
                     filename_template: snapshot.filename_template,
+                    shorts_crop_x: snapshot.shorts_crop_x,
                 };
 
                 Task::perform(
@@ -2816,6 +2838,7 @@ impl AppState {
                 self.detect_job_id = self.detect_job_id.saturating_add(1);
                 self.detect_busy = false;
                 self.session = None;
+                self.shorts_crop_x = 0.0;
                 self.clear_autosave_file();
                 self.status_message = Some("Closed media — drop or open a new file.".into());
                 Task::none()
@@ -3324,6 +3347,12 @@ impl AppState {
                         ));
                     }
                 }
+                Task::none()
+            }
+            SubtitleAction::SetCaptionStyle(style) => {
+                self.caption_style = style;
+                self.persist_prefs();
+                self.status_message = Some(format!("Caption style set to {}", style.label()));
                 Task::none()
             }
             SubtitleAction::ShiftAll(delta_us) => {
@@ -4700,20 +4729,26 @@ impl AppState {
             .into()
         };
 
-        let active_captions: String = sess
+        let active_cues: Vec<(String, f32)> = sess
             .subtitles
             .as_ref()
             .map(|sub| {
                 sub.active_cues_at(sess.playhead)
                     .into_iter()
-                    .map(|c| strip_markup_tags(&c.text))
-                    .filter(|s| !s.trim().is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n")
+                    .filter_map(|c| {
+                        let cleaned = strip_markup_tags(&c.text);
+                        if cleaned.trim().is_empty() {
+                            return None;
+                        }
+                        let dur = (c.end.0 - c.start.0).max(1) as f64;
+                        let frac = ((sess.playhead.0 - c.start.0) as f64 / dur).clamp(0.0, 1.0);
+                        Some((cleaned, frac as f32))
+                    })
+                    .collect()
             })
             .unwrap_or_default();
 
-        // Layer optional 9:16 Shorts safe-zone guide and live broadcast captions cleanly over video.
+        // Layer optional draggable 9:16 Shorts guide and live WYSIWYG captions cleanly over video.
         let mut vp_layers: Vec<Element<'a, Message>> = vec![video];
         if has_video && self.show_vertical_guide {
             let vid_aspect = sess
@@ -4723,30 +4758,26 @@ impl AppState {
                 .filter(|&(w, h)| w > 0 && h > 0)
                 .map(|(w, h)| w as f32 / h as f32)
                 .unwrap_or(16.0 / 9.0);
-            vp_layers.push(crop_guide::view(vid_aspect));
+            vp_layers.push(crop_guide::view(
+                vid_aspect,
+                self.shorts_crop_x,
+                Message::CropGuide,
+            ));
         }
-        if !active_captions.trim().is_empty() {
-            let caption_overlay = container(
-                container(
-                    text(active_captions)
-                        .size(15.5)
-                        .font(theme::FONT_UI_MEDIUM)
-                        .color(Color::WHITE)
-                        .align_x(Alignment::Center),
-                )
-                .padding([7, 16])
-                .style(theme::caption_pill),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::End)
-            .padding(Padding {
-                top: 0.0,
-                right: 28.0,
-                bottom: 20.0,
-                left: 28.0,
-            });
+        if !active_cues.is_empty() {
+            let caption_box: Element<'a, Message> =
+                render_wysiwyg_caption(&active_cues, self.caption_style);
+            let caption_overlay = container(caption_box)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::End)
+                .padding(Padding {
+                    top: 0.0,
+                    right: 28.0,
+                    bottom: 24.0,
+                    left: 28.0,
+                });
             vp_layers.push(caption_overlay.into());
         }
         let viewport_content: Element<'a, Message> = if vp_layers.len() == 1 {
@@ -5217,6 +5248,7 @@ impl AppState {
                 embedded_sub_stream,
                 sess.info.primary_audio_track().is_some(),
                 editing_cue_ref,
+                self.caption_style,
                 self.whisper_expanded,
                 self.whisper_preset,
                 &self.whisper_language,
@@ -5259,6 +5291,118 @@ impl AppState {
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
+    }
+}
+
+fn render_wysiwyg_caption<'a, Message: 'a>(
+    cues: &[(String, f32)],
+    style: CaptionStylePreset,
+) -> Element<'a, Message> {
+    let combined = cues
+        .iter()
+        .map(|(t, _)| t.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    match style {
+        CaptionStylePreset::BroadcastClean => container(
+            text(combined)
+                .size(15.5)
+                .font(theme::FONT_UI_MEDIUM)
+                .color(Color::WHITE)
+                .align_x(Alignment::Center),
+        )
+        .padding([7, 16])
+        .style(theme::caption_pill)
+        .into(),
+        CaptionStylePreset::ShortsBoldYellow => {
+            let gold = Color::from_rgb(1.0, 0.90, 0.14);
+            container(
+                text(combined.to_uppercase())
+                    .size(18.0)
+                    .font(theme::FONT_UI_SEMIBOLD)
+                    .color(gold)
+                    .align_x(Alignment::Center),
+            )
+            .padding([8, 18])
+            .style(|_t| container::Style {
+                background: Some(iced::Background::Color(Color::from_rgba(
+                    0.02, 0.02, 0.03, 0.88,
+                ))),
+                border: iced::Border {
+                    color: Color::from_rgba(1.0, 0.90, 0.14, 0.45),
+                    width: 1.5,
+                    radius: 8.0.into(),
+                },
+                ..Default::default()
+            })
+            .into()
+        }
+        CaptionStylePreset::KaraokeHighlight => {
+            let gold = Color::from_rgb(1.0, 0.90, 0.14);
+            let upcoming = Color::from_rgba(0.92, 0.95, 0.98, 0.58);
+            let mut spans_vec: Vec<iced::widget::text::Span<'a, ()>> = Vec::new();
+            for (ci, (cue_text, frac)) in cues.iter().enumerate() {
+                if ci > 0 {
+                    spans_vec.push(span("\n"));
+                }
+                let words: Vec<&str> = cue_text.split_whitespace().collect();
+                let total = words.len().max(1);
+                let active_idx = ((frac.clamp(0.0, 0.9999)) * total as f32).floor() as usize;
+                for (wi, word) in words.iter().enumerate() {
+                    let piece = if wi + 1 < words.len() {
+                        format!("{word} ")
+                    } else {
+                        (*word).to_string()
+                    };
+                    let color = if wi == active_idx {
+                        gold
+                    } else if wi < active_idx {
+                        Color::WHITE
+                    } else {
+                        upcoming
+                    };
+                    spans_vec.push(span(piece).color(color).font(if wi == active_idx {
+                        theme::FONT_UI_SEMIBOLD
+                    } else {
+                        theme::FONT_UI_MEDIUM
+                    }));
+                }
+            }
+            container(rich_text(spans_vec).size(17.5).align_x(Alignment::Center))
+                .padding([8, 18])
+                .style(|_t| container::Style {
+                    background: Some(iced::Background::Color(Color::from_rgba(
+                        0.03, 0.04, 0.06, 0.86,
+                    ))),
+                    border: iced::Border {
+                        color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
+                        width: 1.0,
+                        radius: 8.0.into(),
+                    },
+                    ..Default::default()
+                })
+                .into()
+        }
+        CaptionStylePreset::MinimalMono => container(
+            text(combined)
+                .size(13.5)
+                .font(theme::FONT_MONO_MEDIUM)
+                .color(Color::from_rgb(0.91, 0.96, 0.99))
+                .align_x(Alignment::Center),
+        )
+        .padding([6, 14])
+        .style(|_t| container::Style {
+            background: Some(iced::Background::Color(Color::from_rgba(
+                0.05, 0.06, 0.08, 0.92,
+            ))),
+            border: iced::Border {
+                color: Color::from_rgba(0.24, 0.80, 0.72, 0.40),
+                width: 1.0,
+                radius: 4.0.into(),
+            },
+            ..Default::default()
+        })
+        .into(),
     }
 }
 
@@ -6164,5 +6308,19 @@ mod tests {
             app.session.as_ref().unwrap().cut_list.segments()[1].id,
             seg2
         );
+
+        // Draggable 9:16 horizontal reframe clamping & live caption style switching.
+        let _ = app.update(Message::CropGuide(
+            crop_guide::CropGuideEvent::SetShortsOffset(0.65),
+        ));
+        assert!((app.shorts_crop_x - 0.65).abs() < 0.001);
+        let _ = app.update(Message::CropGuide(
+            crop_guide::CropGuideEvent::SetShortsOffset(-5.0),
+        ));
+        assert!((app.shorts_crop_x - (-1.0)).abs() < 0.001);
+        let _ = app.update(Message::Subtitle(SubtitleAction::SetCaptionStyle(
+            CaptionStylePreset::KaraokeHighlight,
+        )));
+        assert_eq!(app.caption_style, CaptionStylePreset::KaraokeHighlight);
     }
 }
