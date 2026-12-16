@@ -2,6 +2,7 @@
 //! lossless cut lists, Smart Cut planning, silence detection, subtitles, and waveforms.
 
 pub mod container;
+pub mod cutlist_export;
 pub mod joiner;
 pub mod metadata;
 pub mod probe;
@@ -12,6 +13,10 @@ pub mod timeline;
 pub mod waveform;
 
 pub use container::{ContainerError, probe_fast};
+pub use cutlist_export::{
+    CutListExportFormat, export_csv, export_cut_list, export_edl, export_fcpxml,
+    export_youtube_chapters, format_smpte_tc, format_youtube_ts,
+};
 pub use joiner::{JoinCompatibility, JoinItem, validate_join_compatibility};
 pub use metadata::{
     ContainerMetadata, Rotation, add_chapter_marker, chapters_from_segments,

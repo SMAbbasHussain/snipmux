@@ -5,7 +5,7 @@ use iced::widget::{
     button, column, container, mouse_area, opaque, row, rule, scrollable, stack, text,
 };
 use iced::{Alignment, Element, Font, Length, Padding};
-use media_core::{CutMode, SnapMode, SubtitleFormat};
+use media_core::{CutListExportFormat, CutMode, SnapMode, SubtitleFormat};
 
 pub const MENU_BAR_HEIGHT: f32 = 28.0;
 const BAR_LEFT_PAD: f32 = 10.0;
@@ -75,6 +75,7 @@ pub enum MenuCommand {
     LoadProject,
     SaveProject,
     SaveSnapshot,
+    ExportCutList(CutListExportFormat),
     OpenBatchJoin,
     Export,
     CloseMedia,
@@ -250,6 +251,37 @@ pub fn view_dropdown_overlay<'a, Message: Clone + 'a>(
                     ctx.has_session && ctx.has_video,
                     false,
                     on_command(MenuCommand::SaveSnapshot),
+                ),
+                menu_sep(),
+                menu_item(
+                    "Export YouTube Chapters (.txt)…",
+                    None,
+                    ctx.has_session,
+                    false,
+                    on_command(MenuCommand::ExportCutList(
+                        CutListExportFormat::YouTubeChapters,
+                    )),
+                ),
+                menu_item(
+                    "Export DaVinci / Premiere EDL (.edl)…",
+                    None,
+                    ctx.has_session,
+                    false,
+                    on_command(MenuCommand::ExportCutList(CutListExportFormat::Edl)),
+                ),
+                menu_item(
+                    "Export Final Cut Pro XML (.fcpxml)…",
+                    None,
+                    ctx.has_session,
+                    false,
+                    on_command(MenuCommand::ExportCutList(CutListExportFormat::Fcpxml)),
+                ),
+                menu_item(
+                    "Export Cut Sheet CSV (.csv)…",
+                    None,
+                    ctx.has_session,
+                    false,
+                    on_command(MenuCommand::ExportCutList(CutListExportFormat::Csv)),
                 ),
                 menu_sep(),
                 menu_item(

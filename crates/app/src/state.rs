@@ -13,10 +13,11 @@ use iced::keyboard::{self, Key, Modifiers, key::Named};
 use iced::widget::{button, canvas, column, container, image, row, rule, slider, stack, text};
 use iced::{Alignment, Color, Element, Event, Font, Length, Padding, Subscription, Task, window};
 use media_core::{
-    Chapter, ContainerMetadata, CutList, CutMode, JoinItem, MediaInfo, PeakPyramid, ProbeSource,
-    ProjectFile, SilenceConfig, SnapMode, SubtitleFormat, SubtitleIssue, SubtitleLintConfig,
-    SubtitleTrack, TimeRange, TimestampUs, TrackKind, add_chapter_marker, chapters_from_segments,
-    detect_silences_from_pyramid, non_silent_ranges, strip_markup_tags,
+    Chapter, ContainerMetadata, CutList, CutListExportFormat, CutMode, JoinItem, MediaInfo,
+    PeakPyramid, ProbeSource, ProjectFile, SilenceConfig, SnapMode, SubtitleFormat, SubtitleIssue,
+    SubtitleLintConfig, SubtitleTrack, TimeRange, TimestampUs, TrackKind, add_chapter_marker,
+    chapters_from_segments, detect_silences_from_pyramid, export_cut_list, non_silent_ranges,
+    strip_markup_tags,
 };
 use media_engine::{
     AudioPlayer, ExportMode, ExportProgress, ExportRequest, HwAccelMode, MasterClock,
@@ -66,6 +67,8 @@ pub enum Message {
     SaveSnapshotDialog,
     SaveSnapshotTo(u64, TimestampUs, Option<PathBuf>),
     SnapshotFinished(u64, Result<PathBuf, String>),
+    ExportCutListDialog(CutListExportFormat),
+    ExportCutListTo(u64, CutListExportFormat, Option<PathBuf>),
     LoadProjectDialog,
     LoadProjectFrom(Option<PathBuf>),
     MediaProbed(u64, Result<MediaInfo, String>),
@@ -581,6 +584,60 @@ impl AppState {
                         },
                         Err(e) => {
                             self.status_message = Some(format!("Failed to serialize project: {e}"));
+                        }
+                    }
+                }
+                Task::none()
+            }
+
+            Message::ExportCutListDialog(fmt) => {
+                let Some(ref sess) = self.session else {
+                    return Task::none();
+                };
+                let sid = self.session_id;
+                let default_name = format!(
+                    "{}_cutlist.{}",
+                    sess.info
+                        .path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("snipmux"),
+                    fmt.extension()
+                );
+                let ext = fmt.extension();
+                let filter_name = fmt.filter_name();
+                let start_dir = sess.info.path.parent().map(PathBuf::from);
+                Task::perform(
+                    async move {
+                        let mut dlg = rfd::AsyncFileDialog::new()
+                            .set_title(format!("Export {}", fmt.label()))
+                            .set_file_name(default_name)
+                            .add_filter(filter_name, &[ext]);
+                        if let Some(dir) = start_dir {
+                            dlg = dlg.set_directory(dir);
+                        }
+                        dlg.save_file().await.map(|h| h.path().to_path_buf())
+                    },
+                    move |opt| Message::ExportCutListTo(sid, fmt, opt),
+                )
+            }
+
+            Message::ExportCutListTo(_, _, None) => Task::none(),
+
+            Message::ExportCutListTo(sid, fmt, Some(dest)) => {
+                if sid == self.session_id
+                    && let Some(ref sess) = self.session
+                {
+                    let body =
+                        export_cut_list(fmt, &sess.info, sess.cut_list.segments(), &sess.chapters);
+                    match std::fs::write(&dest, body.as_bytes()) {
+                        Ok(()) => {
+                            self.status_message =
+                                Some(format!("Exported {} to {}", fmt.label(), dest.display()));
+                        }
+                        Err(e) => {
+                            self.status_message =
+                                Some(format!("Failed to export {}: {e}", fmt.label()));
                         }
                     }
                 }
@@ -2314,6 +2371,9 @@ impl AppState {
                     MenuCommand::LoadProject => self.update(Message::LoadProjectDialog),
                     MenuCommand::SaveProject => self.update(Message::SaveProjectDialog),
                     MenuCommand::SaveSnapshot => self.update(Message::SaveSnapshotDialog),
+                    MenuCommand::ExportCutList(fmt) => {
+                        self.update(Message::ExportCutListDialog(fmt))
+                    }
                     MenuCommand::OpenBatchJoin => self.update(Message::OpenJoinModal),
                     MenuCommand::Export => self.update(Message::OpenExportModal),
                     MenuCommand::CloseMedia => self.update(Message::CloseMedia),
@@ -5195,5 +5255,23 @@ mod tests {
         // Export mapping checkbox still toggles independently of preview monitor.
         let _ = app.update(Message::Stream(StreamAction::ToggleExport(1)));
         assert!(!app.session.as_ref().unwrap().selected_streams.contains(&1));
+    }
+
+    #[tokio::test]
+    async fn test_app_state_export_cut_list_to_disk() {
+        let (mut app, _) = AppState::boot(None);
+        let _ = app.update(Message::MediaProbed(0, Ok(sample_media_info())));
+        let sid = app.session_id;
+        let out_path =
+            std::env::temp_dir().join(format!("snipmux_cutlist_test_{}.edl", std::process::id()));
+        let _ = app.update(Message::ExportCutListTo(
+            sid,
+            CutListExportFormat::Edl,
+            Some(out_path.clone()),
+        ));
+        let content = std::fs::read_to_string(&out_path).expect("EDL file written");
+        assert!(content.contains("TITLE: demo"));
+        assert!(content.contains("001  AX"));
+        let _ = std::fs::remove_file(&out_path);
     }
 }
