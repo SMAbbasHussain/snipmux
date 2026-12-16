@@ -6,8 +6,8 @@ use iced::widget::{
 };
 use iced::{Alignment, Element, Font, Length};
 use media_core::{
-    CaptionStylePreset, SubtitleFormat, SubtitleIssue, SubtitleIssueKind, SubtitleTrack,
-    TimestampUs,
+    CaptionPosition, CaptionStylePreset, CustomCaptionStyle, SubtitleFormat, SubtitleIssue,
+    SubtitleIssueKind, SubtitleTrack, TimestampUs,
 };
 use media_engine::{ModelDownloadProgress, TranscribeProgress, WhisperModelPreset};
 use std::collections::HashSet;
@@ -36,6 +36,13 @@ pub enum SubtitleAction {
     CutFillerCues,
     KeepSpokenRanges,
     SetCaptionStyle(CaptionStylePreset),
+    CycleCustomCaptionFont,
+    AdjustCustomCaptionSize(i16),
+    SetCustomCaptionColor([u8; 3]),
+    SetCustomCaptionPosition(CaptionPosition),
+    ToggleCustomCaptionBold,
+    ToggleCustomCaptionBox,
+    AdjustCustomCaptionOutline(i8),
     ToggleSearchBar,
     SearchQueryChanged(String),
     ReplaceQueryChanged(String),
@@ -117,6 +124,7 @@ pub fn view<'a, Message: Clone + 'a>(
     sync_point_a: Option<(TimestampUs, TimestampUs)>,
     sync_point_b: Option<(TimestampUs, TimestampUs)>,
     caption_style: CaptionStylePreset,
+    custom_caption: &'a CustomCaptionStyle,
     search_open: bool,
     search_query: &'a str,
     replace_query: &'a str,
@@ -626,14 +634,15 @@ pub fn view<'a, Message: Clone + 'a>(
                 CaptionStylePreset::ShortsBoldYellow => "Shorts",
                 CaptionStylePreset::KaraokeHighlight => "Karaoke",
                 CaptionStylePreset::MinimalMono => "Mono",
+                CaptionStylePreset::Custom => "Custom",
             };
             style_btns = style_btns.push(hint::tip_bottom(
-                button(text(short).size(10).font(if active {
+                button(text(short).size(9.5).font(if active {
                     theme::FONT_UI_SEMIBOLD
                 } else {
                     theme::FONT_UI_MEDIUM
                 }))
-                .padding([3, 6])
+                .padding([3, 5])
                 .style(theme::segmented_item(active))
                 .on_press(on_action(SubtitleAction::SetCaptionStyle(style))),
                 style.label(),
@@ -650,9 +659,95 @@ pub fn view<'a, Message: Clone + 'a>(
                 .padding(2)
                 .style(theme::segmented_track),
         ]
-        .spacing(6)
+        .spacing(5)
         .align_y(Alignment::Center);
         content = content.push(style_bar);
+
+        if caption_style == CaptionStylePreset::Custom {
+            let mut pos_btns = row![].spacing(2);
+            for &pos in CaptionPosition::ALL {
+                let active = custom_caption.position == pos;
+                pos_btns = pos_btns.push(
+                    button(text(pos.label()).size(9.5).font(theme::FONT_MONO_SEMIBOLD))
+                        .padding([2, 5])
+                        .style(theme::segmented_item(active))
+                        .on_press(on_action(SubtitleAction::SetCustomCaptionPosition(pos))),
+                );
+            }
+            let mut color_btns = row![].spacing(3);
+            for &(cname, rgb) in CustomCaptionStyle::COLOR_SWATCHES {
+                let active = custom_caption.primary_rgb == rgb;
+                color_btns = color_btns.push(
+                    button(text(cname).size(9.0).font(theme::FONT_UI_MEDIUM))
+                        .padding([2, 5])
+                        .style(theme::tonal_toggle(active))
+                        .on_press(on_action(SubtitleAction::SetCustomCaptionColor(rgb))),
+                );
+            }
+            let custom_card = container(
+                column![
+                    row![
+                        button(
+                            text(&custom_caption.font_name)
+                                .size(10)
+                                .font(theme::FONT_UI_MEDIUM),
+                        )
+                        .padding([2, 7])
+                        .style(theme::secondary_button)
+                        .on_press(on_action(SubtitleAction::CycleCustomCaptionFont)),
+                        button(text("−").size(10).font(Font::MONOSPACE))
+                            .padding([2, 5])
+                            .style(theme::secondary_button)
+                            .on_press(on_action(SubtitleAction::AdjustCustomCaptionSize(-4))),
+                        text(format!("{}px", custom_caption.font_size))
+                            .size(10)
+                            .font(theme::FONT_MONO_SEMIBOLD)
+                            .color(theme::ACCENT_TEAL),
+                        button(text("+").size(10).font(Font::MONOSPACE))
+                            .padding([2, 5])
+                            .style(theme::secondary_button)
+                            .on_press(on_action(SubtitleAction::AdjustCustomCaptionSize(4))),
+                        container(text("")).width(Length::Fill),
+                        container(pos_btns).padding(1).style(theme::segmented_track),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                    row![color_btns, container(text("")).width(Length::Fill),]
+                        .align_y(Alignment::Center),
+                    row![
+                        button(text("Bold").size(9.5).font(theme::FONT_UI_SEMIBOLD))
+                            .padding([2, 6])
+                            .style(theme::tonal_toggle(custom_caption.bold))
+                            .on_press(on_action(SubtitleAction::ToggleCustomCaptionBold)),
+                        button(text("Box").size(9.5).font(theme::FONT_UI_MEDIUM))
+                            .padding([2, 6])
+                            .style(theme::tonal_toggle(custom_caption.background_box))
+                            .on_press(on_action(SubtitleAction::ToggleCustomCaptionBox)),
+                        container(text("")).width(Length::Fill),
+                        text("Outline").size(9.5).color(theme::TEXT_MUTED),
+                        button(text("−").size(9.5).font(Font::MONOSPACE))
+                            .padding([2, 5])
+                            .style(theme::secondary_button)
+                            .on_press(on_action(SubtitleAction::AdjustCustomCaptionOutline(-1))),
+                        text(format!("{}", custom_caption.outline_width))
+                            .size(10)
+                            .font(theme::FONT_MONO_SEMIBOLD)
+                            .color(theme::TEXT_SECONDARY),
+                        button(text("+").size(9.5).font(Font::MONOSPACE))
+                            .padding([2, 5])
+                            .style(theme::secondary_button)
+                            .on_press(on_action(SubtitleAction::AdjustCustomCaptionOutline(1))),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(5),
+            )
+            .padding([7, 9])
+            .width(Length::Fill)
+            .style(theme::surface_card);
+            content = content.push(custom_card);
+        }
 
         // Descript-style transcript video editing toolbar
         let filler_count = sub_track.find_filler_cue_ids().len();

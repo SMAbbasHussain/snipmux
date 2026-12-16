@@ -9,7 +9,8 @@ use iced::{Alignment, Element, Font, Length};
 use media_core::{
     AudioExportFormat, AudioProcessingOptions, CaptionStylePreset, ContainerMetadata, CutMode,
     EffectiveSegment, ExportPreset, ResolutionScale, Rotation, SubtitleFormat, TimestampUs,
-    TranscodeOptions, VideoCodecChoice, format_bytes_human, format_segment_filename,
+    TranscodeOptions, VideoCodecChoice, WatermarkConfig, WatermarkCorner, format_bytes_human,
+    format_segment_filename,
 };
 use media_engine::{ExportMode, ExportProgress, SubtitleExportMode};
 use std::path::PathBuf;
@@ -40,6 +41,11 @@ pub enum ExportModalAction {
     SetSpeedFactor(f64),
     ToggleReverse(bool),
     ToggleEmbedCoverFrame(bool),
+    PickWatermarkImage,
+    ClearWatermark,
+    SetWatermarkCorner(WatermarkCorner),
+    AdjustWatermarkScale(i16),
+    AdjustWatermarkOpacity(f32),
     StartExport,
     CancelExport,
     Close,
@@ -83,6 +89,7 @@ pub fn view<'a, Message: Clone + 'a>(
     speed_factor: f64,
     reverse: bool,
     embed_cover_frame: bool,
+    watermark: Option<&'a WatermarkConfig>,
     phase: &'a ExportPhase,
     on_action: impl Fn(ExportModalAction) -> Message + Copy + 'a,
 ) -> Element<'a, Message> {
@@ -660,6 +667,108 @@ pub fn view<'a, Message: Clone + 'a>(
             .text_size(11.5)
             .style(theme::studio_checkbox);
         body = body.push(setting_row("Cover art", cover_toggle.into()));
+    }
+
+    if has_video_stream && !export_preset.is_audio_only() {
+        let wm_ctrl: Element<'a, Message> = if let Some(wm) = watermark {
+            let mut corner_btns = row![].spacing(2);
+            for &c in WatermarkCorner::ALL {
+                let active = wm.corner == c;
+                corner_btns = corner_btns.push(
+                    button(
+                        text(c.short_label())
+                            .size(9.5)
+                            .font(theme::FONT_MONO_SEMIBOLD),
+                    )
+                    .padding([2, 5])
+                    .style(theme::segmented_item(active))
+                    .on_press_maybe(
+                        (!is_running).then(|| on_action(ExportModalAction::SetWatermarkCorner(c))),
+                    ),
+                );
+            }
+            column![
+                row![
+                    text(wm.display_name())
+                        .size(11)
+                        .font(Font::MONOSPACE)
+                        .color(theme::ACCENT_TEAL)
+                        .width(Length::Fill),
+                    button(text("Change").size(10).font(theme::FONT_UI_MEDIUM))
+                        .padding([2, 7])
+                        .style(theme::secondary_button)
+                        .on_press_maybe(
+                            (!is_running).then(|| on_action(ExportModalAction::PickWatermarkImage)),
+                        ),
+                    button(text("Clear").size(10).font(theme::FONT_UI_MEDIUM))
+                        .padding([2, 7])
+                        .style(theme::ghost_danger_button)
+                        .on_press_maybe(
+                            (!is_running).then(|| on_action(ExportModalAction::ClearWatermark)),
+                        ),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+                row![
+                    container(corner_btns)
+                        .padding(1)
+                        .style(theme::segmented_track),
+                    button(text("−").size(10).font(Font::MONOSPACE))
+                        .padding([2, 5])
+                        .style(theme::secondary_button)
+                        .on_press_maybe(
+                            (!is_running)
+                                .then(|| on_action(ExportModalAction::AdjustWatermarkScale(-2))),
+                        ),
+                    text(format!("{}%", wm.scale_pct))
+                        .size(10)
+                        .font(theme::FONT_MONO_SEMIBOLD)
+                        .color(theme::TEXT_SECONDARY),
+                    button(text("+").size(10).font(Font::MONOSPACE))
+                        .padding([2, 5])
+                        .style(theme::secondary_button)
+                        .on_press_maybe(
+                            (!is_running)
+                                .then(|| on_action(ExportModalAction::AdjustWatermarkScale(2))),
+                        ),
+                    button(text("−").size(10).font(Font::MONOSPACE))
+                        .padding([2, 5])
+                        .style(theme::secondary_button)
+                        .on_press_maybe((!is_running).then(|| {
+                            on_action(ExportModalAction::AdjustWatermarkOpacity(-0.1))
+                        }),),
+                    text(format!("{:.0}% α", wm.opacity * 100.0))
+                        .size(10)
+                        .font(theme::FONT_MONO_SEMIBOLD)
+                        .color(theme::TEXT_SECONDARY),
+                    button(text("+").size(10).font(Font::MONOSPACE))
+                        .padding([2, 5])
+                        .style(theme::secondary_button)
+                        .on_press_maybe((!is_running).then(|| {
+                            on_action(ExportModalAction::AdjustWatermarkOpacity(0.1))
+                        }),),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(5)
+            .into()
+        } else {
+            row![
+                button(
+                    text("Add PNG / Logo Watermark…")
+                        .size(11)
+                        .font(theme::FONT_UI_MEDIUM),
+                )
+                .padding([4, 10])
+                .style(theme::secondary_button)
+                .on_press_maybe(
+                    (!is_running).then(|| on_action(ExportModalAction::PickWatermarkImage)),
+                ),
+            ]
+            .into()
+        };
+        body = body.push(setting_row("Watermark", wm_ctrl));
     }
 
     if export_preset == ExportPreset::LosslessCopy || export_preset == ExportPreset::CustomTranscode

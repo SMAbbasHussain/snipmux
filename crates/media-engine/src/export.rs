@@ -7,11 +7,12 @@ use crate::hw_encode::{
 use crate::subtitles::{SubtitleExportMode, apply_subtitle_to_clip_with_video_flag, replace_file};
 use media_core::{
     AudioExportFormat, AudioFilterPlan, AudioProcessingOptions, CaptionStylePreset, Chapter,
-    ContainerMetadata, DEFAULT_FILENAME_TEMPLATE, EffectiveSegment, ExportPreset, ExternalTrack,
-    ExternalTrackKind, MediaInfo, Rotation, SmartCutPlan, StreamMetadataOverride, SubtitleTrack,
-    TimeRange, TimestampUs, TrackKind, TranscodeOptions, VideoCodecChoice, VideoEffects,
-    build_audio_fade_filter, build_audio_filter_plan, build_video_fx_filter_complex,
-    build_video_transcode_filter, compute_target_video_bitrate_kbps, demux_extension_for_track,
+    ContainerMetadata, CustomCaptionStyle, DEFAULT_FILENAME_TEMPLATE, EffectiveSegment,
+    ExportPreset, ExternalTrack, ExternalTrackKind, MediaInfo, Rotation, SmartCutPlan,
+    StreamMetadataOverride, SubtitleTrack, TimeRange, TimestampUs, TrackKind, TranscodeOptions,
+    VideoCodecChoice, VideoEffects, WatermarkConfig, build_audio_fade_filter,
+    build_audio_filter_plan, build_video_fx_filter_complex, build_video_transcode_filter,
+    build_watermark_filter_complex, compute_target_video_bitrate_kbps, demux_extension_for_track,
     format_segment_filename, remap_chapters_for_merged_ranges, serialize_ffmetadata,
 };
 use std::collections::{BTreeMap, HashMap};
@@ -300,6 +301,10 @@ pub struct ExportRequest {
     pub stream_overrides: BTreeMap<usize, StreamMetadataOverride>,
     /// Custom transcode codec/CRF/bitrate/resolution, HDR→SDR tone-map, and video/audio fade options.
     pub transcode: TranscodeOptions,
+    /// Optional custom caption style used when `caption_style == CaptionStylePreset::Custom`.
+    pub custom_caption_style: Option<CustomCaptionStyle>,
+    /// Optional PNG / image logo watermark composited over exported video.
+    pub watermark: Option<WatermarkConfig>,
 }
 
 impl Default for ExportRequest {
@@ -329,6 +334,8 @@ impl Default for ExportRequest {
             external_tracks: Vec::new(),
             stream_overrides: BTreeMap::new(),
             transcode: TranscodeOptions::default(),
+            custom_caption_style: None,
+            watermark: None,
         }
     }
 }
@@ -603,6 +610,30 @@ pub async fn run_lossless_export(
         }
     }
 
+    // Apply optional PNG / image logo watermark overlay (after 9:16 crop so corner anchor matches
+    // final framing, and before burned-in captions so captions remain crisp on top).
+    if let Some(ref wm) = req.watermark
+        && has_video_stream
+        && !req.export_preset.is_audio_only()
+    {
+        if !wm.image_path.exists() {
+            return Err(MediaEngineError::InvalidExport(format!(
+                "watermark image not found: {}",
+                wm.image_path.display()
+            )));
+        }
+        let total = produced_clips.len().max(1);
+        for (i, clip_path) in produced_clips.iter().enumerate() {
+            let _ = progress_tx.send(ExportProgress {
+                fraction: (video_progress_scale + 0.09 * (i as f32 / total as f32)).min(0.95),
+                current_segment: i + 1,
+                total_segments: total,
+                status: format!("Compositing watermark ({}/{total})…", i + 1),
+            });
+            apply_watermark_overlay(tools, clip_path, wm, hw_enc.h264, &mut cancel_rx).await?;
+        }
+    }
+
     let mut sidecar_outputs: Vec<PathBuf> = Vec::new();
     // Apply subtitles (Sidecar, SoftMux, or BurnIn with styled/karaoke ASS) before final GIF/WebP/Discord transcode
     // so BurnIn captions automatically appear inside animated GIFs, WebPs, and Discord 10 MB clips!
@@ -621,6 +652,7 @@ pub async fn run_lossless_export(
     {
         let remapped = sub_track.remap_for_ranges(&cut_ranges, is_merge);
         let caption_style = req.caption_style;
+        let custom_style = req.custom_caption_style.clone();
 
         if produced_clips.len() == 1 {
             if let Some(remapped_track) = remapped.first() {
@@ -636,6 +668,7 @@ pub async fn run_lossless_export(
                     remapped_track,
                     effective_sub_mode,
                     caption_style,
+                    custom_style.as_ref(),
                     has_video_stream,
                     &mut cancel_rx,
                 )
@@ -667,6 +700,7 @@ pub async fn run_lossless_export(
                 let tools_c = tools.clone();
                 let mut task_cancel = shared_cancel.clone();
                 let agg_c = agg.clone();
+                let custom_c = custom_style.clone();
                 set.spawn(async move {
                     let _permit = permit_sem
                         .acquire_owned()
@@ -678,6 +712,7 @@ pub async fn run_lossless_export(
                         &remapped_track,
                         effective_sub_mode,
                         caption_style,
+                        custom_c.as_ref(),
                         has_video_stream,
                         &mut task_cancel,
                     )
@@ -1007,6 +1042,113 @@ pub async fn run_lossless_export(
         },
     });
     Ok(all_outputs)
+}
+
+async fn apply_watermark_overlay(
+    tools: &ToolPaths,
+    clip_path: &Path,
+    wm: &WatermarkConfig,
+    hw_h264: HwEncodeBackend,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<(), MediaEngineError> {
+    let filter_graph = build_watermark_filter_complex(wm);
+    let res = run_watermark_overlay_once(
+        tools,
+        clip_path,
+        &wm.image_path,
+        &filter_graph,
+        hw_h264,
+        cancel_rx,
+    )
+    .await;
+    if hw_h264.is_gpu() && matches!(res, Err(MediaEngineError::ProcessFailed { .. })) {
+        tracing::warn!(
+            gpu = hw_h264.label(),
+            "GPU watermark encode failed; transparently retrying on CPU"
+        );
+        return run_watermark_overlay_once(
+            tools,
+            clip_path,
+            &wm.image_path,
+            &filter_graph,
+            HwEncodeBackend::Cpu,
+            cancel_rx,
+        )
+        .await;
+    }
+    res
+}
+
+async fn run_watermark_overlay_once(
+    tools: &ToolPaths,
+    clip_path: &Path,
+    wm_path: &Path,
+    filter_graph: &str,
+    hw_h264: HwEncodeBackend,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<(), MediaEngineError> {
+    if *cancel_rx.borrow() {
+        return Err(MediaEngineError::Cancelled);
+    }
+    let mut tmp_guard = TempFileGuard::new(sibling_temp_output(clip_path));
+    let enc_args = build_h264_encode_args(hw_h264, 18, None);
+    let mut cmd = configure_command(&tools.ffmpeg);
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(clip_path)
+        .arg("-i")
+        .arg(wm_path)
+        .args([
+            "-filter_complex",
+            filter_graph,
+            "-map",
+            "[vout]",
+            "-map",
+            "0:a?",
+            "-map",
+            "0:s?",
+        ])
+        .args(&enc_args)
+        .args(["-c:a", "copy", "-c:s", "copy"]);
+    if is_mp4_family(clip_path) {
+        cmd.args(["-movflags", "+faststart"]);
+    }
+    let mut child = cmd
+        .arg(tmp_guard.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stderr_handle = child.stderr.take().map(|mut err_pipe| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut err_pipe, &mut buf).await;
+            String::from_utf8_lossy(&buf).trim().to_string()
+        })
+    });
+    let status = tokio::select! {
+        biased;
+        changed = cancel_rx.changed() => {
+            if changed.is_ok() && *cancel_rx.borrow() {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(MediaEngineError::Cancelled);
+            }
+            child.wait().await?
+        }
+        res = child.wait() => res?,
+    };
+    if !status.success() {
+        let stderr = match stderr_handle {
+            Some(h) => h.await.unwrap_or_default(),
+            None => String::new(),
+        };
+        return Err(MediaEngineError::ProcessFailed {
+            tool: "ffmpeg",
+            message: stderr,
+        });
+    }
+    replace_file(tmp_guard.path(), clip_path).await?;
+    tmp_guard.disarm();
+    Ok(())
 }
 
 async fn apply_video_effects_filter(

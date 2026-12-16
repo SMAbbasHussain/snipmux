@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 /// Normalized rectangle over a video frame (`x, y, w, h` in `0.0..=1.0`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -167,6 +168,108 @@ pub fn build_video_fx_filter_complex(src_w: u32, src_h: u32, fx: &VideoEffects) 
     Some(stages.join(";"))
 }
 
+/// Anchor corner for a PNG / image watermark overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WatermarkCorner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    #[default]
+    BottomRight,
+    Center,
+}
+
+impl WatermarkCorner {
+    pub const ALL: &'static [Self] = &[
+        Self::TopLeft,
+        Self::TopRight,
+        Self::BottomLeft,
+        Self::BottomRight,
+        Self::Center,
+    ];
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::TopLeft => "TL",
+            Self::TopRight => "TR",
+            Self::BottomLeft => "BL",
+            Self::BottomRight => "BR",
+            Self::Center => "Ctr",
+        }
+    }
+}
+
+fn default_wm_scale() -> u8 {
+    16
+}
+
+fn default_wm_opacity() -> f32 {
+    0.85
+}
+
+fn default_wm_margin() -> u16 {
+    24
+}
+
+/// Optional PNG/image logo watermark composited over exported video.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WatermarkConfig {
+    pub image_path: PathBuf,
+    #[serde(default)]
+    pub corner: WatermarkCorner,
+    /// Watermark width as a percentage of video width (`6..=40`, default `16`).
+    #[serde(default = "default_wm_scale")]
+    pub scale_pct: u8,
+    /// Alpha opacity multiplier (`0.15..=1.0`, default `0.85`).
+    #[serde(default = "default_wm_opacity")]
+    pub opacity: f32,
+    /// Inset from frame edges in pixels (`8..=120`, default `24`).
+    #[serde(default = "default_wm_margin")]
+    pub margin_px: u16,
+}
+
+impl WatermarkConfig {
+    pub fn from_path(image_path: PathBuf) -> Self {
+        Self {
+            image_path,
+            corner: WatermarkCorner::BottomRight,
+            scale_pct: default_wm_scale(),
+            opacity: default_wm_opacity(),
+            margin_px: default_wm_margin(),
+        }
+    }
+
+    pub fn display_name(&self) -> String {
+        self.image_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("logo.png")
+            .to_string()
+    }
+}
+
+/// Builds an FFmpeg `-filter_complex` string that composites input `1:v` (PNG/image logo)
+/// over base video `0:v` at `[vout]`, scaling proportionally to video width and applying opacity.
+pub fn build_watermark_filter_complex(cfg: &WatermarkConfig) -> String {
+    let frac = (cfg.scale_pct.clamp(6, 40) as f32) / 100.0;
+    let op = if cfg.opacity.is_finite() {
+        cfg.opacity.clamp(0.15, 1.0)
+    } else {
+        0.85
+    };
+    let m = cfg.margin_px.clamp(8, 120);
+    let (ox, oy) = match cfg.corner {
+        WatermarkCorner::TopLeft => (format!("{m}"), format!("{m}")),
+        WatermarkCorner::TopRight => (format!("W-w-{m}"), format!("{m}")),
+        WatermarkCorner::BottomLeft => (format!("{m}"), format!("H-h-{m}")),
+        WatermarkCorner::BottomRight => (format!("W-w-{m}"), format!("H-h-{m}")),
+        WatermarkCorner::Center => ("(W-w)/2".to_string(), "(H-h)/2".to_string()),
+    };
+    format!(
+        "[1:v]format=rgba,colorchannelmixer=aa={op:.2}[wm_a];[wm_a][0:v]scale2ref=w='max(16,trunc(main_w*{frac:.3}/2)*2)':h='ow/mdar'[wm_s][base];[base][wm_s]overlay={ox}:{oy}:format=auto[vout]"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,5 +328,18 @@ mod tests {
         };
         let tiny_graph = build_video_fx_filter_complex(160, 120, &tiny_fx).unwrap();
         assert!(tiny_graph.contains("boxblur=1:1"));
+
+        // Watermark filtergraph scales proportionally with opacity & corner coordinates.
+        let wm = WatermarkConfig {
+            image_path: PathBuf::from("brand.png"),
+            corner: WatermarkCorner::TopRight,
+            scale_pct: 20,
+            opacity: 0.75,
+            margin_px: 18,
+        };
+        let wm_graph = build_watermark_filter_complex(&wm);
+        assert!(wm_graph.contains("colorchannelmixer=aa=0.75"));
+        assert!(wm_graph.contains("main_w*0.200"));
+        assert!(wm_graph.contains("overlay=W-w-18:18:format=auto[vout]"));
     }
 }

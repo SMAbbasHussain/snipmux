@@ -1592,3 +1592,120 @@ async fn test_custom_transcode_scale_hdr_to_sdr_fades_and_voice_denoise() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn test_custom_caption_style_burn_in_and_png_watermark_overlay() {
+    let tools = ToolPaths::discover(None).expect("ffmpeg + ffprobe must be installed");
+    let dir = std::env::temp_dir().join("snipmux_custom_cap_wm_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let input = dir.join("clip.mp4");
+    let st = Command::new(&tools.ffmpeg)
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=25:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2",
+            "-c:v",
+            "libx264",
+            "-g",
+            "25",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            input.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    // Generate a tiny real PNG logo image via FFmpeg.
+    let logo_png = dir.join("logo.png");
+    let st_logo = Command::new(&tools.ffmpeg)
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=cyan:s=64x32:d=0.1",
+            "-frames:v",
+            "1",
+            logo_png.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st_logo.success());
+
+    let info = probe_media(&tools, &input).await.unwrap();
+    let cut = CutList::new(info.duration);
+    let eff = cut.effective_cut_ranges(&info.keyframes, SnapMode::Exact);
+
+    let mut subs = media_core::SubtitleTrack::new(media_core::SubtitleFormat::Srt);
+    subs.add_cue(
+        TimestampUs::from_millis(100),
+        TimestampUs::from_millis(1_800),
+        "Custom Styled Caption",
+    )
+    .unwrap();
+
+    let out_mp4 = dir.join("branded_captioned.mp4");
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let (_c, crx) = watch::channel(false);
+    run_lossless_export(
+        &tools,
+        ExportRequest {
+            input,
+            output: out_mp4.clone(),
+            segments: eff,
+            smart_cut_hints: SmartCutCodecHints::from_media_info(&info),
+            selected_streams: info.default_selected_streams(),
+            mode: ExportMode::Merge,
+            subtitles: Some(subs),
+            subtitle_export: media_engine::SubtitleExportMode::BurnIn,
+            caption_style: media_core::CaptionStylePreset::Custom,
+            custom_caption_style: Some(media_core::CustomCaptionStyle {
+                font_name: "Arial".into(),
+                font_size: 64,
+                primary_rgb: [36, 218, 198],
+                outline_rgb: [10, 10, 10],
+                outline_width: 3,
+                bold: true,
+                background_box: true,
+                position: media_core::CaptionPosition::Top,
+                margin_v: 60,
+            }),
+            watermark: Some(media_core::WatermarkConfig {
+                image_path: logo_png,
+                corner: media_core::WatermarkCorner::BottomRight,
+                scale_pct: 18,
+                opacity: 0.8,
+                margin_px: 14,
+            }),
+            ..ExportRequest::default()
+        },
+        tx,
+        crx,
+    )
+    .await
+    .unwrap();
+
+    let out_info = probe_with_ffprobe(&tools, &out_mp4).await.unwrap();
+    assert!(out_info.primary_video_track().is_some());
+    assert!(out_info.primary_audio_track().is_some());
+    assert!((out_info.duration.as_secs_f64() - 2.0).abs() < 0.4);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

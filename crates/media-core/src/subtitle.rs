@@ -23,6 +23,126 @@ pub enum SubtitleError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CaptionPosition {
+    Top,
+    Middle,
+    #[default]
+    Bottom,
+}
+
+impl CaptionPosition {
+    pub const ALL: &'static [Self] = &[Self::Top, Self::Middle, Self::Bottom];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Top => "Top",
+            Self::Middle => "Mid",
+            Self::Bottom => "Bot",
+        }
+    }
+
+    pub fn ass_alignment(self) -> u8 {
+        match self {
+            Self::Top => 8,
+            Self::Middle => 5,
+            Self::Bottom => 2,
+        }
+    }
+}
+
+/// User-editable ASS & WYSIWYG caption style configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomCaptionStyle {
+    pub font_name: String,
+    /// ASS font size in 1080p coordinates (`34..=96`, default `60`).
+    pub font_size: u16,
+    /// Primary text RGB color (`[R, G, B]`).
+    pub primary_rgb: [u8; 3],
+    /// Outline / border RGB color (`[R, G, B]`).
+    pub outline_rgb: [u8; 3],
+    /// Outline thickness (`0..=8`, default `3`).
+    pub outline_width: u8,
+    pub bold: bool,
+    /// Uses ASS `BorderStyle=3` translucent pill box when true.
+    pub background_box: bool,
+    pub position: CaptionPosition,
+    /// Vertical safe margin in 1080p pixels (`20..=260`, default `64`).
+    pub margin_v: u16,
+}
+
+impl Default for CustomCaptionStyle {
+    fn default() -> Self {
+        Self {
+            font_name: "Arial".to_string(),
+            font_size: 60,
+            primary_rgb: [255, 255, 255],
+            outline_rgb: [12, 14, 18],
+            outline_width: 3,
+            bold: true,
+            background_box: false,
+            position: CaptionPosition::Bottom,
+            margin_v: 64,
+        }
+    }
+}
+
+impl CustomCaptionStyle {
+    pub const FONTS: &'static [&'static str] =
+        &["Arial", "Segoe UI", "Impact", "Consolas", "Georgia"];
+
+    pub const COLOR_SWATCHES: &'static [(&'static str, [u8; 3])] = &[
+        ("White", [255, 255, 255]),
+        ("Gold", [255, 230, 36]),
+        ("Teal", [36, 218, 198]),
+        ("Coral", [255, 112, 118]),
+        ("Ice", [110, 196, 255]),
+    ];
+
+    pub fn next_font(&self) -> String {
+        let idx = Self::FONTS
+            .iter()
+            .position(|&f| f.eq_ignore_ascii_case(&self.font_name))
+            .map(|i| (i + 1) % Self::FONTS.len())
+            .unwrap_or(0);
+        Self::FONTS[idx].to_string()
+    }
+
+    pub fn to_ass_style_line(&self) -> String {
+        let font = self
+            .font_name
+            .replace([',', '\r', '\n'], "")
+            .trim()
+            .to_string();
+        let font = if font.is_empty() { "Arial" } else { &font };
+        let size = self.font_size.clamp(34, 96);
+        let [pr, pg, pb] = self.primary_rgb;
+        let [or, og, ob] = self.outline_rgb;
+        // ASS colors are `&HAABBGGRR` (little-endian BGR with leading alpha).
+        let primary_ass = format!("&H00{pb:02X}{pg:02X}{pr:02X}");
+        let outline_ass = if self.background_box {
+            format!("&H90{ob:02X}{og:02X}{or:02X}")
+        } else {
+            format!("&H00{ob:02X}{og:02X}{or:02X}")
+        };
+        let back_ass = format!("&H90{ob:02X}{og:02X}{or:02X}");
+        let bold = if self.bold { -1 } else { 0 };
+        let border_style = if self.background_box { 3 } else { 1 };
+        let outline = if self.background_box {
+            (self.outline_width.max(4) as f32).min(12.0)
+        } else {
+            self.outline_width.min(8) as f32
+        };
+        let shadow = if self.background_box { 0.0 } else { 1.5 };
+        let align = self.position.ass_alignment();
+        let mv = self.margin_v.clamp(20, 260);
+        format!(
+            "Style: Default,{font},{size},{primary_ass},&H00FFFFFF,{outline_ass},{back_ass},{bold},0,0,0,100,100,0,0,{border_style},{outline:.1},{shadow:.1},{align},48,48,{mv},1"
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum CaptionStylePreset {
     #[default]
     BroadcastClean,
@@ -32,6 +152,8 @@ pub enum CaptionStylePreset {
     KaraokeHighlight,
     /// Clean monospace translucent dark pill box ideal for coding tutorials & demos.
     MinimalMono,
+    /// User-customized font, size, color, outline, box, and vertical position.
+    Custom,
 }
 
 impl CaptionStylePreset {
@@ -40,6 +162,7 @@ impl CaptionStylePreset {
         Self::ShortsBoldYellow,
         Self::KaraokeHighlight,
         Self::MinimalMono,
+        Self::Custom,
     ];
 
     pub fn label(self) -> &'static str {
@@ -48,6 +171,7 @@ impl CaptionStylePreset {
             Self::ShortsBoldYellow => "Shorts Yellow",
             Self::KaraokeHighlight => "Karaoke",
             Self::MinimalMono => "Mono Box",
+            Self::Custom => "Custom",
         }
     }
 
@@ -62,6 +186,9 @@ impl CaptionStylePreset {
             }
             Self::MinimalMono => {
                 "Monospace white text on a crisp dark translucent pill background."
+            }
+            Self::Custom => {
+                "Custom font, size, color, outline thickness, background box, and Top/Mid/Bottom alignment."
             }
         }
     }
@@ -1489,14 +1616,25 @@ impl SubtitleTrack {
 
     /// Serializes the subtitle track into an ASS v4.00+ script styled with `preset`.
     /// When `KaraokeHighlight` is selected, distributes `{\kf<cs>}` word-level sweep tags
-    /// proportionally across each cue's spoken duration.
+    /// (using exact Whisper word timings when present, or proportional fallback).
     pub fn to_styled_ass(&self, preset: CaptionStylePreset) -> String {
+        self.to_styled_ass_with_custom(preset, None)
+    }
+
+    /// Serializes the subtitle track into an ASS v4.00+ script using `preset` and an optional
+    /// [`CustomCaptionStyle`] when `preset == CaptionStylePreset::Custom`.
+    pub fn to_styled_ass_with_custom(
+        &self,
+        preset: CaptionStylePreset,
+        custom: Option<&CustomCaptionStyle>,
+    ) -> String {
         let title = self
             .title
             .as_deref()
             .unwrap_or("SnipMux Subtitles")
             .replace(['\r', '\n'], " ");
-        let style_line = match preset {
+        let owned_custom;
+        let style_line: &str = match preset {
             CaptionStylePreset::BroadcastClean => {
                 "Style: Default,Arial,54,&H00FFFFFF,&H000000FF,&H0010141A,&H80000000,-1,0,0,0,100,100,0,0,1,2.5,1,2,40,40,48,1"
             }
@@ -1512,6 +1650,11 @@ impl SubtitleTrack {
             CaptionStylePreset::MinimalMono => {
                 // BorderStyle=3 opaque/translucent box around monospace text
                 "Style: Default,Consolas,46,&H00F4F6F9,&H00B0B8C4,&H900B0F14,&H900B0F14,0,0,0,0,100,100,0,0,3,10.0,0,2,50,50,54,1"
+            }
+            CaptionStylePreset::Custom => {
+                let fallback = CustomCaptionStyle::default();
+                owned_custom = custom.unwrap_or(&fallback).to_ass_style_line();
+                &owned_custom
             }
         };
 
@@ -1557,9 +1700,9 @@ impl SubtitleTrack {
                         build_karaoke_ass_text(&strip_markup_tags(&normalized), cue.duration())
                     }
                 }
-                CaptionStylePreset::BroadcastClean | CaptionStylePreset::MinimalMono => {
-                    normalized.replace('\n', r"\N")
-                }
+                CaptionStylePreset::BroadcastClean
+                | CaptionStylePreset::MinimalMono
+                | CaptionStylePreset::Custom => normalized.replace('\n', r"\N"),
             };
             out.push_str(&format!(
                 "Dialogue: 0,{},{},{},,0,0,0,,{}\n",
@@ -2502,5 +2645,21 @@ mod tests {
         assert!(track.convert_fps_drift(25.0, 23.976));
         assert!(track.cues()[1].start > TimestampUs::from_millis(10_400));
         assert_eq!(track.cues()[0].id, c1);
+
+        // Custom caption style emits accurate BGR ASS color, alignment, size, and BorderStyle=3 box.
+        let custom = CustomCaptionStyle {
+            font_name: "Impact".into(),
+            font_size: 72,
+            primary_rgb: [36, 218, 198], // Teal -> BGR = C6DA24
+            outline_rgb: [0, 0, 0],
+            outline_width: 4,
+            bold: true,
+            background_box: true,
+            position: CaptionPosition::Top,
+            margin_v: 80,
+        };
+        let custom_ass = track.to_styled_ass_with_custom(CaptionStylePreset::Custom, Some(&custom));
+        assert!(custom_ass.contains("Style: Default,Impact,72,&H00C6DA24,"));
+        assert!(custom_ass.contains(",3,4.0,0.0,8,48,48,80,1"));
     }
 }

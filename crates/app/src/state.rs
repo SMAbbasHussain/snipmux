@@ -17,12 +17,13 @@ use iced::widget::{
 };
 use iced::{Alignment, Color, Element, Event, Font, Length, Padding, Subscription, Task, window};
 use media_core::{
-    AppPreferences, AudioProcessingOptions, BlurRegion, BlurStyle, CaptionStylePreset, Chapter,
-    ContainerMetadata, CutList, CutListExportFormat, CutMode, ExportPreset, ExternalTrack,
-    JoinItem, MAX_RECENT_FILES, MediaInfo, PeakPyramid, PreviewCutsAction, ProbeSource,
-    ProjectFile, SilenceConfig, SnapMode, StreamMetadataOverride, SubtitleFormat, SubtitleIssue,
-    SubtitleLintConfig, SubtitleTrack, TimeRange, TimestampUs, TrackKind, TranscodeOptions,
-    VideoEffects, add_chapter_marker, chapters_from_segments, default_autosave_path,
+    AppPreferences, AudioProcessingOptions, BlurRegion, BlurStyle, CaptionPosition,
+    CaptionStylePreset, Chapter, ContainerMetadata, CustomCaptionStyle, CutList,
+    CutListExportFormat, CutMode, ExportPreset, ExternalTrack, JoinItem, MAX_RECENT_FILES,
+    MediaInfo, PeakPyramid, PreviewCutsAction, ProbeSource, ProjectFile, SilenceConfig, SnapMode,
+    StreamMetadataOverride, SubtitleFormat, SubtitleIssue, SubtitleLintConfig, SubtitleTrack,
+    TimeRange, TimestampUs, TrackKind, TranscodeOptions, VideoEffects, WatermarkConfig,
+    add_chapter_marker, chapters_from_segments, default_autosave_path,
     detect_silences_from_pyramid, estimate_export_bytes, export_cut_list, next_common_language,
     non_silent_ranges, strip_markup_tags,
 };
@@ -66,6 +67,8 @@ pub struct ExportSnapshot {
     pub filename_template: String,
     pub subtitle_export: SubtitleExportMode,
     pub caption_style: CaptionStylePreset,
+    pub custom_caption_style: CustomCaptionStyle,
+    pub watermark: Option<WatermarkConfig>,
     pub shorts_crop_x: f32,
     pub video_effects: VideoEffects,
     pub audio_options: AudioProcessingOptions,
@@ -145,7 +148,8 @@ pub enum Message {
     TranscribeFinished(u64, Result<SubtitleTrack, String>),
     OpenExportModal,
     ExportModal(ExportModalAction),
-    ExportDestinationPicked(ExportSnapshot, Option<PathBuf>),
+    WatermarkImagePicked(Option<PathBuf>),
+    ExportDestinationPicked(Box<ExportSnapshot>, Option<PathBuf>),
     ExportFinished(u64, Result<Vec<PathBuf>, String>),
     OpenJoinModal,
     JoinModal(JoinModalAction),
@@ -308,6 +312,8 @@ pub struct AppState {
     export_embed_cover: bool,
     subtitle_export: SubtitleExportMode,
     caption_style: CaptionStylePreset,
+    custom_caption_style: CustomCaptionStyle,
+    watermark: Option<WatermarkConfig>,
     export_phase: ExportPhase,
     export_progress_rx: Option<mpsc::UnboundedReceiver<ExportProgress>>,
     export_cancel_tx: Option<watch::Sender<bool>>,
@@ -462,6 +468,8 @@ impl AppState {
             export_embed_cover: false,
             subtitle_export: SubtitleExportMode::None,
             caption_style: prefs.caption_style,
+            custom_caption_style: CustomCaptionStyle::default(),
+            watermark: None,
             export_phase: ExportPhase::Ready,
             export_progress_rx: None,
             export_cancel_tx: None,
@@ -2899,6 +2907,47 @@ impl AppState {
                     self.export_embed_cover = enabled;
                     Task::none()
                 }
+                ExportModalAction::PickWatermarkImage => {
+                    let dir = self
+                        .session
+                        .as_ref()
+                        .and_then(|s| s.info.path.parent().map(PathBuf::from));
+                    Task::perform(
+                        async move {
+                            let mut dlg = rfd::AsyncFileDialog::new()
+                                .set_title("Choose PNG / Logo Watermark Image")
+                                .add_filter("Images", &["png", "webp", "jpg", "jpeg"]);
+                            if let Some(d) = dir {
+                                dlg = dlg.set_directory(d);
+                            }
+                            dlg.pick_file().await.map(|h| h.path().to_path_buf())
+                        },
+                        Message::WatermarkImagePicked,
+                    )
+                }
+                ExportModalAction::ClearWatermark => {
+                    self.watermark = None;
+                    self.status_message = Some("Cleared watermark overlay".into());
+                    Task::none()
+                }
+                ExportModalAction::SetWatermarkCorner(corner) => {
+                    if let Some(ref mut wm) = self.watermark {
+                        wm.corner = corner;
+                    }
+                    Task::none()
+                }
+                ExportModalAction::AdjustWatermarkScale(delta) => {
+                    if let Some(ref mut wm) = self.watermark {
+                        wm.scale_pct = (wm.scale_pct as i16 + delta).clamp(6, 40) as u8;
+                    }
+                    Task::none()
+                }
+                ExportModalAction::AdjustWatermarkOpacity(delta) => {
+                    if let Some(ref mut wm) = self.watermark {
+                        wm.opacity = (wm.opacity + delta).clamp(0.15, 1.0);
+                    }
+                    Task::none()
+                }
                 ExportModalAction::Close => {
                     if !matches!(
                         self.export_phase,
@@ -2946,6 +2995,8 @@ impl AppState {
                         filename_template: self.filename_template.clone(),
                         subtitle_export: self.subtitle_export,
                         caption_style: self.caption_style,
+                        custom_caption_style: self.custom_caption_style.clone(),
+                        watermark: self.watermark.clone(),
                         shorts_crop_x: self.shorts_crop_x,
                         video_effects: self.video_effects.clone(),
                         audio_options: self.audio_options.clone(),
@@ -2980,10 +3031,24 @@ impl AppState {
                             }
                             dlg.save_file().await.map(|h| h.path().to_path_buf())
                         },
-                        move |opt| Message::ExportDestinationPicked(snapshot, opt),
+                        move |opt| Message::ExportDestinationPicked(Box::new(snapshot), opt),
                     )
                 }
             },
+
+            Message::WatermarkImagePicked(Some(path)) => {
+                let wm = WatermarkConfig::from_path(path);
+                self.status_message = Some(format!(
+                    "Watermark attached: {} ({}%, {:.0}% opacity)",
+                    wm.display_name(),
+                    wm.scale_pct,
+                    wm.opacity * 100.0
+                ));
+                self.watermark = Some(wm);
+                Task::none()
+            }
+
+            Message::WatermarkImagePicked(None) => Task::none(),
 
             Message::ExportDestinationPicked(_, None) => {
                 self.export_dialog_open = false;
@@ -2991,6 +3056,7 @@ impl AppState {
             }
 
             Message::ExportDestinationPicked(snapshot, Some(mut dest)) => {
+                let snapshot = *snapshot;
                 self.export_dialog_open = false;
                 if snapshot.session_id != self.session_id
                     || matches!(
@@ -3074,6 +3140,9 @@ impl AppState {
                     external_tracks: snapshot.external_tracks,
                     stream_overrides: snapshot.stream_overrides,
                     transcode: snapshot.transcode,
+                    custom_caption_style: (snapshot.caption_style == CaptionStylePreset::Custom)
+                        .then_some(snapshot.custom_caption_style),
+                    watermark: snapshot.watermark,
                 };
 
                 Task::perform(
@@ -4272,6 +4341,39 @@ impl AppState {
                 self.status_message = Some(format!("Caption style set to {}", style.label()));
                 Task::none()
             }
+            SubtitleAction::CycleCustomCaptionFont => {
+                self.custom_caption_style.font_name = self.custom_caption_style.next_font();
+                Task::none()
+            }
+            SubtitleAction::AdjustCustomCaptionSize(delta) => {
+                let next =
+                    (self.custom_caption_style.font_size as i16 + delta).clamp(34, 96) as u16;
+                self.custom_caption_style.font_size = next;
+                Task::none()
+            }
+            SubtitleAction::SetCustomCaptionColor(rgb) => {
+                self.custom_caption_style.primary_rgb = rgb;
+                Task::none()
+            }
+            SubtitleAction::SetCustomCaptionPosition(pos) => {
+                self.custom_caption_style.position = pos;
+                Task::none()
+            }
+            SubtitleAction::ToggleCustomCaptionBold => {
+                self.custom_caption_style.bold = !self.custom_caption_style.bold;
+                Task::none()
+            }
+            SubtitleAction::ToggleCustomCaptionBox => {
+                self.custom_caption_style.background_box =
+                    !self.custom_caption_style.background_box;
+                Task::none()
+            }
+            SubtitleAction::AdjustCustomCaptionOutline(delta) => {
+                let next =
+                    (self.custom_caption_style.outline_width as i8 + delta).clamp(0, 8) as u8;
+                self.custom_caption_style.outline_width = next;
+                Task::none()
+            }
             SubtitleAction::ToggleSearchBar => {
                 self.subtitle_search_open = !self.subtitle_search_open;
                 if !self.subtitle_search_open {
@@ -5364,6 +5466,7 @@ impl AppState {
                 self.export_speed_factor,
                 self.export_reverse,
                 self.export_embed_cover,
+                self.watermark.as_ref(),
                 &self.export_phase,
                 Message::ExportModal,
             );
@@ -5997,20 +6100,60 @@ impl AppState {
             ));
         }
         if !active_cues.is_empty() {
-            let caption_box: Element<'a, Message> =
-                render_wysiwyg_caption(&active_cues, self.caption_style);
+            let caption_box: Element<'a, Message> = render_wysiwyg_caption(
+                &active_cues,
+                self.caption_style,
+                &self.custom_caption_style,
+            );
+            let valign = if self.caption_style == CaptionStylePreset::Custom {
+                match self.custom_caption_style.position {
+                    CaptionPosition::Top => Alignment::Start,
+                    CaptionPosition::Middle => Alignment::Center,
+                    CaptionPosition::Bottom => Alignment::End,
+                }
+            } else {
+                Alignment::End
+            };
             let caption_overlay = container(caption_box)
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .align_x(Alignment::Center)
-                .align_y(Alignment::End)
+                .align_y(valign)
                 .padding(Padding {
-                    top: 0.0,
+                    top: 20.0,
                     right: 28.0,
                     bottom: 24.0,
                     left: 28.0,
                 });
             vp_layers.push(caption_overlay.into());
+        }
+        if let Some(ref wm) = self.watermark
+            && has_video
+        {
+            let (ax, ay) = match wm.corner {
+                media_core::WatermarkCorner::TopLeft => (Alignment::Start, Alignment::Start),
+                media_core::WatermarkCorner::TopRight => (Alignment::End, Alignment::Start),
+                media_core::WatermarkCorner::BottomLeft => (Alignment::Start, Alignment::End),
+                media_core::WatermarkCorner::BottomRight => (Alignment::End, Alignment::End),
+                media_core::WatermarkCorner::Center => (Alignment::Center, Alignment::Center),
+            };
+            let wm_badge = container(
+                text(format!("WM · {}", wm.display_name()))
+                    .size(10)
+                    .font(theme::FONT_MONO_SEMIBOLD)
+                    .color(theme::ACCENT_TEAL),
+            )
+            .padding([3, 7])
+            .style(theme::caption_pill);
+            vp_layers.push(
+                container(wm_badge)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(ax)
+                    .align_y(ay)
+                    .padding(14)
+                    .into(),
+            );
         }
         let viewport_content: Element<'a, Message> = if vp_layers.len() == 1 {
             vp_layers.pop().expect("video layer")
@@ -6561,6 +6704,7 @@ impl AppState {
                 self.sync_point_a,
                 self.sync_point_b,
                 self.caption_style,
+                &self.custom_caption_style,
                 self.subtitle_search_open,
                 &self.subtitle_search_query,
                 &self.subtitle_replace_query,
@@ -6627,6 +6771,7 @@ struct LiveCaptionCue {
 fn render_wysiwyg_caption<'a, Message: 'a>(
     cues: &[LiveCaptionCue],
     style: CaptionStylePreset,
+    custom: &CustomCaptionStyle,
 ) -> Element<'a, Message> {
     let combined = cues
         .iter()
@@ -6736,6 +6881,52 @@ fn render_wysiwyg_caption<'a, Message: 'a>(
             ..Default::default()
         })
         .into(),
+        CaptionStylePreset::Custom => {
+            let [r, g, b] = custom.primary_rgb;
+            let text_color = Color::from_rgb8(r, g, b);
+            let preview_size = (custom.font_size as f32 * 0.27).clamp(11.0, 26.0);
+            let font = if custom.font_name.eq_ignore_ascii_case("Consolas") {
+                if custom.bold {
+                    theme::FONT_MONO_SEMIBOLD
+                } else {
+                    theme::FONT_MONO_MEDIUM
+                }
+            } else if custom.bold {
+                theme::FONT_UI_SEMIBOLD
+            } else {
+                theme::FONT_UI_MEDIUM
+            };
+            let has_box = custom.background_box;
+            let outline_w = (custom.outline_width as f32 * 0.35).clamp(0.0, 2.5);
+            container(
+                text(combined)
+                    .size(preview_size)
+                    .font(font)
+                    .color(text_color)
+                    .align_x(Alignment::Center),
+            )
+            .padding(if has_box { [7, 16] } else { [4, 12] })
+            .style(move |_t| container::Style {
+                background: Some(iced::Background::Color(Color::from_rgba(
+                    0.03,
+                    0.04,
+                    0.06,
+                    if has_box { 0.86 } else { 0.56 },
+                ))),
+                border: iced::Border {
+                    color: Color::from_rgba(
+                        r as f32 / 255.0,
+                        g as f32 / 255.0,
+                        b as f32 / 255.0,
+                        if has_box { 0.35 } else { 0.16 },
+                    ),
+                    width: outline_w,
+                    radius: if has_box { 6.0 } else { 4.0 }.into(),
+                },
+                ..Default::default()
+            })
+            .into()
+        }
     };
     if combined_translation.is_empty() {
         return primary;
@@ -7879,5 +8070,37 @@ mod tests {
         assert!(app.transcode_options.hdr_to_sdr);
         assert_eq!(app.transcode_options.fade_in_ms, 500);
         assert!(app.audio_options.voice_denoise);
+
+        // Custom caption style editor & PNG watermark overlay state.
+        let _ = app.update(Message::Subtitle(SubtitleAction::SetCaptionStyle(
+            CaptionStylePreset::Custom,
+        )));
+        let _ = app.update(Message::Subtitle(SubtitleAction::CycleCustomCaptionFont));
+        let _ = app.update(Message::Subtitle(SubtitleAction::AdjustCustomCaptionSize(
+            8,
+        )));
+        let _ = app.update(Message::Subtitle(SubtitleAction::SetCustomCaptionPosition(
+            CaptionPosition::Top,
+        )));
+        let _ = app.update(Message::Subtitle(SubtitleAction::ToggleCustomCaptionBox));
+        assert_eq!(app.custom_caption_style.font_name, "Segoe UI");
+        assert_eq!(app.custom_caption_style.font_size, 68);
+        assert_eq!(app.custom_caption_style.position, CaptionPosition::Top);
+        assert!(app.custom_caption_style.background_box);
+
+        let _ = app.update(Message::WatermarkImagePicked(Some(PathBuf::from(
+            "logo.png",
+        ))));
+        let _ = app.update(Message::ExportModal(ExportModalAction::SetWatermarkCorner(
+            media_core::WatermarkCorner::TopLeft,
+        )));
+        let _ = app.update(Message::ExportModal(
+            ExportModalAction::AdjustWatermarkScale(4),
+        ));
+        let wm = app.watermark.as_ref().unwrap();
+        assert_eq!(wm.corner, media_core::WatermarkCorner::TopLeft);
+        assert_eq!(wm.scale_pct, 20);
+        let _ = app.update(Message::ExportModal(ExportModalAction::ClearWatermark));
+        assert!(app.watermark.is_none());
     }
 }

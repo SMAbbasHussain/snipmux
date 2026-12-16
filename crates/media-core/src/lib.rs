@@ -39,9 +39,9 @@ pub use prefs::{
 pub use probe::{Chapter, ColorSpace, KeyframeIndex, MediaInfo, ProbeSource, TrackInfo, TrackKind};
 pub use silence::{SilenceConfig, detect_silences_from_pyramid, non_silent_ranges};
 pub use subtitle::{
-    CaptionStylePreset, SubtitleCue, SubtitleError, SubtitleFormat, SubtitleIssue,
-    SubtitleIssueKind, SubtitleLintConfig, SubtitleTrack, WordTiming, is_filler_text,
-    strip_markup_tags,
+    CaptionPosition, CaptionStylePreset, CustomCaptionStyle, SubtitleCue, SubtitleError,
+    SubtitleFormat, SubtitleIssue, SubtitleIssueKind, SubtitleLintConfig, SubtitleTrack,
+    WordTiming, is_filler_text, strip_markup_tags,
 };
 pub use time::{TimeParseError, TimeRange, TimestampUs, US_PER_MS, US_PER_SEC};
 pub use timeline::{
@@ -50,6 +50,7 @@ pub use timeline::{
     plan_smart_cut_segment,
 };
 pub use video_fx::{
-    BlurRegion, BlurStyle, NormalizedRect, VideoEffects, build_video_fx_filter_complex,
+    BlurRegion, BlurStyle, NormalizedRect, VideoEffects, WatermarkConfig, WatermarkCorner,
+    build_video_fx_filter_complex, build_watermark_filter_complex,
 };
 pub use waveform::{PeakBucket, PeakPyramid, PeakStats, WAVEFORM_SAMPLE_RATE};
