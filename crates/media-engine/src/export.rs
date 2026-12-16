@@ -1073,7 +1073,14 @@ async fn apply_audio_only_export(
             cmd.args(["-c:a", "pcm_s16le"]);
         }
         AudioExportFormat::Flac => {
-            cmd.args(["-c:a", "flac", "-compression_level", "5"]);
+            cmd.args([
+                "-c:a",
+                "flac",
+                "-compression_level",
+                "5",
+                "-frame_size",
+                "4096",
+            ]);
         }
         AudioExportFormat::M4a => {
             cmd.args(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]);
