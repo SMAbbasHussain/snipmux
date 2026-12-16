@@ -4,6 +4,39 @@ All notable changes to **SnipMux** will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-12-16
+
+### Added
+- **External Tracks, Sync Delay & Demux All:** Add external audio, subtitle, and video tracks (`+ External Track`), adjust per-stream `-itsoffset` sync delay (`±ms`), edit track title, ISO 639-2 language tag, and `default`/`forced` dispositions (persisted in `.snipmux.json`), and extract every stream losslessly in one click (**Demux All Tracks**).
+- **Whisper `-ojf` Word-Level Karaoke & Bilingual Subtitle Suite:** Parse Whisper `-ojf` word-level JSON timestamps for exact animated ASS `\kf` karaoke and live WYSIWYG word sweep (with automatic `-osrt` fallback); added **Bilingual Subtitle Mode** (`+Trans` aligner, inline translation editor, dual-line video preview & dual-style ASS/SRT export), **Auto-Balance Lines** (`<=42ch`), **Strip HI/SDH** (`[MUSIC]`/`(sighs)`/`♪`), and **FPS Drift (`23.976↔25/24`) + 2-Point Linear Sync**.
+- **Custom Transcode Workbench & Audio/Color Filters:** Added H.264, H.265, AV1 (GPU `av1_nvenc`/`av1_qsv`/`av1_amf` + CPU `libsvtav1`/`libaom-av1` auto-detection), and ProRes 422 (`.mov`) transcode controls with CRF & Mbps modes, resolution scaling (`4K`/`1080p`/`720p`/`480p`), **HDR10→SDR** (`zscale` + Hable `tonemap`), **Video & Audio Fade-In/Out**, and **Voice Denoise** (`highpass=f=80,afftdn=nf=-25`).
+- **Custom Caption Style Editor & PNG Watermark Overlay:** Customize caption font, size (`34–96px`), 5 color swatches, Bold, translucent background box, outline width, and `Top`/`Mid`/`Bot` alignment with live WYSIWYG preview and matching ASS export; overlay scaled alpha PNG/logo watermarks (`scale2ref` + corner/scale/opacity controls).
+- **Auto-Split Chunks & FFmpeg Command Inspector:** Split media into fixed durations (`30s`/`60s`/`5m`), N equal parts (`2×`/`4×`), or target file sizes (`<10M`/`<50M`), and inspect or copy the exact generated FFmpeg command live inside the Export Modal.
+- **Zero-Latency Warm Scrub Pipe & 64 MB LRU Cache:** Added persistent forward-stepping FFmpeg pipe reuse (`WarmScrubPipe`) paired with a bounded 64 MB zero-copy `Arc<[u8]>` LRU frame cache for instant forward/backward stepping, auto-reaping idle pipes after 1.2 s to preserve `0.0%` idle CPU.
+
+## [0.7.0] - 2026-12-16
+
+### Added
+- **Studio Usability & Live Preview Cuts Only (`P`):** Seamless skip over cut-out segments during live playback, `Tab`/`Del` clip navigation, named Undo/Redo labels, persistent user preferences (`prefs.json`), `Open Recent`, and crash-recovery autosave.
+- **Non-Linear Assembly & Creative Controls:** Segment reordering (`↑`/`↓`), customizable separate-clip filename templates, live estimated output size, draggable 9:16 reframe pan, interactive Freeform Crop & Privacy Blur/Pixelate masks, clip speed/timelapse (`0.5×–8×`) & reverse, and zero-reencode cover art thumbnails.
+- **Hardware Encoding, Audio Mixdown & Batch Queue:** Verified GPU encoder auto-detection (`NVENC`/`QSV`/`AMF`/`VideoToolbox`) with CPU fallback, Audio-Only export (`.mp3`/`.wav`/`.flac`/`.m4a`), multi-track `amix` gain mixdown, `-14 LUFS` loudness normalization, transcript Search & Find/Replace (`Ctrl+F`), 1-click `whisper-cli` installer, Batch Folder Queue (GUI + `snipmux-cli batch`), and automated GitHub Releases (`.zip`, `.tar.gz`, `.deb`, SHA-256).
+
+## [0.6.0] - 2026-12-16
+
+### Added
+- **Transcript-Driven Video Editing:** Descript-style **Cut Cue From Video**, **Cut Fillers**, and **Keep Spoken** jump-cut workflows directly from the subtitle transcript.
+- **Shorts/Reels Presets & Headless CLI:** Added 9:16 safe-zone guide, animated Karaoke (`\kf`) & styled ASS caption presets, Quick-Share delivery presets (Discord `<10 MB`, GIF, WebP, H.265 Archive, 9:16 Shorts), and the headless `snipmux-cli` workspace binary.
+
+## [0.5.0] - 2026-12-16
+
+### Added
+- **Pro NLE Interop & Multi-Track Telemetry:** Lossless display-matrix rotation (`0°/90°/180°/270°`), container title & chapter editor, multi-track audio monitor switcher with live Integrated LUFS / Peak dBFS meter, CMX 3600 EDL / FCPXML v1.10 / YouTube Chapters / CSV cut-list exporters, and one-click SHA-256 verified Whisper model downloader.
+
+## [0.4.0] - 2026-12-16
+
+### Added
+- **Daily-Driver Playback & Detection Polish:** Synchronized A/V playback clock, variable playback speed (`0.5×–2×`), `J/K/L` shuttle, volume/mute, hover tooltips & top menu bar (`F1` shortcuts guide), full-res frame snapshots (`Ctrl+Shift+S`), progressive timeline filmstrip & hover thumbnail preview, scene-change & black-frame auto-cut, multi-file lossless Batch Joiner, and toggleable 4K hardware decode.
+
 ## [0.3.0] - 2026-12-16
 
 ### Added

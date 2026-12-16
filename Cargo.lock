@@ -2598,7 +2598,7 @@ dependencies = [
 
 [[package]]
 name = "media-core"
-version = "0.1.0"
+version = "0.8.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2607,7 +2607,7 @@ dependencies = [
 
 [[package]]
 name = "media-engine"
-version = "0.1.0"
+version = "0.8.0"
 dependencies = [
  "cpal",
  "flate2",
@@ -4502,7 +4502,7 @@ dependencies = [
 
 [[package]]
 name = "snipmux"
-version = "0.1.0"
+version = "0.8.0"
 dependencies = [
  "bytemuck",
  "iced",
@@ -4516,7 +4516,7 @@ dependencies = [
 
 [[package]]
 name = "snipmux-cli"
-version = "0.1.0"
+version = "0.8.0"
 dependencies = [
  "media-core",
  "media-engine",

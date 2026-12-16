@@ -5,15 +5,16 @@
 **Pure-Rust, zero-Electron GPU lossless video trimmer, Smart Cutter & offline Subtitle/Whisper AI workbench for Windows and Linux.**
 
 [![CI](https://github.com/SMAbbasHussain/snipmux/actions/workflows/ci.yml/badge.svg)](https://github.com/SMAbbasHussain/snipmux/actions/workflows/ci.yml)
+[![GitHub Release](https://img.shields.io/github/v/release/SMAbbasHussain/snipmux?color=2dd4bf)](https://github.com/SMAbbasHussain/snipmux/releases/latest)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-2dd4bf.svg)](LICENSE-MIT)
 [![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-f59e0b.svg)](https://www.rust-lang.org)
-[![Platforms: Windows & Linux](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-38bdf8.svg)](#building-from-source)
+[![Platforms: Windows & Linux](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-38bdf8.svg)](#download-prebuilt-binaries)
 
-*Cut, Smart-Cut, auto-trim silences, edit SRT/VTT/ASS subtitles, run local Whisper transcription, and remux multi-gigabyte videos—without shipping a 250 MB Chromium runtime.*
+*Cut, Smart-Cut, auto-trim silences, transcode to AV1/ProRes/H.265/HDR→SDR, edit bilingual SRT/VTT/ASS subtitles, run local Whisper word-level Karaoke, and remux multi-gigabyte videos—without shipping a 250 MB Chromium runtime.*
 
 <br />
 
-<img src="docs/assets/screenshot-main.png" alt="SnipMux v0.3 pure-Rust GPU lossless video trimmer, Smart Cutter, and Subtitle Workbench showing YUV420p video preview, live caption overlay, waveform silence gaps, chapter markers, and subtitle cue lane" width="960" />
+<img src="docs/assets/screenshot-main.png" alt="SnipMux v0.8 pure-Rust GPU lossless video trimmer, Smart Cutter, and Subtitle Workbench showing YUV420p video preview, live caption overlay, waveform silence gaps, chapter markers, auto-split chunks, live LUFS meter, and subtitle cue lane" width="960" />
 
 </div>
 
@@ -27,13 +28,13 @@ Desktop video trimmers typically force an uncomfortable trade-off: **Electron wr
 
 | Capability | SnipMux (Pure Rust + `wgpu`) | Typical Electron Trimmer | Legacy Native GUI |
 |---|---|---|---|
-| **Binary Footprint** | **~15.3 MB** single native executable | 150–250+ MB Chromium bundle | 30–100 MB |
+| **Binary Footprint** | **~22.3 MiB** single native executable (`2.5 MiB` CLI) | 150–250+ MB Chromium bundle | 30–100 MB |
 | **MP4 / MKV Open & Keyframes** | **< 1 ms** pure-Rust zero-scan parser | Spawns `ffprobe` / media scans | Slow full-file index |
-| **Idle CPU (Paused Session)** | **0.0%** (0 wakeups/sec adaptive timer) | Continuous Chromium + renderer ticks | Polled timers |
-| **Video Rendering** | **GPU WGSL YUV420p shader** (`BT.709/601/2020`, sRGB-accurate) | Browser `<video>` / codec limits | CPU blit / dated UI |
+| **Idle CPU (Paused Session)** | **0.0%** (0 wakeups/sec + auto-reaping scrub pipe) | Continuous Chromium + renderer ticks | Polled timers |
+| **Video Rendering & Scrubbing** | **GPU WGSL YUV420p shader** + warm scrub pipe & 64 MB LRU cache | Browser `<video>` / codec limits | CPU blit / dated UI |
 | **Audio Waveform & Timeline** | **4-LOD peak pyramid + 2-layer GPU-cached canvas** | Canvas / WebAudio bottlenecks | Often absent or static |
-| **Frame-Accurate Smart Cut** | **Parallel partial-GOP re-encode + 1-pass concat** | Sequential / experimental | Often full re-encode |
-| **Subtitles & Local AI** | **SRT/VTT/ASS lane + CPS linter + offline Whisper** | External tools required | Separate subtitle app |
+| **Cutting, Muxing & Transcode** | **Parallel `-c copy`, Smart Cut, external tracks, Demux All, AV1/ProRes/HDR→SDR** | Sequential / experimental | Separate muxer & encoder |
+| **Subtitles & Local AI** | **SRT/VTT/ASS, Bilingual, CPS lint & offline Whisper `-ojf` Karaoke** | External tools required | Separate subtitle app |
 | **Build Friction** | **`cargo build`** (zero `vcpkg` / C `libav*` headers) | Node + Electron + native addons | Complex C++/Qt toolchains |
 
 ---
@@ -52,7 +53,7 @@ Measured on an 8-thread Windows 11 laptop (`Intel Iris Xe` via Vulkan/DX12) usin
 | **10,000× `active_cues_at` (5,000 cues)** | **1.06 ms** | `30.76 ms` linear scan (**29.0× faster**) |
 | **5,000-cue subtitle CPS/overlap lint** | **0.72 ms** | `2.43 ms` baseline (**3.38× faster**, zero-alloc) |
 | **Paused/idle CPU (720p video + waveform + subs)** | **0.0 ms / 2.5 s** | **0 wakeups/sec** adaptive subscription |
-| **Stripped release binary** (`snipmux.exe`) | **15.30 MB** | Single native executable (embedded SVG icons) |
+| **Stripped release binary** (`snipmux.exe`, `v0.8.0`) | **22.35 MiB** (`2.54 MiB` CLI) | Single native executable (embedded SVG icons) |
 | **Orphan FFmpeg processes** (rapid scrub / close) | **0** | `kill_on_drop` + latest-wins actor |
 
 Reproduce both benchmarks locally:
@@ -77,7 +78,7 @@ cargo run --release -p media-engine --example perf_bench
 ### GPU Video Viewport & 2-Layer Cached Timeline (`app`)
 - **Color-Accurate WGSL YUV420p Shader:** Hardware studio-swing `BT.709`, `BT.601`, and `BT.2020` conversion with automatic sRGB target linearization (`format.is_srgb()`), letterboxed aspect-ratio preservation, toggleable **4K GPU Hardware Decode** (`-hwaccel auto` with CPU fallback), draggable **9:16 Vertical Shorts/Reels Reframe Guide**, and interactive **Freeform Crop & Privacy Blur / Pixelate** masks.
 - **Synchronized A/V Playback & Preview Cuts Only:** Prerolled Frame-0 + audio clock sync gate, **Preview Cuts Only** mode (`P`) that jumps seamlessly over cut-out segments live, variable playback speed (`0.5×`–`2.0×`) with pitch-preserving `atempo`, `J/K/L` shuttle controls, preview volume/mute, persistent preferences, `Open Recent`, crash-recovery autosave, and full-resolution frame snapshots (`Ctrl+Shift+S`).
-- **Zero-Idle-CPU Architecture:** Adaptive `subscription()` runs at 60 Hz during playback/scrubbing, 20 Hz for background progress bars, and **0 Hz (0% idle CPU)** once paused and settled.
+- **Zero-Idle-CPU & Warm Scrub Pipe Architecture:** Adaptive `subscription()` runs at 60 Hz during playback/scrubbing, 20 Hz for background progress bars, and **0 Hz (0% idle CPU)** once paused; a persistent **Warm Forward Scrub Pipe** + bounded **64 MB zero-copy `Arc<[u8]>` LRU frame cache** delivers instant frame stepping forward and backward while auto-reaping idle pipes after 1.2 s.
 - **2-Layer Cached Canvas + Hover Filmstrip:** Background, ruler, progressive timeline filmstrip, 1,600-bar `PeakPyramid` waveform, segments, keyframe ticks, chapter markers, and subtitle cues are cached on the GPU (`canvas::Cache`); hovering any point on the timeline pops up an instant framed video thumbnail preview card.
 - **Multi-Track Audio Switcher & Live Loudness Meter:** Switch live monitored audio streams on multi-track recordings (updating playback, waveform, and Whisper input on the fly) with live zero-extra-pass **Integrated LUFS**, **Peak dBFS**, and **CLIP** warning telemetry.
 
@@ -86,15 +87,17 @@ cargo run --release -p media-engine --example perf_bench
 - **Frame-Accurate Smart Cut & GPU Hardware Encoding:** Re-encodes *only* the leading partial GOP before the next keyframe while stream-copying the remaining body losslessly; auto-detects verified GPU encoders (**NVENC / QSV / AMF / VideoToolbox**) with transparent CPU fallback for transcoding presets, crop/blur FX, and speed/timelapse (`0.5×–8×`) / reverse exports.
 - **Audio-Only Extraction, Multi-Track Mixdown & `-14 LUFS` Loudness Norm:** Extract `.mp3`, `.wav`, `.flac`, or `.m4a` in one click, mix multi-track OBS recordings (`amix`) with per-track dB gain steppers, and normalize broadcast loudness to **-14 LUFS** (`loudnorm`).
 - **Batch Folder Queue & Multi-File Lossless Joiner:** Drag-and-drop multiple clips to batch remux, auto-trim black frames, or convert to quick-share / audio presets in parallel—or concatenate compatible clips losslessly in the Batch Joiner.
-- **Smart Auto-Cut Automation:** One-click **Silence Auto-Cut** directly from the `PeakPyramid` (`-40 dB` / `-32 dB` / `-24 dB`), **Scene-Change Auto-Split** (`gt(scene,0.35)`), **Black-Frame Auto-Trim**, and editable **Chapter Markers** (`Add`, `From Clips`, `Load as Clips`).
+- **External Tracks, Stream Sync & Demux All:** Mux external audio, subtitle, or video files losslessly (`+ External Track`), adjust per-stream `-itsoffset` sync delay (`±ms`), edit track title, ISO 639-2 language tag, and `default`/`forced` dispositions (saved in `.snipmux.json`), or extract every stream losslessly in one click (**Demux All Tracks**).
+- **Custom Transcode Workbench, HDR10→SDR & Audio/FX Filters:** Transcode directly to **H.264**, **H.265**, **AV1** (GPU `av1_nvenc`/`av1_qsv`/`av1_amf` or CPU `libsvtav1`/`libaom-av1`), or **ProRes 422** (`.mov`) with CRF/Mbps modes, resolution downscaling (`4K`/`1080p`/`720p`/`480p`), **HDR10→SDR** (`zscale` + Hable `tonemap`), **Video & Audio Fade-In/Out**, **Voice Denoise** (`highpass` + `afftdn`), and scaled alpha **PNG/Logo Watermark Overlays**.
+- **Smart Auto-Cut, Auto-Split Chunks & FFmpeg Command Inspector:** One-click **Silence Auto-Cut** directly from the `PeakPyramid` (`-40 dB` / `-32 dB` / `-24 dB`), **Scene-Change Auto-Split** (`gt(scene,0.35)`), **Black-Frame Auto-Trim**, **Auto-Split Chunks** (fixed `30s`/`60s`/`5m`, N equal parts `2×`/`4×`, or `<10M`/`<50M` max size), editable **Chapter Markers**, and a collapsible **Inspect & Copy FFmpeg Command** drawer inside the Export Modal.
 - **Quick-Share & Target-Size Presets:** One-click delivery presets alongside lossless copy: **Discord <10 MB** (auto-calculated bitrate), **Animated GIF** (palette-optimized), **Animated WebP**, **H.265 Archive**, and **9:16 Vertical Shorts** (`1080×1920`).
 - **Pro NLE Cut-List Exporters:** Export your cut list cleanly to **CMX 3600 EDL** (DaVinci Resolve / Premiere Pro), **FCPXML v1.10**, **YouTube Chapters (`.txt`)**, and **RFC 4180 CSV**.
 
 ### Integrated Subtitle Workbench, Text-Driven Editing & Offline Whisper AI
 - **Native SRT / VTT / ASS Engine + Live WYSIWYG Preview:** Full parse/serialize round-trip, `O(log N + k)` active cue lookup, live WYSIWYG video caption overlay (Broadcast, Shorts Bold Yellow, word-sweep Karaoke, Minimal Mono), live transcript **Search & Bulk Find/Replace** (`Ctrl+F`), draggable timeline cue lane, inline text editor with focus guards, and named Undo/Redo labels.
 - **Transcript-Driven Video Editing (Local Descript-Style):** Click **Cut Video** on any spoken cue to carve that sentence straight out of the lossless video cut list, **Cut Fillers** to strip `"um"`/`"uh"`/`"erm"` hesitations from both transcript and video, or **Keep Spoken** for instant podcast jump-cuts.
-- **Shorts/Reels Karaoke & Styled Captions:** Burn in captions with **Broadcast**, **Shorts Bold Yellow**, animated word-by-word **Karaoke (`\kf`)**, or **Minimal Mono Box** ASS presets—composed cleanly over 9:16 vertical, Discord 10 MB, or GIF exports.
-- **Real-Time CPS & Overlap Linter:** Flags high reading speed (`>20 CPS`), overlaps, empty text, short/long cues, and `>2` lines directly on the timeline and inspector, with one-click **Fix Overlaps** and chronological **Next Issue** navigation.
+- **Custom Caption Styles, Word-Level Karaoke & Bilingual Subtitles:** Parse true Whisper `-ojf` word-level timestamps for exact animated **Karaoke (`\kf`)** and live WYSIWYG word highlighting; switch between **Broadcast**, **Shorts Bold Yellow**, **Karaoke**, **Minimal Mono**, or the full **Custom Caption Style Editor** (font, size `34–96px`, colors, bold, box, outline, `Top`/`Mid`/`Bot` alignment); toggle **Bilingual Subtitle Mode** (`+Trans` aligner + dual-line video preview & ASS/SRT export).
+- **Real-Time CPS Linter, Auto-Balance, Strip HI & Sync Tools:** Flags high reading speed (`>20 CPS`), overlaps, empty text, short/long cues, and `>2` lines directly on the timeline and inspector, with one-click **Fix Overlaps**, **Auto-Balance Lines** (`<=42ch`), **Strip HI/SDH** (`[MUSIC]`/`(sighs)`/`♪`), and **FPS Drift (`23.976↔25/24`) + 2-Point Linear Sync**.
 - **100% Local Offline Whisper + One-Click Engine & Model Installer:** Built-in 1-click `whisper-cli` installer (pure-Rust ZIP extraction) and streaming GGML model downloader (`tiny.en`, `base.en`, `small`, `medium`) with live progress, cancellation, and verified **SHA-256** checksums—plus optional in-process `--features whisper-vulkan` (`whisper-rs`).
 
 ### Headless CLI (`snipmux-cli`)
@@ -114,7 +117,14 @@ snipmux-cli export-cutlist edit.snipmux.json --format edl -o timeline.edl
 
 ## Quick Start
 
-### Prerequisites
+### Download Prebuilt Binaries
+
+Grab the latest stripped **Windows** (`.zip`) or **Linux** (`.deb` / `.tar.gz`) binaries + `SHA256SUMS.txt` from **[GitHub Releases](https://github.com/SMAbbasHussain/snipmux/releases/latest)**—no Rust toolchain required:
+
+- **Windows (`x86_64`):** Download `snipmux-v*-windows-x86_64.zip`, extract, and ensure FFmpeg is installed (`winget install Gyan.FFmpeg`) or placed beside `snipmux.exe`.
+- **Linux (`x86_64` Debian/Ubuntu):** Install the `.deb` package (`sudo apt install ./snipmux_*_amd64.deb`, which pulls `ffmpeg` automatically) or extract `snipmux-v*-linux-x86_64.tar.gz`.
+
+### Prerequisites (Building from Source)
 - **Rust** `1.85+` (`rustup`, `cargo`)
 - **`ffmpeg` & `ffprobe`** on `PATH` (or placed beside the `snipmux` binary, or configured via `SNIPMUX_FFMPEG` / `SNIPMUX_FFPROBE`)
 - *(Optional, for offline AI subtitles)* `whisper-cli` on `PATH` (or `SNIPMUX_WHISPER_CLI`) plus any local GGML `.bin` model (e.g. `ggml-base.en.bin`)
