@@ -285,6 +285,12 @@ pub struct ExportRequest {
     /// When true, uses verified GPU hardware encoding (NVENC / QSV / AMF / VideoToolbox) for
     /// transcoding steps with transparent CPU fallback if the GPU encoder declines.
     pub use_hw_encode: bool,
+    /// Playback speed multiplier (`0.5`..=`8.0`; `1.0` = normal lossless speed).
+    pub speed_factor: f64,
+    /// When true, reverses video & audio playback direction (`reverse` / `areverse`).
+    pub reverse: bool,
+    /// Optional source playhead timestamp whose frame is embedded losslessly as container cover art (`attached_pic`).
+    pub cover_frame_pts: Option<TimestampUs>,
 }
 
 impl Default for ExportRequest {
@@ -308,6 +314,9 @@ impl Default for ExportRequest {
             video_effects: VideoEffects::default(),
             audio_options: AudioProcessingOptions::default(),
             use_hw_encode: false,
+            speed_factor: 1.0,
+            reverse: false,
+            cover_frame_pts: None,
         }
     }
 }
@@ -442,11 +451,22 @@ pub async fn run_lossless_export(
 
     let cut_ranges = extract_export_ranges(&req);
     let is_merge = produced_clips.len() == 1;
-    let clip_durations: Vec<TimestampUs> = if is_merge {
+    let speed_factor = if req.speed_factor.is_finite() {
+        req.speed_factor.clamp(0.25, 8.0)
+    } else {
+        1.0
+    };
+    let has_speed_or_reverse = (speed_factor - 1.0).abs() > 0.01 || req.reverse;
+    let mut clip_durations: Vec<TimestampUs> = if is_merge {
         vec![TimestampUs(cut_ranges.iter().map(|r| r.duration().0).sum())]
     } else {
         cut_ranges.iter().map(|r| r.duration()).collect()
     };
+    if (speed_factor - 1.0).abs() > 0.01 {
+        for dur in &mut clip_durations {
+            dur.0 = ((dur.0 as f64 / speed_factor).round() as i64).max(100_000);
+        }
+    }
     let has_video_stream = req
         .smart_cut_hints
         .has_selected_video(&req.selected_streams)
@@ -500,6 +520,31 @@ pub async fn run_lossless_export(
                 )
                 .await?;
             }
+        }
+    }
+
+    // Apply optional speed/timelapse (0.5×–8×) and/or reverse pass BEFORE presets so sped-up
+    // and reversed clips flow seamlessly into MP4, GIF, WebP, Discord 10 MB, and 9:16 Shorts!
+    if has_speed_or_reverse {
+        let total = produced_clips.len().max(1);
+        for (i, clip_path) in produced_clips.iter().enumerate() {
+            let _ = progress_tx.send(ExportProgress {
+                fraction: (video_progress_scale + 0.06 * (i as f32 / total as f32)).min(0.94),
+                current_segment: i + 1,
+                total_segments: total,
+                status: format!("Applying speed / reverse ({}/{total})…", i + 1),
+            });
+            apply_speed_and_reverse(
+                tools,
+                clip_path,
+                speed_factor,
+                req.reverse,
+                has_video_stream && !req.export_preset.is_audio_only(),
+                has_audio_stream,
+                hw_enc.h264,
+                &mut cancel_rx,
+            )
+            .await?;
         }
     }
 
@@ -838,6 +883,42 @@ pub async fn run_lossless_export(
         }
     }
 
+    // Optionally embed the playhead frame as a zero-reencode container cover thumbnail (`attached_pic`).
+    if let Some(cover_pts) = req.cover_frame_pts
+        && has_video_stream
+        && !req.export_preset.is_image_animation()
+        && !req.export_preset.is_audio_only()
+        && let Some(vid_idx) = req
+            .selected_streams
+            .iter()
+            .copied()
+            .find(|idx| req.smart_cut_hints.stream_kinds.get(idx) == Some(&TrackKind::Video))
+            .or_else(|| {
+                req.smart_cut_hints
+                    .stream_kinds
+                    .is_empty()
+                    .then_some(0usize)
+            })
+    {
+        let cover_dir = create_temp_work_dir(&req.output, "cover").await?;
+        let _cover_guard = TempDirGuard(cover_dir.clone());
+        let cover_jpg = cover_dir.join("cover.jpg");
+        crate::snapshot::capture_frame_snapshot(tools, &req.input, vid_idx, cover_pts, &cover_jpg)
+            .await?;
+        for clip_path in &produced_clips {
+            let ext = output_ext(clip_path).to_ascii_lowercase();
+            if matches!(ext.as_str(), "mp4" | "mov" | "m4v" | "mkv") {
+                let _ = progress_tx.send(ExportProgress {
+                    fraction: 0.985,
+                    current_segment: produced_clips.len().max(1),
+                    total_segments: produced_clips.len().max(1),
+                    status: "Embedding lossless cover thumbnail…".into(),
+                });
+                attach_cover_thumbnail(tools, clip_path, &cover_jpg, &mut cancel_rx).await?;
+            }
+        }
+    }
+
     let mut all_outputs = produced_clips;
     all_outputs.extend(sidecar_outputs);
     let total_out = all_outputs.len().max(1);
@@ -1071,6 +1152,272 @@ async fn apply_audio_processing_filter(
     cmd.args(["-c:s", "copy"]);
     if is_mp4_family(clip_path) {
         cmd.args(["-movflags", "+faststart"]);
+    }
+
+    let mut child = cmd
+        .arg(tmp_guard.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stderr_handle = child.stderr.take().map(|mut err_pipe| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut err_pipe, &mut buf).await;
+            String::from_utf8_lossy(&buf).trim().to_string()
+        })
+    });
+    let status = tokio::select! {
+        biased;
+        changed = cancel_rx.changed() => {
+            if changed.is_ok() && *cancel_rx.borrow() {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(MediaEngineError::Cancelled);
+            }
+            child.wait().await?
+        }
+        res = child.wait() => res?,
+    };
+    if !status.success() {
+        let stderr = match stderr_handle {
+            Some(h) => h.await.unwrap_or_default(),
+            None => String::new(),
+        };
+        return Err(MediaEngineError::ProcessFailed {
+            tool: "ffmpeg",
+            message: stderr,
+        });
+    }
+    replace_file(tmp_guard.path(), clip_path).await?;
+    tmp_guard.disarm();
+    Ok(())
+}
+
+/// Builds FFmpeg video (`-vf`) and audio (`-af`) filter strings for speed/timelapse (`0.25×–8×`)
+/// and/or playback reversal (`reverse` / `areverse`), safely chaining `atempo` stages in `[0.5, 2.0]`.
+pub fn build_speed_reverse_filters(
+    speed_factor: f64,
+    reverse: bool,
+    has_video: bool,
+    has_audio: bool,
+) -> (Option<String>, Option<String>) {
+    let speed = if speed_factor.is_finite() {
+        speed_factor.clamp(0.25, 8.0)
+    } else {
+        1.0
+    };
+    let change_speed = (speed - 1.0).abs() > 0.01;
+    let vf = if has_video && (change_speed || reverse) {
+        let mut parts = Vec::new();
+        if change_speed {
+            parts.push(format!("setpts=PTS/{speed:.4}"));
+        }
+        if reverse {
+            parts.push("reverse".to_string());
+        }
+        Some(parts.join(","))
+    } else {
+        None
+    };
+
+    let af = if has_audio && (change_speed || reverse) {
+        let mut parts = Vec::new();
+        if change_speed {
+            let mut rem = speed;
+            while rem > 2.0 + 1e-4 {
+                parts.push("atempo=2.0".to_string());
+                rem /= 2.0;
+            }
+            while rem < 0.5 - 1e-4 {
+                parts.push("atempo=0.5".to_string());
+                rem /= 0.5;
+            }
+            parts.push(format!("atempo={rem:.4}"));
+        }
+        if reverse {
+            parts.push("areverse".to_string());
+        }
+        Some(parts.join(","))
+    } else {
+        None
+    };
+    (vf, af)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_speed_and_reverse(
+    tools: &ToolPaths,
+    clip_path: &Path,
+    speed_factor: f64,
+    reverse: bool,
+    has_video: bool,
+    has_audio: bool,
+    backend: HwEncodeBackend,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<(), MediaEngineError> {
+    let res = run_speed_and_reverse_once(
+        tools,
+        clip_path,
+        speed_factor,
+        reverse,
+        has_video,
+        has_audio,
+        backend,
+        cancel_rx,
+    )
+    .await;
+    if backend.is_gpu() && matches!(res, Err(MediaEngineError::ProcessFailed { .. })) {
+        tracing::warn!(
+            backend = backend.label(),
+            "GPU speed/reverse encode failed; transparently retrying with CPU libx264"
+        );
+        return run_speed_and_reverse_once(
+            tools,
+            clip_path,
+            speed_factor,
+            reverse,
+            has_video,
+            has_audio,
+            HwEncodeBackend::Cpu,
+            cancel_rx,
+        )
+        .await;
+    }
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_speed_and_reverse_once(
+    tools: &ToolPaths,
+    clip_path: &Path,
+    speed_factor: f64,
+    reverse: bool,
+    has_video: bool,
+    has_audio: bool,
+    backend: HwEncodeBackend,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<(), MediaEngineError> {
+    if *cancel_rx.borrow() {
+        return Err(MediaEngineError::Cancelled);
+    }
+    let (vf, af) = build_speed_reverse_filters(speed_factor, reverse, has_video, has_audio);
+    if vf.is_none() && af.is_none() {
+        return Ok(());
+    }
+    let mut tmp_guard = TempFileGuard::new(sibling_temp_output(clip_path));
+    let mut cmd = configure_command(&tools.ffmpeg);
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(clip_path);
+    if has_video {
+        cmd.args(["-map", "0:v:0"]);
+    }
+    if has_audio {
+        cmd.args(["-map", "0:a?"]);
+    }
+    if let Some(ref v_filter) = vf {
+        let enc_args = build_h264_encode_args(backend, 19, None);
+        cmd.args(["-vf", v_filter]).args(&enc_args);
+    } else if has_video {
+        cmd.args(["-c:v", "copy"]);
+    }
+    if let Some(ref a_filter) = af {
+        cmd.args(["-af", a_filter]);
+        let ext = output_ext(clip_path).to_ascii_lowercase();
+        if ext == "webm" {
+            cmd.args(["-c:a", "libopus", "-b:a", "160k"]);
+        } else {
+            cmd.args(["-c:a", "aac", "-b:a", "192k"]);
+        }
+    } else if has_audio {
+        cmd.args(["-c:a", "copy"]);
+    }
+    if is_mp4_family(clip_path) {
+        cmd.args(["-movflags", "+faststart"]);
+    }
+
+    let mut child = cmd
+        .arg(tmp_guard.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stderr_handle = child.stderr.take().map(|mut err_pipe| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut err_pipe, &mut buf).await;
+            String::from_utf8_lossy(&buf).trim().to_string()
+        })
+    });
+    let status = tokio::select! {
+        biased;
+        changed = cancel_rx.changed() => {
+            if changed.is_ok() && *cancel_rx.borrow() {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(MediaEngineError::Cancelled);
+            }
+            child.wait().await?
+        }
+        res = child.wait() => res?,
+    };
+    if !status.success() {
+        let stderr = match stderr_handle {
+            Some(h) => h.await.unwrap_or_default(),
+            None => String::new(),
+        };
+        return Err(MediaEngineError::ProcessFailed {
+            tool: "ffmpeg",
+            message: stderr,
+        });
+    }
+    replace_file(tmp_guard.path(), clip_path).await?;
+    tmp_guard.disarm();
+    Ok(())
+}
+
+/// Embeds a JPEG cover image into an MP4/MOV/M4V (`attached_pic` stream) or MKV (`-attach`)
+/// container with zero video or audio re-encoding (`-c copy`).
+async fn attach_cover_thumbnail(
+    tools: &ToolPaths,
+    clip_path: &Path,
+    cover_jpg: &Path,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<(), MediaEngineError> {
+    if *cancel_rx.borrow() {
+        return Err(MediaEngineError::Cancelled);
+    }
+    let mut tmp_guard = TempFileGuard::new(sibling_temp_output(clip_path));
+    let ext = output_ext(clip_path).to_ascii_lowercase();
+    let mut cmd = configure_command(&tools.ffmpeg);
+    if ext == "mkv" {
+        cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+            .arg(clip_path)
+            .args(["-map", "0", "-c", "copy", "-attach"])
+            .arg(cover_jpg)
+            .args([
+                "-metadata:s:t",
+                "mimetype=image/jpeg",
+                "-metadata:s:t",
+                "filename=cover.jpg",
+            ]);
+    } else {
+        cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+            .arg(clip_path)
+            .arg("-i")
+            .arg(cover_jpg)
+            .args([
+                "-map",
+                "0",
+                "-map",
+                "1:v:0",
+                "-c",
+                "copy",
+                "-c:v:1",
+                "mjpeg",
+                "-disposition:v:1",
+                "attached_pic",
+                "-movflags",
+                "+faststart",
+            ]);
     }
 
     let mut child = cmd
@@ -2374,5 +2721,20 @@ mod tests {
         assert!(build_shorts_9x16_filter(1.0).contains("'(iw-ow)*1.0000'"));
         assert!(build_shorts_9x16_filter(99.0).contains("'(iw-ow)*1.0000'"));
         assert!(build_shorts_9x16_filter(f32::NAN).contains("'(iw-ow)*0.5000'"));
+    }
+
+    #[test]
+    fn test_speed_and_reverse_filter_builder_chains_atempo_safely() {
+        assert_eq!(
+            build_speed_reverse_filters(1.0, false, true, true),
+            (None, None)
+        );
+        let (vf4, af4) = build_speed_reverse_filters(4.0, false, true, true);
+        assert_eq!(vf4.as_deref(), Some("setpts=PTS/4.0000"));
+        assert_eq!(af4.as_deref(), Some("atempo=2.0,atempo=2.0000"));
+
+        let (vf_rev, af_rev) = build_speed_reverse_filters(0.5, true, true, true);
+        assert_eq!(vf_rev.as_deref(), Some("setpts=PTS/0.5000,reverse"));
+        assert_eq!(af_rev.as_deref(), Some("atempo=0.5000,areverse"));
     }
 }

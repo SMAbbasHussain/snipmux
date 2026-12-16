@@ -30,6 +30,9 @@ pub enum ExportModalAction {
     ToggleMixAudioTracks(bool),
     ToggleNormalizeLufs(bool),
     ToggleHwEncode(bool),
+    SetSpeedFactor(f64),
+    ToggleReverse(bool),
+    ToggleEmbedCoverFrame(bool),
     StartExport,
     CancelExport,
     Close,
@@ -69,6 +72,9 @@ pub fn view<'a, Message: Clone + 'a>(
     audio_options: &'a AudioProcessingOptions,
     use_hw_encode: bool,
     detected_hw_badge: Option<&'a str>,
+    speed_factor: f64,
+    reverse: bool,
+    embed_cover_frame: bool,
     phase: &'a ExportPhase,
     on_action: impl Fn(ExportModalAction) -> Message + Copy + 'a,
 ) -> Element<'a, Message> {
@@ -418,6 +424,71 @@ pub fn view<'a, Message: Clone + 'a>(
         .spacing(8)
         .align_y(Alignment::Center);
         body = body.push(setting_row("GPU encode", hw_row.into()));
+    }
+
+    if !export_preset.is_audio_only() {
+        let mut speed_btns = row![].spacing(2);
+        for &(rate, lbl) in &[
+            (0.5_f64, "0.5×"),
+            (1.0_f64, "1×"),
+            (2.0_f64, "2×"),
+            (4.0_f64, "4×"),
+            (8.0_f64, "8×"),
+        ] {
+            let active = (speed_factor - rate).abs() < 0.05;
+            speed_btns = speed_btns.push(hint::tip_top(
+                button(text(lbl).size(10.5).font(if active {
+                    theme::FONT_MONO_SEMIBOLD
+                } else {
+                    Font::MONOSPACE
+                }))
+                .padding([4, 8])
+                .style(theme::segmented_item(active))
+                .on_press_maybe(
+                    (!is_running).then(|| on_action(ExportModalAction::SetSpeedFactor(rate))),
+                ),
+                "Export Speed / Timelapse",
+                "Keep 1× for zero-reencode stream copy, or choose 0.5× slow-mo / 2×–8× timelapse.",
+                None,
+            ));
+        }
+        let speed_ctrl = row![
+            container(speed_btns)
+                .padding(2)
+                .style(theme::segmented_track),
+            checkbox(reverse)
+                .label("Reverse")
+                .on_toggle_maybe(
+                    (!is_running)
+                        .then_some(move |v| on_action(ExportModalAction::ToggleReverse(v))),
+                )
+                .size(14)
+                .text_size(11.5)
+                .style(theme::studio_checkbox),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+        body = body.push(setting_row("Speed / Rev", speed_ctrl.into()));
+    }
+
+    if has_video_stream
+        && !export_preset.is_image_animation()
+        && !export_preset.is_audio_only()
+        && matches!(
+            export_preset.fixed_extension().unwrap_or(container_ext),
+            "mp4" | "mov" | "m4v" | "mkv"
+        )
+    {
+        let cover_toggle = checkbox(embed_cover_frame)
+            .label("Embed current playhead frame as cover thumbnail (lossless)")
+            .on_toggle_maybe(
+                (!is_running)
+                    .then_some(move |v| on_action(ExportModalAction::ToggleEmbedCoverFrame(v))),
+            )
+            .size(14)
+            .text_size(11.5)
+            .style(theme::studio_checkbox);
+        body = body.push(setting_row("Cover art", cover_toggle.into()));
     }
 
     if export_preset == ExportPreset::LosslessCopy {

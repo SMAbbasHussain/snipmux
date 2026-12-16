@@ -1231,3 +1231,107 @@ async fn test_hw_encode_auto_detection_and_transparent_fallback() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn test_speed_timelapse_reverse_and_attached_cover_thumbnail() {
+    let tools = ToolPaths::discover(None).expect("ffmpeg/ffprobe must be installed");
+    let dir = std::env::temp_dir().join("snipmux_speed_cover_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let input = dir.join("src_4s.mp4");
+    let st = Command::new(&tools.ffmpeg)
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=25:duration=4",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=4",
+            "-c:v",
+            "libx264",
+            "-g",
+            "25",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            input.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    let info = probe_media(&tools, &input).await.unwrap();
+    let cuts = CutList::new(info.duration);
+    let eff = cuts.effective_cut_ranges(&info.keyframes, SnapMode::PreviousKeyframe);
+
+    // 1. 2x Timelapse + Reverse -> ~2.0s valid playable output!
+    let speed_out = dir.join("timelapse_rev.mp4");
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let (_c, crx) = watch::channel(false);
+    run_lossless_export(
+        &tools,
+        ExportRequest {
+            input: input.clone(),
+            output: speed_out.clone(),
+            segments: eff.clone(),
+            smart_cut_hints: SmartCutCodecHints::from_media_info(&info),
+            selected_streams: info.default_selected_streams(),
+            mode: ExportMode::Merge,
+            speed_factor: 2.0,
+            reverse: true,
+            ..ExportRequest::default()
+        },
+        tx,
+        crx,
+    )
+    .await
+    .unwrap();
+    let speed_info = probe_with_ffprobe(&tools, &speed_out).await.unwrap();
+    assert!(
+        (speed_info.duration.as_secs_f64() - 2.0).abs() < 0.45,
+        "2x speed on 4s clip should be ~2s, got {:.2}s",
+        speed_info.duration.as_secs_f64()
+    );
+
+    // 2. Zero-reencode lossless cut + embedded cover thumbnail (`attached_pic`)!
+    let cover_out = dir.join("with_cover.mp4");
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    let (_c2, crx2) = watch::channel(false);
+    run_lossless_export(
+        &tools,
+        ExportRequest {
+            input,
+            output: cover_out.clone(),
+            segments: eff,
+            smart_cut_hints: SmartCutCodecHints::from_media_info(&info),
+            selected_streams: info.default_selected_streams(),
+            mode: ExportMode::Merge,
+            cover_frame_pts: Some(TimestampUs::from_millis(1_500)),
+            ..ExportRequest::default()
+        },
+        tx2,
+        crx2,
+    )
+    .await
+    .unwrap();
+    let cover_info = probe_with_ffprobe(&tools, &cover_out).await.unwrap();
+    let has_mjpeg_cover = cover_info
+        .tracks
+        .iter()
+        .any(|t| t.kind == media_core::TrackKind::Other && t.codec_name == "mjpeg");
+    assert!(
+        has_mjpeg_cover,
+        "expected embedded mjpeg attached_pic cover track in MP4, got: {:?}",
+        cover_info.tracks
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -67,6 +67,9 @@ pub struct ExportSnapshot {
     pub video_effects: VideoEffects,
     pub audio_options: AudioProcessingOptions,
     pub use_hw_encode: bool,
+    pub speed_factor: f64,
+    pub reverse: bool,
+    pub cover_frame_pts: Option<TimestampUs>,
     pub metadata: ContainerMetadata,
     pub write_chapters: bool,
 }
@@ -275,6 +278,9 @@ pub struct AppState {
     recoverable_autosave: Option<(PathBuf, PathBuf)>,
     export_metadata: ContainerMetadata,
     export_write_chapters: bool,
+    export_speed_factor: f64,
+    export_reverse: bool,
+    export_embed_cover: bool,
     subtitle_export: SubtitleExportMode,
     caption_style: CaptionStylePreset,
     export_phase: ExportPhase,
@@ -406,6 +412,9 @@ impl AppState {
             recoverable_autosave,
             export_metadata: ContainerMetadata::default(),
             export_write_chapters: true,
+            export_speed_factor: 1.0,
+            export_reverse: false,
+            export_embed_cover: false,
             subtitle_export: SubtitleExportMode::None,
             caption_style: prefs.caption_style,
             export_phase: ExportPhase::Ready,
@@ -977,6 +986,9 @@ impl AppState {
                 self.shorts_crop_x = 0.0;
                 self.video_effects.clear();
                 self.audio_options.track_gains_db.clear();
+                self.export_speed_factor = 1.0;
+                self.export_reverse = false;
+                self.export_embed_cover = false;
                 if self.overlay_mode != ViewportOverlayMode::Guide9x16 {
                     self.overlay_mode = ViewportOverlayMode::Off;
                 }
@@ -2406,6 +2418,18 @@ impl AppState {
                     self.persist_prefs();
                     Task::none()
                 }
+                ExportModalAction::SetSpeedFactor(rate) => {
+                    self.export_speed_factor = rate.clamp(0.25, 8.0);
+                    Task::none()
+                }
+                ExportModalAction::ToggleReverse(enabled) => {
+                    self.export_reverse = enabled;
+                    Task::none()
+                }
+                ExportModalAction::ToggleEmbedCoverFrame(enabled) => {
+                    self.export_embed_cover = enabled;
+                    Task::none()
+                }
                 ExportModalAction::Close => {
                     if !matches!(
                         self.export_phase,
@@ -2457,6 +2481,9 @@ impl AppState {
                         video_effects: self.video_effects.clone(),
                         audio_options: self.audio_options.clone(),
                         use_hw_encode: self.hw_encode,
+                        speed_factor: self.export_speed_factor,
+                        reverse: self.export_reverse,
+                        cover_frame_pts: self.export_embed_cover.then_some(sess.playhead),
                         metadata: self.export_metadata.clone(),
                         write_chapters: self.export_write_chapters,
                     };
@@ -2569,6 +2596,9 @@ impl AppState {
                     video_effects: snapshot.video_effects,
                     audio_options: snapshot.audio_options,
                     use_hw_encode: snapshot.use_hw_encode,
+                    speed_factor: snapshot.speed_factor,
+                    reverse: snapshot.reverse,
+                    cover_frame_pts: snapshot.cover_frame_pts,
                 };
 
                 Task::perform(
@@ -4437,6 +4467,9 @@ impl AppState {
                 &self.audio_options,
                 self.hw_encode,
                 self.detected_hw_badge.as_deref(),
+                self.export_speed_factor,
+                self.export_reverse,
+                self.export_embed_cover,
                 &self.export_phase,
                 Message::ExportModal,
             );
@@ -6760,5 +6793,15 @@ mod tests {
             true,
         )));
         assert!(app.hw_encode);
+
+        // Speed/timelapse, reverse, and lossless cover art toggle.
+        let _ = app.update(Message::ExportModal(ExportModalAction::SetSpeedFactor(4.0)));
+        let _ = app.update(Message::ExportModal(ExportModalAction::ToggleReverse(true)));
+        let _ = app.update(Message::ExportModal(
+            ExportModalAction::ToggleEmbedCoverFrame(true),
+        ));
+        assert!((app.export_speed_factor - 4.0).abs() < 0.01);
+        assert!(app.export_reverse);
+        assert!(app.export_embed_cover);
     }
 }
