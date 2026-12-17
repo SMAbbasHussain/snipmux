@@ -98,3 +98,21 @@ cargo run --release -p media-engine --example perf_bench
 - **Bottleneck:** `spawn_waveform_extraction` cloned the entire `PeakPyramid` every fixed `80 ms` even on multi-hour recordings where the level-0 vector grows to hundreds of thousands of buckets.
 - **Fix:** Scaled the progressive publish cadence with bucket count (`80 ms` for `< 1,000` buckets, `160 ms` for `< 10,000`, `300 ms` beyond that) while still emitting the final finished snapshot immediately on EOF.
 - **Decision:** **KEPT.**
+
+---
+
+## v0.8.1 Full-Workspace Audit & Binary Slimming (`--release`)
+
+Measured on the same 8-thread Windows 11 laptop (`Rust 1.100.1`, `ffmpeg 8.1.2`, `ffprobe 9.0.1`) comparing `v0.8.0` (`52168e29`) against `v0.8.1` (`iced` `default-features = false` + `image-without-codecs`, `lto = true`, `panic = "abort"`, feature-gated `media-engine` for `snipmux-cli`, streaming MP4 `moov` parser, 6-LOD `PeakPyramid`, fused single-pass export/post-mux, and virtualized UI):
+
+| Metric / Benchmark | `v0.8.0` (`52168e29`) | `v0.8.1` | Delta |
+| --- | ---: | ---: | ---: |
+| Stripped `snipmux.exe` release binary | `22.35 MiB` | **`14.08 MiB`** | **−37.0% (−8.27 MiB)** |
+| Stripped `snipmux-cli.exe` (workspace / standalone `-p`) | `2.54 MiB` | **`1.44 MiB` / `1.43 MiB`** | **−43.1% / −43.6%** |
+| Normal runtime crates (`snipmux` / `snipmux-cli`) | `437` / `153` | **`367` / `35`** | **−16.0% / −77.1%** |
+| 60s 1080p MP4 index (`112.2 MB`, `probe_bench`) | `0.81 ms` (`189.5×`) | **`0.21 ms` (`1,169.7×`)** | **3.86× faster** |
+| 6-segment 1080p Lossless Separate (`perf_bench`) | `258.9 ms` | **`217.5 ms`** | **−16.0%** |
+| 4-segment 1080p Mid-GOP Smart Cut Merge (`perf_bench`) | `4,064.9 ms` | **`3,580.4 ms`** | **−11.9%** |
+| 1-hour `PeakPyramid` ingest (`28.8M` PCM samples, 6 LODs) | `88.8 ms` | **`78.8 ms`** | **−11.3%** |
+| 5,000-cue Subtitle Linter (`SubtitleTrack::lint`) | `1.09 ms` | **`0.64 ms`** | **−41.3%** |
+| 20-segment Subtitle Remap (`5,000 → 2,400` cues) | `0.62 ms` | **`0.51 ms`** | **−17.7%** |

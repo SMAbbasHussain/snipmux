@@ -7,7 +7,7 @@
 [![CI](https://github.com/SMAbbasHussain/snipmux/actions/workflows/ci.yml/badge.svg)](https://github.com/SMAbbasHussain/snipmux/actions/workflows/ci.yml)
 [![GitHub Release](https://img.shields.io/github/v/release/SMAbbasHussain/snipmux?color=2dd4bf)](https://github.com/SMAbbasHussain/snipmux/releases/latest)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-2dd4bf.svg)](LICENSE-MIT)
-[![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-f59e0b.svg)](https://www.rust-lang.org)
+[![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-f59e0b.svg)](https://www.rust-lang.org)
 [![Platforms: Windows & Linux](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-38bdf8.svg)](#download-prebuilt-binaries)
 
 *Cut, Smart-Cut, auto-trim silences, transcode to AV1/ProRes/H.265/HDR→SDR, edit bilingual SRT/VTT/ASS subtitles, run local Whisper word-level Karaoke, and remux multi-gigabyte videos—without shipping a 250 MB Chromium runtime.*
@@ -28,11 +28,11 @@ Desktop video trimmers typically force an uncomfortable trade-off: **Electron wr
 
 | Capability | SnipMux (Pure Rust + `wgpu`) | Typical Electron Trimmer | Legacy Native GUI |
 |---|---|---|---|
-| **Binary Footprint** | **~22.3 MiB** single native executable (`2.5 MiB` CLI) | 150–250+ MB Chromium bundle | 30–100 MB |
+| **Binary Footprint** | **~14.1 MiB** single native executable (`1.4 MiB` CLI) | 150–250+ MB Chromium bundle | 30–100 MB |
 | **MP4 / MKV Open & Keyframes** | **< 1 ms** pure-Rust zero-scan parser | Spawns `ffprobe` / media scans | Slow full-file index |
 | **Idle CPU (Paused Session)** | **0.0%** (0 wakeups/sec + auto-reaping scrub pipe) | Continuous Chromium + renderer ticks | Polled timers |
 | **Video Rendering & Scrubbing** | **GPU WGSL YUV420p shader** + warm scrub pipe & 64 MB LRU cache | Browser `<video>` / codec limits | CPU blit / dated UI |
-| **Audio Waveform & Timeline** | **4-LOD peak pyramid + 2-layer GPU-cached canvas** | Canvas / WebAudio bottlenecks | Often absent or static |
+| **Audio Waveform & Timeline** | **6-LOD peak pyramid + 2-layer GPU-cached canvas** | Canvas / WebAudio bottlenecks | Often absent or static |
 | **Cutting, Muxing & Transcode** | **Parallel `-c copy`, Smart Cut, external tracks, Demux All, AV1/ProRes/HDR→SDR** | Sequential / experimental | Separate muxer & encoder |
 | **Subtitles & Local AI** | **SRT/VTT/ASS, Bilingual, CPS lint & offline Whisper `-ojf` Karaoke** | External tools required | Separate subtitle app |
 | **Build Friction** | **`cargo build`** (zero `vcpkg` / C `libav*` headers) | Node + Electron + native addons | Complex C++/Qt toolchains |
@@ -53,7 +53,7 @@ Measured on an 8-thread Windows 11 laptop (`Intel Iris Xe` via Vulkan/DX12) usin
 | **10,000× `active_cues_at` (5,000 cues)** | **1.06 ms** | `30.76 ms` linear scan (**29.0× faster**) |
 | **5,000-cue subtitle CPS/overlap lint** | **0.72 ms** | `2.43 ms` baseline (**3.38× faster**, zero-alloc) |
 | **Paused/idle CPU (720p video + waveform + subs)** | **0.0 ms / 2.5 s** | **0 wakeups/sec** adaptive subscription |
-| **Stripped release binary** (`snipmux.exe`, `v0.8.0`) | **22.35 MiB** (`2.54 MiB` CLI) | Single native executable (embedded SVG icons) |
+| **Stripped release binary** (`snipmux.exe`, `v0.8.1`) | **14.08 MiB** (`1.44 MiB` CLI) | −37.0% GUI / −43.1% CLI vs `v0.8.0` (single native exe) |
 | **Orphan FFmpeg processes** (rapid scrub / close) | **0** | `kill_on_drop` + latest-wins actor |
 
 Reproduce both benchmarks locally:
@@ -125,7 +125,7 @@ Grab the latest stripped **Windows** (`.zip`) or **Linux** (`.deb` / `.tar.gz`) 
 - **Linux (`x86_64` Debian/Ubuntu):** Install the `.deb` package (`sudo apt install ./snipmux_*_amd64.deb`, which pulls `ffmpeg` automatically) or extract `snipmux-v*-linux-x86_64.tar.gz`.
 
 ### Prerequisites (Building from Source)
-- **Rust** `1.85+` (`rustup`, `cargo`)
+- **Rust** `1.88+` (`rustup`, `cargo`)
 - **`ffmpeg` & `ffprobe`** on `PATH` (or placed beside the `snipmux` binary, or configured via `SNIPMUX_FFMPEG` / `SNIPMUX_FFPROBE`)
 - *(Optional, for offline AI subtitles)* `whisper-cli` on `PATH` (or `SNIPMUX_WHISPER_CLI`) plus any local GGML `.bin` model (e.g. `ggml-base.en.bin`)
 
@@ -213,7 +213,7 @@ flowchart LR
     Core -->|"O(log N) SRT/VTT/ASS + Linter"| Subs["SubtitleTrack + SmartCutPlan"]
     File -->|"Fallback / Decode / Parallel Copy"| Engine["media-engine (Async Tokio)"]
     Engine -->|"Coalesced YUV420p"| GPU["app: WGSL Video Shader (wgpu)"]
-    Engine -->|"8 kHz PCM Stream"| Wave["media-core: 4-LOD PeakPyramid"]
+    Engine -->|"8 kHz PCM Stream"| Wave["media-core: 6-LOD PeakPyramid"]
     Engine -->|"cpal MasterClock"| UI["app: Iced 0.14 (2-Layer Cached Canvas)"]
     Engine -->|"16 kHz WAV -> whisper-cli / whisper-rs"| Subs
     Index --> UI
