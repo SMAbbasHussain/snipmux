@@ -1,14 +1,22 @@
+#[cfg(feature = "audio")]
 use crate::discovery::{ToolPaths, configure_command};
+#[cfg(feature = "audio")]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use media_core::TimestampUs;
-use std::collections::VecDeque;
+#[cfg(feature = "audio")]
 use std::path::PathBuf;
+#[cfg(feature = "audio")]
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "audio")]
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+#[cfg(feature = "audio")]
 use tokio::io::AsyncReadExt;
-use tokio::sync::{Notify, watch};
+use tokio::sync::Notify;
+#[cfg(feature = "audio")]
+use tokio::sync::watch;
 
 /// Thread-safe monotonic playback clock shared by audio playback, video pacing, and the UI playhead.
 /// Uses a single mutex-protected state so `seek`, `arm_playback`, `play_from`, `pause`, and
@@ -64,6 +72,9 @@ impl MasterClock {
     }
 
     pub fn set_rate(&self, rate: f64) {
+        if !rate.is_finite() {
+            return;
+        }
         let clamped = rate.clamp(0.25, 4.0);
         if let Ok(mut guard) = self.state.lock() {
             let now_pts = Self::compute_pts(&guard);
@@ -261,8 +272,11 @@ impl MasterClock {
 }
 
 /// Builds a valid FFmpeg `atempo` filter chain for any rate in `[0.25, 4.0]`.
-/// Returns `None` at `1.0x` so normal playback runs with zero extra filter overhead.
+/// Returns `None` at `1.0x` (or non-finite input) so normal playback runs with zero extra filter overhead.
 pub fn build_atempo_filter(rate: f64) -> Option<String> {
+    if !rate.is_finite() {
+        return None;
+    }
     let mut r = rate.clamp(0.25, 4.0);
     if (r - 1.0).abs() < 0.005 {
         return None;
@@ -280,13 +294,174 @@ pub fn build_atempo_filter(rate: f64) -> Option<String> {
     Some(stages.join(","))
 }
 
-/// Real-time `cpal` audio playback backed by an async FFmpeg PCM feeder pipe.
+/// Zero-unsafe, lock-free fixed-capacity SPSC ring buffer for real-time audio callbacks.
+///
+/// Safety / concurrency invariant:
+/// - Only the single async FFmpeg feeder holding `producer_lock` mutates `write_pos`, `floor_pos`,
+///   and writes into `slots`.
+/// - Only the single OS `cpal` render callback thread mutates `read_pos` and reads `slots`.
+/// - `write_pos.wrapping_sub(read_pos) <= slots.len()` is preserved on every push, guaranteeing
+///   `floor_pos` always lies cleanly in `[read_pos, write_pos]`.
+/// - The consumer always reads/skips whole interleaved frames (`feed_channels` samples) so stereo
+///   L/R alignment can never invert on partial reads or underruns.
+#[cfg(feature = "audio")]
+struct SpscAudioRing {
+    slots: Box<[AtomicU32]>,
+    mask: usize,
+    write_pos: AtomicUsize,
+    read_pos: AtomicUsize,
+    floor_pos: AtomicUsize,
+    /// Counts audio frames emitted as silence during a mid-playback underrun so delayed PCM frames
+    /// arriving afterward are skipped to restore tight A/V lip-sync automatically.
+    underrun_frames: AtomicU64,
+}
+
+#[cfg(feature = "audio")]
+impl SpscAudioRing {
+    fn new(min_capacity: usize) -> Self {
+        let cap = min_capacity.max(16_384).next_power_of_two();
+        let slots: Vec<AtomicU32> = (0..cap).map(|_| AtomicU32::new(0)).collect();
+        Self {
+            slots: slots.into_boxed_slice(),
+            mask: cap - 1,
+            write_pos: AtomicUsize::new(0),
+            read_pos: AtomicUsize::new(0),
+            floor_pos: AtomicUsize::new(0),
+            underrun_frames: AtomicU64::new(0),
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Marks all previously written samples as stale for a new playback session.
+    /// Must only be called by the serialized producer.
+    fn flush_for_new_playback(&self) {
+        let w = self.write_pos.load(Ordering::Relaxed);
+        self.floor_pos.store(w, Ordering::Release);
+        self.underrun_frames.store(0, Ordering::Release);
+    }
+
+    /// Returns how many samples can be pushed right now while respecting both physical ring size
+    /// and the logical `max_buffered` cap.
+    fn available_to_push(&self, max_buffered: usize) -> usize {
+        let cap = self.slots.len();
+        let w = self.write_pos.load(Ordering::Relaxed);
+        let r = self.read_pos.load(Ordering::Acquire);
+        let floor = self.floor_pos.load(Ordering::Acquire);
+        let physical_used = w.wrapping_sub(r);
+        let physical_free = cap.saturating_sub(physical_used);
+        let logical_used = if floor.wrapping_sub(r) <= cap {
+            w.wrapping_sub(floor)
+        } else {
+            physical_used
+        };
+        let logical_free = max_buffered.saturating_sub(logical_used);
+        physical_free.min(logical_free)
+    }
+
+    /// Pushes interleaved little-endian `f32` PCM bytes (already aligned to `4 * channels`).
+    /// Returns the number of `f32` samples written.
+    fn push_le_f32_bytes(&self, bytes: &[u8], max_samples: usize) -> usize {
+        let count = (bytes.len() / 4).min(max_samples);
+        if count == 0 {
+            return 0;
+        }
+        let mut w = self.write_pos.load(Ordering::Relaxed);
+        for &chunk in bytes[..count * 4].as_chunks::<4>().0 {
+            let bits = u32::from_le_bytes(chunk);
+            // Scrub any NaN/Inf sample before entering the OS audio mixer.
+            let val = f32::from_bits(bits);
+            let safe_bits = if val.is_finite() { bits } else { 0 };
+            self.slots[w & self.mask].store(safe_bits, Ordering::Relaxed);
+            w = w.wrapping_add(1);
+        }
+        self.write_pos.store(w, Ordering::Release);
+        count
+    }
+
+    /// Consumer-side helper: advances `read_pos` to `floor_pos` if a new playback flushed older samples.
+    fn sync_floor(&self) -> usize {
+        let mut r = self.read_pos.load(Ordering::Relaxed);
+        let floor = self.floor_pos.load(Ordering::Acquire);
+        let diff = floor.wrapping_sub(r);
+        if diff > 0 && diff <= self.slots.len() {
+            r = floor;
+            self.read_pos.store(r, Ordering::Release);
+        }
+        r
+    }
+
+    /// Consumer-side lock-free frame reader. Always pops complete `feed_channels`-wide frames,
+    /// applies underrun catch-up skipping to prevent permanent A/V drift, and calls `write_sample`
+    /// for each output channel slot.
+    fn pop_output_frames<F>(
+        &self,
+        out_frames: usize,
+        out_channels: usize,
+        feed_channels: usize,
+        max_catchup_frames: u64,
+        mut write_frame: F,
+    ) where
+        F: FnMut(usize, &[f32]),
+    {
+        let mut r = self.sync_floor();
+        let w = self.write_pos.load(Ordering::Acquire);
+        let mut avail_frames = w.wrapping_sub(r) / feed_channels;
+
+        // If a prior disk/CPU stall caused silence frames to be output while MasterClock kept running,
+        // skip the matching number of delayed frames so audio snaps right back into A/V lip-sync.
+        let missed = self.underrun_frames.load(Ordering::Relaxed);
+        if missed > 0 && avail_frames > 0 {
+            let skip = (missed as usize).min(avail_frames);
+            r = r.wrapping_add(skip * feed_channels);
+            avail_frames -= skip;
+            self.underrun_frames
+                .fetch_sub(skip as u64, Ordering::Relaxed);
+        }
+
+        let to_read = out_frames.min(avail_frames);
+        let mut frame_buf = [0.0f32; 2];
+        let copy_ch = feed_channels.min(frame_buf.len()).min(out_channels);
+
+        for frame_idx in 0..to_read {
+            for ch in 0..feed_channels {
+                let s = f32::from_bits(self.slots[r & self.mask].load(Ordering::Relaxed));
+                r = r.wrapping_add(1);
+                if let Some(slot) = frame_buf.get_mut(ch) {
+                    *slot = s;
+                }
+            }
+            write_frame(frame_idx, &frame_buf[..copy_ch]);
+        }
+
+        if to_read < out_frames {
+            let short = (out_frames - to_read) as u64;
+            let prev = self.underrun_frames.load(Ordering::Relaxed);
+            let next = prev.saturating_add(short).min(max_catchup_frames);
+            self.underrun_frames.store(next, Ordering::Relaxed);
+            let zeros = [0.0f32; 2];
+            for frame_idx in to_read..out_frames {
+                write_frame(frame_idx, &zeros[..copy_ch]);
+            }
+        }
+
+        self.read_pos.store(r, Ordering::Release);
+    }
+}
+
+/// Real-time `cpal` audio playback backed by an async FFmpeg PCM feeder pipe and a lock-free SPSC ring.
 /// Gracefully degrades to silent wall-clock playback if no audio output device is available.
+#[cfg(feature = "audio")]
 pub struct AudioPlayer {
     clock: MasterClock,
-    buffer: Arc<Mutex<VecDeque<f32>>>,
+    ring: Arc<SpscAudioRing>,
+    producer_lock: Arc<tokio::sync::Mutex<()>>,
     playback_gen: Arc<AtomicU64>,
     volume_bits: Arc<AtomicU32>,
+    stream_errored: Arc<AtomicBool>,
+    silent_mode: bool,
     gain: f32,
     muted: bool,
     sample_rate: u32,
@@ -295,21 +470,28 @@ pub struct AudioPlayer {
     cancel_tx: Option<watch::Sender<bool>>,
 }
 
+#[cfg(feature = "audio")]
 static CPAL_INIT_LOCK: Mutex<()> = Mutex::new(());
 
+#[cfg(feature = "audio")]
 impl AudioPlayer {
     pub fn new(clock: MasterClock) -> Self {
-        let buffer: Arc<Mutex<VecDeque<f32>>> =
-            Arc::new(Mutex::new(VecDeque::with_capacity(65_536)));
         let volume_bits = Arc::new(AtomicU32::new(1.0f32.to_bits()));
-        let (stream, sample_rate, feed_channels) =
-            init_cpal_output(buffer.clone(), volume_bits.clone(), clock.running_flag());
+        let stream_errored = Arc::new(AtomicBool::new(false));
+        let (stream, ring, sample_rate, feed_channels) = init_cpal_output(
+            volume_bits.clone(),
+            clock.running_flag(),
+            stream_errored.clone(),
+        );
 
         Self {
             clock,
-            buffer,
+            ring,
+            producer_lock: Arc::new(tokio::sync::Mutex::new(())),
             playback_gen: Arc::new(AtomicU64::new(1)),
             volume_bits,
+            stream_errored,
+            silent_mode: false,
             gain: 1.0,
             muted: false,
             sample_rate,
@@ -324,9 +506,12 @@ impl AudioPlayer {
     pub fn new_silent(clock: MasterClock) -> Self {
         Self {
             clock,
-            buffer: Arc::new(Mutex::new(VecDeque::new())),
+            ring: Arc::new(SpscAudioRing::new(16_384)),
+            producer_lock: Arc::new(tokio::sync::Mutex::new(())),
             playback_gen: Arc::new(AtomicU64::new(1)),
             volume_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            stream_errored: Arc::new(AtomicBool::new(false)),
+            silent_mode: true,
             gain: 1.0,
             muted: false,
             sample_rate: 48_000,
@@ -345,6 +530,9 @@ impl AudioPlayer {
     }
 
     pub fn set_volume(&mut self, volume: f32) {
+        if !volume.is_finite() {
+            return;
+        }
         self.gain = volume.clamp(0.0, 1.5);
         self.sync_effective_gain();
     }
@@ -359,6 +547,24 @@ impl AudioPlayer {
         self.volume_bits.store(eff.to_bits(), Ordering::Relaxed);
     }
 
+    fn reinit_output_stream(&mut self) {
+        if self.silent_mode {
+            return;
+        }
+        self.stream = None;
+        self.stream_errored.store(false, Ordering::Release);
+        let (stream, ring, sample_rate, feed_channels) = init_cpal_output(
+            self.volume_bits.clone(),
+            self.clock.running_flag(),
+            self.stream_errored.clone(),
+        );
+        self.stream = stream;
+        self.ring = ring;
+        self.sample_rate = sample_rate;
+        self.feed_channels = feed_channels;
+        self.producer_lock = Arc::new(tokio::sync::Mutex::new(()));
+    }
+
     pub fn play_from(
         &mut self,
         tools: ToolPaths,
@@ -366,6 +572,11 @@ impl AudioPlayer {
         audio_stream_idx: Option<usize>,
         from: TimestampUs,
     ) {
+        if !self.silent_mode
+            && (self.stream.is_none() || self.stream_errored.load(Ordering::Acquire))
+        {
+            self.reinit_output_stream();
+        }
         let epoch = self.clock.arm_playback(
             from,
             false,
@@ -384,16 +595,35 @@ impl AudioPlayer {
     ) {
         self.stop_feeder();
         let my_gen = self.playback_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        self.clear_buffer();
 
         let Some(stream_idx) = audio_stream_idx else {
             self.clock.mark_audio_ready(epoch);
             return;
         };
-        if let Some(ref s) = self.stream {
-            // Stream callback stays silent & preserves prerolled PCM until `MasterClock` releases.
-            let _ = s.play();
-        } else {
+
+        // Recover automatically if the OS output device was unplugged/invalidated since last playback.
+        if !self.silent_mode
+            && (self.stream.is_none() || self.stream_errored.swap(false, Ordering::AcqRel))
+        {
+            self.reinit_output_stream();
+        }
+
+        let started_ok = match self.stream.as_ref() {
+            Some(s) => match s.play() {
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::warn!("cpal stream.play() failed ({err}); re-initializing output");
+                    self.reinit_output_stream();
+                    self.stream
+                        .as_ref()
+                        .is_some_and(|new_s| new_s.play().is_ok())
+                }
+            },
+            None => false,
+        };
+        if !started_ok {
+            // Degrade cleanly to silent wall-clock playback without spawning an orphaned FFmpeg feeder.
+            self.stream = None;
             self.clock.mark_audio_ready(epoch);
             return;
         }
@@ -401,26 +631,49 @@ impl AudioPlayer {
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         self.cancel_tx = Some(cancel_tx);
 
-        let buffer = self.buffer.clone();
+        let ring = self.ring.clone();
+        let producer_lock = self.producer_lock.clone();
         let playback_gen = self.playback_gen.clone();
         let clock = self.clock.clone();
         let sample_rate = self.sample_rate;
-        let channels = self.feed_channels;
+        let channels = self.feed_channels.max(1);
         let atempo_filter = build_atempo_filter(self.clock.rate());
-        // Cap ring buffer to ~0.75 seconds of audio to prevent unbounded RAM usage.
-        let max_samples = (sample_rate as usize) * (channels as usize) * 3 / 4;
+        // Cap buffered audio to ~0.75s with a safe minimum floor so low sample rates never deadlock.
+        let max_samples = ((sample_rate as usize) * (channels as usize) * 3 / 4)
+            .max(8_192)
+            .min(ring.capacity());
+        let frame_bytes = 4 * (channels as usize);
 
         tokio::spawn(async move {
             let mut signaled_ready = false;
+
+            // Serialize producer access to the SPSC ring so any previous cancelled feeder exits first.
+            let _prod_guard = tokio::select! {
+                biased;
+                changed = cancel_rx.changed() => {
+                    if changed.is_err() || *cancel_rx.borrow() {
+                        clock.mark_audio_ready(epoch);
+                        return;
+                    }
+                    producer_lock.lock().await
+                }
+                g = producer_lock.lock() => g,
+            };
+            if *cancel_rx.borrow() || playback_gen.load(Ordering::SeqCst) != my_gen {
+                clock.mark_audio_ready(epoch);
+                return;
+            }
+            ring.flush_for_new_playback();
+
             let mut cmd = configure_command(&tools.ffmpeg);
             cmd.args([
                 "-hide_banner",
                 "-loglevel",
                 "error",
                 "-probesize",
-                "524288",
+                "4194304",
                 "-analyzeduration",
-                "500000",
+                "2000000",
                 "-ss",
                 &from.format_ffmpeg_secs(),
                 "-i",
@@ -457,72 +710,81 @@ impl AudioPlayer {
             };
 
             let mut raw = vec![0u8; 16_384];
-            let mut combined = Vec::<u8>::with_capacity(16_388);
-            let mut leftover = Vec::<u8>::with_capacity(4);
-            let mut samples = Vec::<f32>::with_capacity(4_096);
+            let mut leftover_len: usize = 0;
+            let mut read_err = false;
+            let mut cancel_open = true;
 
             'feed: loop {
                 tokio::select! {
                     biased;
-                    changed = cancel_rx.changed() => {
-                        if changed.is_err() || *cancel_rx.borrow() {
-                            let _ = child.kill().await;
-                            break 'feed;
+                    changed = cancel_rx.changed(), if cancel_open => {
+                        match changed {
+                            Ok(()) if *cancel_rx.borrow() => {
+                                let _ = child.kill().await;
+                                break 'feed;
+                            }
+                            Ok(()) => {}
+                            Err(_) => cancel_open = false,
                         }
                     }
-                    read_res = stdout.read(&mut raw) => {
+                    read_res = stdout.read(&mut raw[leftover_len..]) => {
                         match read_res {
-                            Ok(0) | Err(_) => break 'feed,
+                            Ok(0) => break 'feed,
+                            Err(_) => {
+                                read_err = true;
+                                break 'feed;
+                            }
                             Ok(n) => {
-                                combined.clear();
-                                combined.extend_from_slice(&leftover);
-                                combined.extend_from_slice(&raw[..n]);
-                                leftover.clear();
+                                let total = leftover_len + n;
+                                // Strictly align to whole interleaved frames (`4 * channels` bytes)
+                                // so stereo Left/Right channels can never drift or invert.
+                                let usable = (total / frame_bytes) * frame_bytes;
+                                let mut offset = 0usize;
 
-                                let usable = (combined.len() / 4) * 4;
-                                if usable < combined.len() {
-                                    leftover.extend_from_slice(&combined[usable..]);
-                                }
-
-                                samples.clear();
-                                for c in combined[..usable].chunks_exact(4) {
-                                    samples.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
-                                }
-
-                                // Backpressure if audio buffer is full; wake immediately on cancel.
-                                loop {
+                                while offset < usable {
                                     if *cancel_rx.borrow()
                                         || playback_gen.load(Ordering::SeqCst) != my_gen
                                     {
                                         let _ = child.kill().await;
                                         break 'feed;
                                     }
-                                    let current_len = buffer.lock().map(|b| b.len()).unwrap_or(0);
-                                    if current_len + samples.len() <= max_samples {
-                                        break;
-                                    }
-                                    tokio::select! {
-                                        biased;
-                                        changed = cancel_rx.changed() => {
-                                            if changed.is_err() || *cancel_rx.borrow() {
-                                                let _ = child.kill().await;
-                                                break 'feed;
+                                    let avail_samples =
+                                        (ring.available_to_push(max_samples) / channels as usize)
+                                            * channels as usize;
+                                    if avail_samples == 0 {
+                                        tokio::select! {
+                                            biased;
+                                            changed = cancel_rx.changed(), if cancel_open => {
+                                                match changed {
+                                                    Ok(()) if *cancel_rx.borrow() => {
+                                                        let _ = child.kill().await;
+                                                        break 'feed;
+                                                    }
+                                                    Ok(()) => {}
+                                                    Err(_) => cancel_open = false,
+                                                }
                                             }
+                                            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
                                         }
-                                        _ = tokio::time::sleep(Duration::from_millis(12)) => {}
+                                        continue;
                                     }
-                                }
 
-                                if let Ok(mut guard) = buffer.lock()
-                                    && playback_gen.load(Ordering::SeqCst) == my_gen
-                                {
-                                    guard.extend(samples.iter().copied());
-                                    if !signaled_ready && !samples.is_empty() {
+                                    let pushed = ring.push_le_f32_bytes(
+                                        &raw[offset..usable],
+                                        avail_samples,
+                                    );
+                                    offset += pushed * 4;
+                                    if !signaled_ready && pushed > 0 {
                                         signaled_ready = true;
-                                        drop(guard);
                                         clock.mark_audio_ready(epoch);
                                     }
                                 }
+
+                                let rem = total - usable;
+                                if rem > 0 {
+                                    raw.copy_within(usable..total, 0);
+                                }
+                                leftover_len = rem;
                             }
                         }
                     }
@@ -531,6 +793,10 @@ impl AudioPlayer {
             if !signaled_ready {
                 clock.mark_audio_ready(epoch);
             }
+            drop(stdout);
+            if read_err {
+                let _ = child.kill().await;
+            }
             let _ = child.wait().await;
         });
     }
@@ -538,7 +804,6 @@ impl AudioPlayer {
     pub fn pause(&mut self) -> TimestampUs {
         self.playback_gen.fetch_add(1, Ordering::SeqCst);
         self.stop_feeder();
-        self.clear_buffer();
         if let Some(ref s) = self.stream {
             let _ = s.pause();
         }
@@ -550,44 +815,38 @@ impl AudioPlayer {
             let _ = tx.send(true);
         }
     }
-
-    fn clear_buffer(&self) {
-        if let Ok(mut guard) = self.buffer.lock() {
-            guard.clear();
-        }
-    }
 }
 
+#[cfg(feature = "audio")]
 impl Drop for AudioPlayer {
     fn drop(&mut self) {
         self.playback_gen.fetch_add(1, Ordering::SeqCst);
         self.stop_feeder();
-        self.clear_buffer();
         if let Some(ref s) = self.stream {
             let _ = s.pause();
         }
     }
 }
 
-fn pop_frame_sample(guard: &mut VecDeque<f32>, feed_channels: usize, ch: usize) -> f32 {
-    if ch < feed_channels {
-        guard.pop_front().unwrap_or(0.0)
-    } else {
-        0.0
-    }
-}
-
+#[cfg(feature = "audio")]
+#[allow(clippy::too_many_arguments)]
 fn build_stream_for_config(
     device: &cpal::Device,
     sample_format: cpal::SampleFormat,
     config: &cpal::StreamConfig,
     feed_channels: usize,
-    buffer: Arc<Mutex<VecDeque<f32>>>,
+    ring: Arc<SpscAudioRing>,
     volume_bits: Arc<AtomicU32>,
     clock_running: Arc<AtomicBool>,
+    stream_errored: Arc<AtomicBool>,
 ) -> Option<cpal::Stream> {
     let out_channels = (config.channels as usize).max(1);
-    let err_fn = |err| tracing::warn!("cpal output stream error: {err}");
+    let max_catchup_frames = (config.sample_rate.0 as u64).saturating_mul(2).max(16_000);
+    let err_flag = stream_errored;
+    let err_fn = move |err| {
+        tracing::warn!("cpal output stream error: {err}");
+        err_flag.store(true, Ordering::Release);
+    };
 
     match sample_format {
         cpal::SampleFormat::F32 => device
@@ -595,20 +854,25 @@ fn build_stream_for_config(
                 config,
                 move |data: &mut [f32], _| {
                     if !clock_running.load(Ordering::Acquire) {
+                        ring.sync_floor();
                         data.fill(0.0);
                         return;
                     }
                     let vol = f32::from_bits(volume_bits.load(Ordering::Relaxed));
-                    if let Ok(mut guard) = buffer.try_lock() {
-                        for frame in data.chunks_mut(out_channels) {
-                            for (ch, out) in frame.iter_mut().enumerate() {
-                                let s = pop_frame_sample(&mut guard, feed_channels, ch);
-                                *out = (s * vol).clamp(-1.0, 1.0);
+                    let out_frames = data.len() / out_channels;
+                    ring.pop_output_frames(
+                        out_frames,
+                        out_channels,
+                        feed_channels,
+                        max_catchup_frames,
+                        |frame_idx, samples| {
+                            let base = frame_idx * out_channels;
+                            for ch in 0..out_channels {
+                                let s = samples.get(ch).copied().unwrap_or(0.0);
+                                data[base + ch] = (s * vol).clamp(-1.0, 1.0);
                             }
-                        }
-                    } else {
-                        data.fill(0.0);
-                    }
+                        },
+                    );
                 },
                 err_fn,
                 None,
@@ -619,21 +883,26 @@ fn build_stream_for_config(
                 config,
                 move |data: &mut [i16], _| {
                     if !clock_running.load(Ordering::Acquire) {
+                        ring.sync_floor();
                         data.fill(0);
                         return;
                     }
                     let vol = f32::from_bits(volume_bits.load(Ordering::Relaxed));
-                    if let Ok(mut guard) = buffer.try_lock() {
-                        for frame in data.chunks_mut(out_channels) {
-                            for (ch, out) in frame.iter_mut().enumerate() {
-                                let s = (pop_frame_sample(&mut guard, feed_channels, ch) * vol)
+                    let out_frames = data.len() / out_channels;
+                    ring.pop_output_frames(
+                        out_frames,
+                        out_channels,
+                        feed_channels,
+                        max_catchup_frames,
+                        |frame_idx, samples| {
+                            let base = frame_idx * out_channels;
+                            for ch in 0..out_channels {
+                                let s = (samples.get(ch).copied().unwrap_or(0.0) * vol)
                                     .clamp(-1.0, 1.0);
-                                *out = (s * i16::MAX as f32) as i16;
+                                data[base + ch] = (s * i16::MAX as f32) as i16;
                             }
-                        }
-                    } else {
-                        data.fill(0);
-                    }
+                        },
+                    );
                 },
                 err_fn,
                 None,
@@ -644,21 +913,26 @@ fn build_stream_for_config(
                 config,
                 move |data: &mut [i32], _| {
                     if !clock_running.load(Ordering::Acquire) {
+                        ring.sync_floor();
                         data.fill(0);
                         return;
                     }
                     let vol = f32::from_bits(volume_bits.load(Ordering::Relaxed));
-                    if let Ok(mut guard) = buffer.try_lock() {
-                        for frame in data.chunks_mut(out_channels) {
-                            for (ch, out) in frame.iter_mut().enumerate() {
-                                let s = (pop_frame_sample(&mut guard, feed_channels, ch) * vol)
+                    let out_frames = data.len() / out_channels;
+                    ring.pop_output_frames(
+                        out_frames,
+                        out_channels,
+                        feed_channels,
+                        max_catchup_frames,
+                        |frame_idx, samples| {
+                            let base = frame_idx * out_channels;
+                            for ch in 0..out_channels {
+                                let s = (samples.get(ch).copied().unwrap_or(0.0) * vol)
                                     .clamp(-1.0, 1.0);
-                                *out = (s as f64 * i32::MAX as f64) as i32;
+                                data[base + ch] = (s as f64 * i32::MAX as f64) as i32;
                             }
-                        }
-                    } else {
-                        data.fill(0);
-                    }
+                        },
+                    );
                 },
                 err_fn,
                 None,
@@ -668,22 +942,29 @@ fn build_stream_for_config(
             .build_output_stream(
                 config,
                 move |data: &mut [u16], _| {
+                    const U16_SILENCE: u16 = 0x8000;
                     if !clock_running.load(Ordering::Acquire) {
-                        data.fill(u16::MAX / 2);
+                        ring.sync_floor();
+                        data.fill(U16_SILENCE);
                         return;
                     }
                     let vol = f32::from_bits(volume_bits.load(Ordering::Relaxed));
-                    if let Ok(mut guard) = buffer.try_lock() {
-                        for frame in data.chunks_mut(out_channels) {
-                            for (ch, out) in frame.iter_mut().enumerate() {
-                                let s = (pop_frame_sample(&mut guard, feed_channels, ch) * vol)
+                    let out_frames = data.len() / out_channels;
+                    ring.pop_output_frames(
+                        out_frames,
+                        out_channels,
+                        feed_channels,
+                        max_catchup_frames,
+                        |frame_idx, samples| {
+                            let base = frame_idx * out_channels;
+                            for ch in 0..out_channels {
+                                let s = (samples.get(ch).copied().unwrap_or(0.0) * vol)
                                     .clamp(-1.0, 1.0);
-                                *out = ((s * 0.5 + 0.5) * u16::MAX as f32) as u16;
+                                data[base + ch] =
+                                    (U16_SILENCE as f32 + s * i16::MAX as f32).round() as u16;
                             }
-                        }
-                    } else {
-                        data.fill(u16::MAX / 2);
-                    }
+                        },
+                    );
                 },
                 err_fn,
                 None,
@@ -694,20 +975,25 @@ fn build_stream_for_config(
                 config,
                 move |data: &mut [f64], _| {
                     if !clock_running.load(Ordering::Acquire) {
+                        ring.sync_floor();
                         data.fill(0.0);
                         return;
                     }
                     let vol = f32::from_bits(volume_bits.load(Ordering::Relaxed)) as f64;
-                    if let Ok(mut guard) = buffer.try_lock() {
-                        for frame in data.chunks_mut(out_channels) {
-                            for (ch, out) in frame.iter_mut().enumerate() {
-                                let s = pop_frame_sample(&mut guard, feed_channels, ch) as f64;
-                                *out = (s * vol).clamp(-1.0, 1.0);
+                    let out_frames = data.len() / out_channels;
+                    ring.pop_output_frames(
+                        out_frames,
+                        out_channels,
+                        feed_channels,
+                        max_catchup_frames,
+                        |frame_idx, samples| {
+                            let base = frame_idx * out_channels;
+                            for ch in 0..out_channels {
+                                let s = samples.get(ch).copied().unwrap_or(0.0) as f64;
+                                data[base + ch] = (s * vol).clamp(-1.0, 1.0);
                             }
-                        }
-                    } else {
-                        data.fill(0.0);
-                    }
+                        },
+                    );
                 },
                 err_fn,
                 None,
@@ -717,22 +1003,27 @@ fn build_stream_for_config(
     }
 }
 
+#[cfg(feature = "audio")]
 fn init_cpal_output(
-    buffer: Arc<Mutex<VecDeque<f32>>>,
     volume_bits: Arc<AtomicU32>,
     clock_running: Arc<AtomicBool>,
-) -> (Option<cpal::Stream>, u32, u16) {
+    stream_errored: Arc<AtomicBool>,
+) -> (Option<cpal::Stream>, Arc<SpscAudioRing>, u32, u16) {
     let _init_guard = CPAL_INIT_LOCK.lock().ok();
     let host = cpal::default_host();
     let Some(device) = host.default_output_device() else {
-        return (None, 48_000, 2);
+        return (None, Arc::new(SpscAudioRing::new(16_384)), 48_000, 2);
     };
     let Ok(default_cfg) = device.default_output_config() else {
-        return (None, 48_000, 2);
+        return (None, Arc::new(SpscAudioRing::new(16_384)), 48_000, 2);
     };
 
     let sample_rate = default_cfg.sample_rate().0;
     let feed_channels = default_cfg.channels().clamp(1, 2);
+    // Size the SPSC ring to >= 2x the ~0.75s max buffered samples so rapid seek/flushes never stall.
+    let target_buf = ((sample_rate as usize) * (feed_channels as usize) * 3 / 2).max(32_768);
+    let ring = Arc::new(SpscAudioRing::new(target_buf));
+
     let stereo_cfg = cpal::StreamConfig {
         channels: feed_channels,
         sample_rate: cpal::SampleRate(sample_rate),
@@ -745,9 +1036,10 @@ fn init_cpal_output(
         default_cfg.sample_format(),
         &stereo_cfg,
         feed_channels as usize,
-        buffer.clone(),
+        ring.clone(),
         volume_bits.clone(),
         clock_running.clone(),
+        stream_errored.clone(),
     )
     .or_else(|| {
         let native_cfg = default_cfg.config();
@@ -756,9 +1048,10 @@ fn init_cpal_output(
             default_cfg.sample_format(),
             &native_cfg,
             feed_channels as usize,
-            buffer,
+            ring.clone(),
             volume_bits,
             clock_running,
+            stream_errored,
         )
     });
 
@@ -766,7 +1059,7 @@ fn init_cpal_output(
     if let Some(ref s) = stream {
         let _ = s.pause();
     }
-    (stream, sample_rate, feed_channels)
+    (stream, ring, sample_rate, feed_channels)
 }
 
 #[cfg(test)]
@@ -828,8 +1121,10 @@ mod tests {
     }
 
     #[test]
-    fn test_build_atempo_filter_chains_valid_ranges() {
+    fn test_build_atempo_filter_chains_valid_ranges_and_guards_nan() {
         assert_eq!(build_atempo_filter(1.0), None);
+        assert_eq!(build_atempo_filter(f64::NAN), None);
+        assert_eq!(build_atempo_filter(f64::INFINITY), None);
         assert_eq!(build_atempo_filter(0.5).as_deref(), Some("atempo=0.500"));
         assert_eq!(build_atempo_filter(1.5).as_deref(), Some("atempo=1.500"));
         assert_eq!(build_atempo_filter(2.0).as_deref(), Some("atempo=2.000"));
@@ -841,5 +1136,47 @@ mod tests {
             build_atempo_filter(4.0).as_deref(),
             Some("atempo=2.0,atempo=2.000")
         );
+    }
+
+    #[cfg(feature = "audio")]
+    #[test]
+    fn test_spsc_audio_ring_preserves_stereo_alignment_flush_and_underrun_catchup() {
+        let ring = SpscAudioRing::new(16_384);
+        let to_bytes =
+            |vals: &[f32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+
+        // Push 3 stereo frames: (L, R) pairs with distinct signs; include a NaN that must be scrubbed to 0.
+        let bytes = to_bytes(&[0.25, -0.25, 0.5, -0.5, f32::NAN, -0.75]);
+        let pushed = ring.push_le_f32_bytes(&bytes, 100);
+        assert_eq!(pushed, 6);
+
+        // Read 4 stereo frames -> 3 real frames + 1 underrun silence frame (no L/R inversion).
+        let mut out = [[0.0f32; 2]; 4];
+        ring.pop_output_frames(4, 2, 2, 1_000, |idx, s| {
+            out[idx] = [s[0], s[1]];
+        });
+        assert_eq!(out[0], [0.25, -0.25]);
+        assert_eq!(out[1], [0.5, -0.5]);
+        assert_eq!(out[2], [0.0, -0.75]);
+        assert_eq!(out[3], [0.0, 0.0]);
+
+        // Next 2 frames arrive late -> 1st frame is skipped to compensate the 1 underrun frame!
+        let late = to_bytes(&[0.11, -0.11, 0.88, -0.88]);
+        assert_eq!(ring.push_le_f32_bytes(&late, 100), 4);
+        let mut out2 = [[0.0f32; 2]; 1];
+        ring.pop_output_frames(1, 2, 2, 1_000, |idx, s| {
+            out2[idx] = [s[0], s[1]];
+        });
+        assert_eq!(out2[0], [0.88, -0.88]);
+
+        // Flush discards stale buffered frames without losing newly pushed frames.
+        assert_eq!(ring.push_le_f32_bytes(&to_bytes(&[0.1, 0.2]), 100), 2);
+        ring.flush_for_new_playback();
+        assert_eq!(ring.push_le_f32_bytes(&to_bytes(&[0.9, -0.9]), 100), 2);
+        let mut out3 = [[0.0f32; 2]; 1];
+        ring.pop_output_frames(1, 2, 2, 1_000, |idx, s| {
+            out3[idx] = [s[0], s[1]];
+        });
+        assert_eq!(out3[0], [0.9, -0.9]);
     }
 }

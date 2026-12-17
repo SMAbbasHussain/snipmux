@@ -8,14 +8,14 @@ use media_engine::Yuv420Frame;
 use std::sync::Arc;
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 struct YuvUniforms {
     rect_min: [f32; 2],
     rect_size: [f32; 2],
     color_matrix: u32,
     has_frame: u32,
     target_is_srgb: u32,
-    _pad1: u32,
+    is_full_range: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -60,7 +60,7 @@ impl<Message: Clone + 'static> shader::Program<Message> for VideoViewport<Messag
     ) -> Self::Primitive {
         YuvPrimitive {
             frame: self.frame.clone(),
-            bounds_aspect: if bounds.height > 1.0 {
+            bounds_aspect: if bounds.width > 1.0 && bounds.height > 1.0 {
                 bounds.width / bounds.height
             } else {
                 16.0 / 9.0
@@ -100,7 +100,49 @@ pub struct YuvPipeline {
     tex_width: u32,
     tex_height: u32,
     last_uploaded_generation: u64,
+    last_uniforms: Option<YuvUniforms>,
     target_is_srgb: u32,
+}
+
+impl YuvPipeline {
+    fn write_uniforms_if_changed(&mut self, queue: &wgpu::Queue, uniforms: YuvUniforms) {
+        if self.last_uniforms != Some(uniforms) {
+            queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+            self.last_uniforms = Some(uniforms);
+        }
+    }
+
+    fn resize_textures(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+        let (y_tex, u_tex, v_tex) = create_yuv_textures(device, width, height);
+        self.bind_group = create_yuv_bind_group(
+            device,
+            &self.bind_group_layout,
+            &self.uniform_buffer,
+            &self.sampler,
+            &y_tex,
+            &u_tex,
+            &v_tex,
+        );
+        self.y_texture = y_tex;
+        self.u_texture = u_tex;
+        self.v_texture = v_tex;
+        self.tex_width = width;
+        self.tex_height = height;
+        self.last_uploaded_generation = 0;
+    }
+
+    fn clear_frame_uniforms(&mut self, queue: &wgpu::Queue) {
+        self.last_uploaded_generation = 0;
+        let uniforms = YuvUniforms {
+            rect_min: [0.0, 0.0],
+            rect_size: [1.0, 1.0],
+            color_matrix: 0,
+            has_frame: 0,
+            target_is_srgb: self.target_is_srgb,
+            is_full_range: 0,
+        };
+        self.write_uniforms_if_changed(queue, uniforms);
+    }
 }
 
 impl Pipeline for YuvPipeline {
@@ -184,7 +226,7 @@ impl Pipeline for YuvPipeline {
             color_matrix: 0,
             has_frame: 0,
             target_is_srgb,
-            _pad1: 0,
+            is_full_range: 0,
         };
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("snipmux_yuv_uniforms"),
@@ -217,6 +259,7 @@ impl Pipeline for YuvPipeline {
             tex_width: 2,
             tex_height: 2,
             last_uploaded_generation: 0,
+            last_uniforms: Some(initial_uniforms),
             target_is_srgb,
         }
     }
@@ -230,68 +273,47 @@ impl Primitive for YuvPrimitive {
         pipeline: &mut Self::Pipeline,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        _bounds: &Rectangle,
+        bounds: &Rectangle,
         _viewport: &Viewport,
     ) {
+        if bounds.width < 1.0 || bounds.height < 1.0 {
+            return;
+        }
+
         let Some(ref frame) = self.frame else {
-            pipeline.last_uploaded_generation = 0;
-            let uniforms = YuvUniforms {
-                rect_min: [0.0, 0.0],
-                rect_size: [1.0, 1.0],
-                color_matrix: 0,
-                has_frame: 0,
-                target_is_srgb: pipeline.target_is_srgb,
-                _pad1: 0,
-            };
-            queue.write_buffer(&pipeline.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+            if pipeline.tex_width > 2 || pipeline.tex_height > 2 {
+                pipeline.resize_textures(device, 2, 2);
+            }
+            pipeline.clear_frame_uniforms(queue);
             return;
         };
 
-        if frame.width < 2 || frame.height < 2 {
+        let max_dim = device.limits().max_texture_dimension_2d;
+        if frame.width < 2 || frame.height < 2 || frame.width > max_dim || frame.height > max_dim {
+            pipeline.clear_frame_uniforms(queue);
             return;
         }
 
         if frame.width != pipeline.tex_width || frame.height != pipeline.tex_height {
-            let (y_tex, u_tex, v_tex) = create_yuv_textures(device, frame.width, frame.height);
-            pipeline.bind_group = create_yuv_bind_group(
-                device,
-                &pipeline.bind_group_layout,
-                &pipeline.uniform_buffer,
-                &pipeline.sampler,
-                &y_tex,
-                &u_tex,
-                &v_tex,
-            );
-            pipeline.y_texture = y_tex;
-            pipeline.u_texture = u_tex;
-            pipeline.v_texture = v_tex;
-            pipeline.tex_width = frame.width;
-            pipeline.tex_height = frame.height;
-            pipeline.last_uploaded_generation = 0;
+            pipeline.resize_textures(device, frame.width, frame.height);
         }
 
-        if frame.generation != pipeline.last_uploaded_generation {
-            write_plane(
+        if frame.generation != pipeline.last_uploaded_generation || frame.generation == 0 {
+            let cw = frame.width.div_ceil(2);
+            let ch = frame.height.div_ceil(2);
+            let y_ok = write_plane(
                 queue,
                 &pipeline.y_texture,
-                &frame.y,
+                frame.y_plane(),
                 frame.width,
                 frame.height,
             );
-            write_plane(
-                queue,
-                &pipeline.u_texture,
-                &frame.u,
-                frame.width / 2,
-                frame.height / 2,
-            );
-            write_plane(
-                queue,
-                &pipeline.v_texture,
-                &frame.v,
-                frame.width / 2,
-                frame.height / 2,
-            );
+            let u_ok = write_plane(queue, &pipeline.u_texture, frame.u_plane(), cw, ch);
+            let v_ok = write_plane(queue, &pipeline.v_texture, frame.v_plane(), cw, ch);
+            if !(y_ok && u_ok && v_ok) {
+                pipeline.clear_frame_uniforms(queue);
+                return;
+            }
             pipeline.last_uploaded_generation = frame.generation;
         }
 
@@ -307,9 +329,9 @@ impl Primitive for YuvPrimitive {
             },
             has_frame: 1,
             target_is_srgb: pipeline.target_is_srgb,
-            _pad1: 0,
+            is_full_range: u32::from(frame.is_full_range),
         };
-        queue.write_buffer(&pipeline.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+        pipeline.write_uniforms_if_changed(queue, uniforms);
     }
 
     fn draw(&self, pipeline: &Self::Pipeline, render_pass: &mut wgpu::RenderPass<'_>) -> bool {
@@ -321,14 +343,18 @@ impl Primitive for YuvPrimitive {
 }
 
 fn compute_letterbox_uv(viewport_aspect: f32, frame_aspect: f32) -> ([f32; 2], [f32; 2]) {
-    if viewport_aspect <= 0.0 || frame_aspect <= 0.0 {
+    if !viewport_aspect.is_finite()
+        || !frame_aspect.is_finite()
+        || viewport_aspect <= 0.0
+        || frame_aspect <= 0.0
+    {
         return ([0.0, 0.0], [1.0, 1.0]);
     }
     if frame_aspect > viewport_aspect {
-        let h = (viewport_aspect / frame_aspect).clamp(0.01, 1.0);
+        let h = (viewport_aspect / frame_aspect).clamp(1e-4, 1.0);
         ([0.0, (1.0 - h) * 0.5], [1.0, h])
     } else {
-        let w = (frame_aspect / viewport_aspect).clamp(0.01, 1.0);
+        let w = (frame_aspect / viewport_aspect).clamp(1e-4, 1.0);
         ([(1.0 - w) * 0.5, 0.0], [w, 1.0])
     }
 }
@@ -368,9 +394,11 @@ fn create_yuv_textures(
     w: u32,
     h: u32,
 ) -> (wgpu::Texture, wgpu::Texture, wgpu::Texture) {
+    let cw = w.div_ceil(2).max(1);
+    let ch = h.div_ceil(2).max(1);
     let y = create_plane_texture(device, "snipmux_y_plane", w, h);
-    let u = create_plane_texture(device, "snipmux_u_plane", (w / 2).max(1), (h / 2).max(1));
-    let v = create_plane_texture(device, "snipmux_v_plane", (w / 2).max(1), (h / 2).max(1));
+    let u = create_plane_texture(device, "snipmux_u_plane", cw, ch);
+    let v = create_plane_texture(device, "snipmux_v_plane", cw, ch);
     (y, u, v)
 }
 
@@ -414,10 +442,18 @@ fn create_yuv_bind_group(
     })
 }
 
-fn write_plane(queue: &wgpu::Queue, texture: &wgpu::Texture, data: &[u8], width: u32, height: u32) {
-    let expected = (width as usize).saturating_mul(height as usize);
+fn write_plane(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    data: &[u8],
+    width: u32,
+    height: u32,
+) -> bool {
+    let Some(expected) = (width as usize).checked_mul(height as usize) else {
+        return false;
+    };
     if data.len() < expected || width == 0 || height == 0 {
-        return;
+        return false;
     }
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
@@ -438,4 +474,5 @@ fn write_plane(queue: &wgpu::Queue, texture: &wgpu::Texture, data: &[u8], width:
             depth_or_array_layers: 1,
         },
     );
+    true
 }

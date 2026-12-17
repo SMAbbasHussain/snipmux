@@ -3,7 +3,7 @@ use crate::probe::{Chapter, KeyframeIndex};
 use crate::subtitle::SubtitleTrack;
 use crate::time::{TimeRange, TimestampUs};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use thiserror::Error;
 
@@ -147,7 +147,7 @@ pub struct CutList {
     active_segment_id: Option<u64>,
     next_id: u64,
     #[serde(skip)]
-    undo_stack: Vec<CutListSnapshot>,
+    undo_stack: VecDeque<CutListSnapshot>,
     #[serde(skip)]
     redo_stack: Vec<CutListSnapshot>,
 }
@@ -167,7 +167,7 @@ impl CutList {
             segments: vec![initial],
             active_segment_id: Some(1),
             next_id: 2,
-            undo_stack: Vec::new(),
+            undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
         }
     }
@@ -209,9 +209,9 @@ impl CutList {
 
     fn push_undo_labeled(&mut self, label: &'static str) {
         if self.undo_stack.len() >= MAX_UNDO_HISTORY {
-            self.undo_stack.remove(0);
+            self.undo_stack.pop_front();
         }
-        self.undo_stack.push(self.snapshot(label));
+        self.undo_stack.push_back(self.snapshot(label));
         self.redo_stack.clear();
     }
 
@@ -221,7 +221,7 @@ impl CutList {
     }
 
     pub fn undo_label(&self) -> Option<&'static str> {
-        self.undo_stack.last().map(|s| s.action_label)
+        self.undo_stack.back().map(|s| s.action_label)
     }
 
     pub fn redo_label(&self) -> Option<&'static str> {
@@ -248,38 +248,33 @@ impl CutList {
 
     /// Evaluates whether playback at `playhead` should keep playing, jump over a disabled gap
     /// to the next kept segment, or pause at the end of the final kept segment.
+    /// Zero-allocation O(N) single pass.
     pub fn preview_kept_target(&self, playhead: TimestampUs) -> PreviewCutsAction {
-        let mut ranges: Vec<(TimestampUs, TimestampUs)> = self
-            .segments
-            .iter()
-            .filter(|s| s.enabled && s.end > s.start)
-            .map(|s| (s.start, s.end))
-            .collect();
-        if ranges.is_empty() {
-            return PreviewCutsAction::StopAtEnd(playhead);
-        }
-        ranges.sort_by_key(|&(s, e)| (s, e));
-        let mut merged: Vec<(TimestampUs, TimestampUs)> = Vec::with_capacity(ranges.len());
-        for (s, e) in ranges {
-            if let Some(last) = merged.last_mut()
-                && s <= last.1
-            {
-                if e > last.1 {
-                    last.1 = e;
-                }
-            } else {
-                merged.push((s, e));
+        let mut next_start: Option<TimestampUs> = None;
+        let mut max_end: Option<TimestampUs> = None;
+        for seg in &self.segments {
+            if !seg.enabled || seg.end <= seg.start {
+                continue;
             }
-        }
-        for &(s, e) in &merged {
-            if playhead >= s && playhead < e {
+            if playhead >= seg.start && playhead < seg.end {
                 return PreviewCutsAction::KeepPlaying;
             }
-            if playhead < s {
-                return PreviewCutsAction::JumpTo(s);
+            if seg.start > playhead {
+                next_start = Some(match next_start {
+                    Some(cur) => cur.min(seg.start),
+                    None => seg.start,
+                });
             }
+            max_end = Some(match max_end {
+                Some(cur) => cur.max(seg.end),
+                None => seg.end,
+            });
         }
-        PreviewCutsAction::StopAtEnd(merged.last().map_or(playhead, |&(_, e)| e))
+        if let Some(target) = next_start {
+            PreviewCutsAction::JumpTo(target)
+        } else {
+            PreviewCutsAction::StopAtEnd(max_end.unwrap_or(playhead))
+        }
     }
 
     /// Returns the earliest start timestamp among enabled segments (for restarting Preview Cuts from EOF).
@@ -317,9 +312,18 @@ impl CutList {
             self.active_segment_id = Some(1);
             self.next_id = 2;
         } else {
-            // Preserve user-defined segment order for non-linear highlight assembly.
-            let max_id = self.segments.iter().map(|s| s.id).max().unwrap_or(0);
-            self.next_id = self.next_id.max(max_id.saturating_add(1));
+            // Preserve user-defined segment order for non-linear highlight assembly,
+            // while deduplicating any colliding or zero IDs from external JSON.
+            let mut max_id = self.segments.iter().map(|s| s.id).max().unwrap_or(0);
+            let mut seen = HashSet::with_capacity(self.segments.len());
+            for seg in &mut self.segments {
+                if seg.id == 0 || !seen.insert(seg.id) {
+                    max_id = max_id.saturating_add(1).max(1);
+                    seg.id = max_id;
+                    seen.insert(seg.id);
+                }
+            }
+            self.next_id = self.next_id.max(max_id.saturating_add(1)).max(1);
             if self
                 .active_segment_id
                 .is_none_or(|aid| !self.segments.iter().any(|s| s.id == aid))
@@ -465,14 +469,26 @@ impl CutList {
         } else {
             label_str
         };
-        self.segments.push(Segment {
+        let is_chronological = self
+            .segments
+            .windows(2)
+            .all(|w| (w[0].start, w[0].end) <= (w[1].start, w[1].end));
+        let new_seg = Segment {
             id,
             start: s,
             end: e,
             label,
             enabled: true,
-        });
-        self.segments.sort_by_key(|seg| (seg.start, seg.end));
+        };
+        if is_chronological {
+            let insert_idx = self
+                .segments
+                .partition_point(|seg| (seg.start, seg.end) <= (s, e));
+            self.segments.insert(insert_idx, new_seg);
+        } else {
+            // Preserve user's custom non-linear clip order instead of re-sorting everything.
+            self.segments.push(new_seg);
+        }
         self.active_segment_id = Some(id);
         Ok(id)
     }
@@ -533,12 +549,15 @@ impl CutList {
         let Some(idx) = self.segments.iter().position(|s| s.id == segment_id) else {
             return false;
         };
-        let target = idx as isize + delta;
-        if target < 0 || (target as usize) >= self.segments.len() || target as usize == idx {
+        let Some(target) = idx.checked_add_signed(delta) else {
+            return false;
+        };
+        if target >= self.segments.len() || target == idx {
             return false;
         }
         self.push_undo_labeled("Reorder Clip");
-        self.segments.swap(idx, target as usize);
+        let seg = self.segments.remove(idx);
+        self.segments.insert(target, seg);
         self.active_segment_id = Some(segment_id);
         true
     }
@@ -586,43 +605,7 @@ impl CutList {
         &mut self,
         ranges: &[(TimeRange, String)],
     ) -> Result<(), TimelineError> {
-        let mut valid: Vec<(TimeRange, String)> = ranges
-            .iter()
-            .filter_map(|(r, label)| {
-                let s = r.start.clamp(TimestampUs::ZERO, self.duration);
-                let e = r.end.clamp(TimestampUs::ZERO, self.duration);
-                TimeRange::new(s, e).map(|nr| (nr, label.clone()))
-            })
-            .collect();
-        if valid.is_empty() {
-            return Err(TimelineError::InvalidBounds {
-                start: TimestampUs::ZERO,
-                end: TimestampUs::ZERO,
-            });
-        }
-        valid.sort_by_key(|(r, _)| (r.start, r.end));
-
-        self.push_undo_labeled("Auto-Cut Clips");
-        let mut new_segs = Vec::with_capacity(valid.len());
-        for (i, (range, raw_label)) in valid.into_iter().enumerate() {
-            let id = self.next_id;
-            self.next_id += 1;
-            let label = if raw_label.trim().is_empty() {
-                format!("Segment {}", i + 1)
-            } else {
-                raw_label
-            };
-            new_segs.push(Segment {
-                id,
-                start: range.start,
-                end: range.end,
-                label,
-                enabled: true,
-            });
-        }
-        self.active_segment_id = new_segs.first().map(|s| s.id);
-        self.segments = new_segs;
-        Ok(())
+        self.replace_with_ranges_labeled(ranges, "Auto-Cut Clips")
     }
 
     /// Splits the full timeline `[0, duration]` into contiguous fixed-duration chunks
@@ -661,6 +644,14 @@ impl CutList {
     /// Splits the full timeline `[0, duration]` into `count` equal contiguous clips (`2..=100`)
     /// in a single undoable edit.
     pub fn split_into_n_parts(&mut self, count: usize) -> Result<usize, TimelineError> {
+        self.split_into_n_parts_labeled(count, "Split Into Equal Parts")
+    }
+
+    fn split_into_n_parts_labeled(
+        &mut self,
+        count: usize,
+        undo_label: &'static str,
+    ) -> Result<usize, TimelineError> {
         let n = count.clamp(2, 100);
         if self.duration.0 < n as i64 {
             return Err(TimelineError::InvalidBounds {
@@ -681,7 +672,7 @@ impl CutList {
             }
         }
         let produced = ranges.len();
-        self.replace_with_ranges_labeled(&ranges, "Split Into Equal Parts")?;
+        self.replace_with_ranges_labeled(&ranges, undo_label)?;
         Ok(produced)
     }
 
@@ -698,11 +689,13 @@ impl CutList {
                 end: self.duration,
             });
         }
-        let target_bytes = (max_mb.max(1) * 1024 * 1024 * 95) / 100;
-        let parts = if file_size_bytes <= target_bytes || target_bytes == 0 {
+        let target_bytes = ((max_mb.max(1) as u128) * 1024 * 1024 * 95) / 100;
+        let parts = if (file_size_bytes as u128) <= target_bytes || target_bytes == 0 {
             1usize
         } else {
-            file_size_bytes.div_ceil(target_bytes).clamp(2, 100) as usize
+            (file_size_bytes as u128)
+                .div_ceil(target_bytes)
+                .clamp(2, 100) as usize
         };
         if parts <= 1 {
             let full = TimeRange::new(TimestampUs::ZERO, self.duration).ok_or(
@@ -714,8 +707,7 @@ impl CutList {
             self.replace_with_ranges_labeled(&[(full, "Part 1".into())], "Split by Size")?;
             return Ok(1);
         }
-        let count = self.split_into_n_parts(parts)?;
-        Ok(count)
+        self.split_into_n_parts_labeled(parts, "Split by Size")
     }
 
     fn replace_with_ranges_labeled(
@@ -827,7 +819,8 @@ impl CutList {
             let mut cursor = seg.start;
             let mut pieces: Vec<(TimestampUs, TimestampUs)> = Vec::new();
             let mut touched = false;
-            for ex in &coalesced {
+            let first_ex = coalesced.partition_point(|ex| ex.end <= cursor);
+            for ex in &coalesced[first_ex..] {
                 if ex.end <= cursor {
                     continue;
                 }
@@ -893,7 +886,7 @@ impl CutList {
     }
 
     pub fn undo(&mut self) -> bool {
-        if let Some(prev) = self.undo_stack.pop() {
+        if let Some(prev) = self.undo_stack.pop_back() {
             let label = prev.action_label;
             let current = self.snapshot(label);
             self.redo_stack.push(current);
@@ -908,7 +901,7 @@ impl CutList {
         if let Some(next) = self.redo_stack.pop() {
             let label = next.action_label;
             let current = self.snapshot(label);
-            self.undo_stack.push(current);
+            self.undo_stack.push_back(current);
             self.restore(next);
             true
         } else {
@@ -979,6 +972,14 @@ impl CutList {
 }
 
 pub fn plan_smart_cut_segment(seg: &Segment, keyframes: &KeyframeIndex) -> SmartCutPlan {
+    if seg.end <= seg.start {
+        return SmartCutPlan {
+            source_id: seg.id,
+            label: seg.label.clone(),
+            leading_reencode: None,
+            stream_copy_body: None,
+        };
+    }
     // No keyframe index available (e.g. audio-only file) -> pure stream copy.
     if keyframes.is_empty() {
         return SmartCutPlan {
@@ -1113,8 +1114,9 @@ impl ProjectFile {
 }
 
 fn sanitize_filename_token(raw: &str, max_chars: usize) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(raw.len().min(max_chars));
     let mut prev_underscore = false;
+    let mut char_count = 0usize;
     for ch in raw.trim().chars() {
         let mapped = if ch.is_alphanumeric() || ch == '-' || ch == '_' {
             ch
@@ -1124,17 +1126,48 @@ fn sanitize_filename_token(raw: &str, max_chars: usize) -> String {
         if mapped == '_' {
             if !prev_underscore && !out.is_empty() {
                 out.push('_');
+                char_count += 1;
             }
             prev_underscore = true;
         } else {
             out.push(mapped);
+            char_count += 1;
             prev_underscore = false;
         }
-        if out.chars().count() >= max_chars {
+        if char_count >= max_chars {
             break;
         }
     }
     out.trim_matches('_').to_string()
+}
+
+fn is_windows_reserved_stem(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 fn format_filename_timestamp(t: TimestampUs) -> String {
@@ -1187,6 +1220,9 @@ pub fn format_segment_filename(
     let mut safe = sanitize_filename_token(&replaced, 160);
     if safe.is_empty() {
         safe = format!("{safe_stem}_seg{num_str}");
+    }
+    if is_windows_reserved_stem(&safe) {
+        safe = format!("clip_{safe}");
     }
     let clean_ext = sanitize_filename_token(ext, 12);
     let final_ext = if clean_ext.is_empty() {
@@ -1613,8 +1649,78 @@ mod tests {
 
         // Split 28 MB file into <10 MB chunks (~9.5 MB effective target -> 3 parts).
         assert_eq!(cuts.split_by_max_size_mb(28 * 1024 * 1024, 10).unwrap(), 3);
+        assert_eq!(cuts.undo_label(), Some("Split by Size"));
         assert_eq!(cuts.segments().len(), 3);
         assert!(cuts.undo());
         assert_eq!(cuts.segments().len(), 4);
+    }
+
+    #[test]
+    fn test_nonlinear_add_segment_multi_step_move_dup_ids_and_windows_reserved() {
+        let mut cuts = CutList::new(TimestampUs::from_millis(9_000));
+        let s2 = cuts.split_at(TimestampUs::from_millis(3_000)).unwrap();
+        let s3 = cuts.split_at(TimestampUs::from_millis(6_000)).unwrap();
+
+        // Multi-step move_segment(-2) shifts s3 to index 0, keeping [s3, 1, s2] (NOT swap -> [s3, s2, 1]).
+        assert!(cuts.move_segment(s3, -2));
+        let ids: Vec<u64> = cuts.segments().iter().map(|s| s.id).collect();
+        assert_eq!(ids, vec![s3, 1, s2]);
+
+        // Adding a new segment preserves existing custom non-linear order instead of re-sorting.
+        let s4 = cuts
+            .add_segment(
+                TimestampUs::from_millis(1_000),
+                TimestampUs::from_millis(2_000),
+                "Highlight",
+            )
+            .unwrap();
+        let ids_after_add: Vec<u64> = cuts.segments().iter().map(|s| s.id).collect();
+        assert_eq!(ids_after_add, vec![s3, 1, s2, s4]);
+
+        // Duplicate segment IDs loaded from JSON are deduplicated on sanitize.
+        let dup_json = r#"{
+            "version": 2,
+            "media_path": "demo.mp4",
+            "selected_streams": [0],
+            "cut_list": {
+                "duration": 10000000,
+                "segments": [
+                    {"id": 5, "start": 0, "end": 5000000, "label": "A", "enabled": true},
+                    {"id": 5, "start": 5000000, "end": 10000000, "label": "B", "enabled": true}
+                ],
+                "active_segment_id": 5,
+                "next_id": 6
+            }
+        }"#;
+        let proj = ProjectFile::from_json(dup_json).unwrap();
+        assert_ne!(
+            proj.cut_list.segments()[0].id,
+            proj.cut_list.segments()[1].id
+        );
+
+        // Windows reserved device names are safely prefixed.
+        let reserved = format_segment_filename(
+            "{label}",
+            "demo",
+            1,
+            "CON",
+            TimestampUs::ZERO,
+            TimestampUs::from_millis(1_000),
+            "mp4",
+        );
+        assert_eq!(reserved, "clip_CON.mp4");
+
+        // Invalid inverted segment in plan_smart_cut_segment produces empty plan.
+        let inv = Segment {
+            id: 99,
+            start: TimestampUs::from_millis(2_002),
+            end: TimestampUs::from_millis(2_000),
+            label: "Bad".into(),
+            enabled: true,
+        };
+        let kfs = KeyframeIndex::from_unsorted(vec![TimestampUs::from_millis(1_999)]);
+        let plan = plan_smart_cut_segment(&inv, &kfs);
+        assert!(plan.leading_reencode.is_none());
+        assert!(plan.stream_copy_body.is_none());
     }
 }

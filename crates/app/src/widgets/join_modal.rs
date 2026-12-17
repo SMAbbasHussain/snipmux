@@ -5,8 +5,8 @@ use crate::widgets::hint;
 use iced::widget::{
     button, checkbox, column, container, opaque, progress_bar, row, rule, scrollable, text,
 };
-use iced::{Alignment, Element, Font, Length};
-use media_core::{JoinItem, validate_join_compatibility};
+use iced::{Alignment, Element, Font, Length, Padding};
+use media_core::{JoinCompatibility, JoinItem};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone)]
@@ -27,6 +27,7 @@ pub enum JoinModalAction {
 #[allow(clippy::too_many_arguments)]
 pub fn view<'a, Message: Clone + 'a>(
     items: &'a [JoinItem],
+    compat: &'a JoinCompatibility,
     container_ext: &str,
     reencode: bool,
     probing_count: usize,
@@ -34,7 +35,6 @@ pub fn view<'a, Message: Clone + 'a>(
     on_action: impl Fn(JoinModalAction) -> Message + Copy + 'a,
 ) -> Element<'a, Message> {
     let is_running = matches!(phase, ExportPhase::Running(_) | ExportPhase::Cancelling);
-    let compat = validate_join_compatibility(items);
 
     let badge = if items.len() < 2 {
         ("ADD >= 2 CLIPS", theme::TEXT_MUTED)
@@ -195,16 +195,24 @@ pub fn view<'a, Message: Clone + 'a>(
         rule::horizontal(1).style(theme::hairline_rule),
         queue_toolbar,
         container(
-            scrollable(queue_col)
-                .height(Length::Shrink)
-                .style(theme::studio_scrollable),
+            scrollable(container(queue_col).padding(Padding {
+                top: 0.0,
+                right: 10.0,
+                bottom: 0.0,
+                left: 0.0,
+            }))
+            .height(Length::Shrink)
+            .style(theme::studio_scrollable),
         )
         .max_height(190),
     ]
     .spacing(10);
 
-    if items.len() >= 2 && !compat.lossless_compatible {
-        let preview_warns: Vec<&str> = compat.warnings.iter().take(3).map(String::as_str).collect();
+    if items.len() >= 2 && !compat.lossless_compatible && !reencode {
+        let mut preview_warns: Vec<String> = compat.warnings.iter().take(3).cloned().collect();
+        if compat.warnings.len() > 3 {
+            preview_warns.push(format!("(+{} more mismatches)", compat.warnings.len() - 3));
+        }
         body = body.push(
             container(
                 column![
@@ -269,12 +277,28 @@ pub fn view<'a, Message: Clone + 'a>(
     match phase {
         ExportPhase::Ready => {}
         ExportPhase::Running(prog) => {
+            let frac = if prog.fraction.is_finite() {
+                prog.fraction.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             body = body.push(
                 column![
-                    progress_bar(0.0..=1.0, prog.fraction)
+                    progress_bar(0.0..=1.0, frac)
                         .girth(7)
                         .style(theme::studio_progress_bar),
-                    text(&prog.status).size(11).color(theme::TEXT_SECONDARY),
+                    row![
+                        text(&prog.status)
+                            .size(11)
+                            .color(theme::TEXT_SECONDARY)
+                            .width(Length::Fill),
+                        text(format!("{:.0}%", frac * 100.0))
+                            .size(11)
+                            .font(theme::FONT_MONO_SEMIBOLD)
+                            .color(theme::ACCENT_TEAL),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
                 ]
                 .spacing(5),
             );
@@ -342,17 +366,23 @@ pub fn view<'a, Message: Clone + 'a>(
     }
 
     let can_start = items.len() >= 2 && probing_count == 0 && !is_running;
-    let footer = if is_running {
-        row![
+    let footer = match phase {
+        ExportPhase::Running(_) => row![
             container(text("")).width(Length::Fill),
             button(text("Cancel Join").size(12).font(theme::FONT_UI_MEDIUM))
                 .padding([7, 16])
                 .style(theme::danger_button)
                 .on_press(on_action(JoinModalAction::CancelJoin)),
         ]
-        .align_y(Alignment::Center)
-    } else {
-        row![
+        .align_y(Alignment::Center),
+        ExportPhase::Cancelling => row![
+            container(text("")).width(Length::Fill),
+            button(text("Cancelling…").size(12).font(theme::FONT_UI_MEDIUM))
+                .padding([7, 16])
+                .style(theme::danger_button),
+        ]
+        .align_y(Alignment::Center),
+        _ => row![
             container(text("")).width(Length::Fill),
             button(text("Close").size(12).font(theme::FONT_UI_MEDIUM))
                 .padding([7, 16])
@@ -368,12 +398,24 @@ pub fn view<'a, Message: Clone + 'a>(
             .on_press_maybe(can_start.then(|| on_action(JoinModalAction::StartJoin))),
         ]
         .spacing(8)
-        .align_y(Alignment::Center)
+        .align_y(Alignment::Center),
     };
+
+    let scrollable_body = container(
+        scrollable(container(body).padding(Padding {
+            top: 0.0,
+            right: 12.0,
+            bottom: 0.0,
+            left: 0.0,
+        }))
+        .height(Length::Shrink)
+        .style(theme::studio_scrollable),
+    )
+    .max_height(420);
 
     let card = container(
         column![
-            body,
+            scrollable_body,
             rule::horizontal(1).style(theme::hairline_rule),
             footer,
         ]

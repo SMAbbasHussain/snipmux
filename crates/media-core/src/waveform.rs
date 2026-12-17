@@ -4,7 +4,8 @@ pub const WAVEFORM_SAMPLE_RATE: u32 = 8_000;
 pub const LEVEL0_SAMPLES_PER_BUCKET: usize = 80; // 10ms at 8kHz
 pub const LEVEL0_BUCKET_US: i64 = 10_000;
 const LOD_FACTOR: usize = 4;
-const NUM_LEVELS: usize = 4; // 10ms, 40ms, 160ms, 640ms
+const NUM_LEVELS: usize = 6; // 10ms, 40ms, 160ms, 640ms, 2.56s, 10.24s
+const MAX_PRERESERVE_L0_BUCKETS: usize = 2_160_000; // cap pre-alloc at ~6 hours (8.6 MB)
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PeakBucket {
@@ -79,8 +80,8 @@ impl PeakStats {
     }
 }
 
-/// 4-level min/max mipmap audio peak pyramid supporting progressive background ingestion
-/// and O(columns) viewport queries across arbitrary zoom levels.
+/// 6-level min/max mipmap audio peak pyramid supporting progressive background ingestion
+/// and O(columns) viewport queries across arbitrary zoom levels (milliseconds to multi-hour).
 #[derive(Debug, Clone)]
 pub struct PeakPyramid {
     sample_rate: u32,
@@ -103,10 +104,27 @@ impl PeakPyramid {
 
     pub fn with_sample_rate(sample_rate: u32, expected_duration: TimestampUs) -> Self {
         let sr = sample_rate.max(1);
+        let dur_us = expected_duration.0.max(0);
+        let bucket_samples =
+            (((sr as u64).saturating_mul(LEVEL0_BUCKET_US as u64)) / 1_000_000).max(1) as u128;
+        let est_l0 = if dur_us > 0 {
+            let total_samples = (dur_us as u128).saturating_mul(sr as u128) / 1_000_000;
+            (total_samples / bucket_samples + 1).min(MAX_PRERESERVE_L0_BUCKETS as u128) as usize
+        } else {
+            0
+        };
+        let mut levels: [Vec<PeakBucket>; NUM_LEVELS] = Default::default();
+        if est_l0 > 0 {
+            let mut cap = est_l0;
+            for level in &mut levels {
+                *level = Vec::with_capacity(cap);
+                cap = cap.div_ceil(LOD_FACTOR);
+            }
+        }
         Self {
             sample_rate: sr,
-            expected_duration: TimestampUs(expected_duration.0.max(0)),
-            levels: Default::default(),
+            expected_duration: TimestampUs(dur_us),
+            levels,
             total_samples_ingested: 0,
             sum_sq: 0.0,
             max_abs: 0.0,
@@ -183,46 +201,134 @@ impl PeakPyramid {
     }
 
     pub fn push_pcm_chunk(&mut self, samples: &[f32]) {
-        if self.finished {
+        if self.finished || samples.is_empty() {
             return;
         }
         let bucket_samples = self.samples_per_l0_bucket();
-        for &raw in samples {
-            let s = if raw.is_finite() {
-                raw.clamp(-1.0, 1.0)
-            } else {
-                0.0
-            };
-            let abs = s.abs();
-            self.sum_sq += (s as f64) * (s as f64);
-            if abs > self.max_abs {
-                self.max_abs = abs;
-            }
-            if abs >= 0.999 {
-                self.clipped_samples = self.clipped_samples.saturating_add(1);
-            }
-            if self.partial_count == 0 {
-                self.partial_min = s;
-                self.partial_max = s;
-            } else {
-                if s < self.partial_min {
-                    self.partial_min = s;
-                }
-                if s > self.partial_max {
-                    self.partial_max = s;
-                }
-            }
-            self.partial_count += 1;
-            self.total_samples_ingested += 1;
+        let incoming_buckets = (self.partial_count + samples.len()) / bucket_samples;
+        if incoming_buckets > 0 {
+            self.levels[0].reserve(incoming_buckets);
+        }
 
-            if self.partial_count >= bucket_samples {
-                let b = PeakBucket::from_f32_bounds(self.partial_min, self.partial_max);
+        // Hoist accumulators into locals so LLVM keeps them in registers across the hot inner loop.
+        let mut sum_sq = self.sum_sq;
+        let mut max_abs = self.max_abs;
+        let mut clipped_samples = self.clipped_samples;
+        let mut total_samples = self.total_samples_ingested;
+        let mut partial_count = self.partial_count;
+        let mut partial_min = self.partial_min;
+        let mut partial_max = self.partial_max;
+
+        let mut slice = samples;
+
+        // 1. Finish any in-progress partial bucket from the previous chunk.
+        if partial_count > 0 {
+            let need = bucket_samples.saturating_sub(partial_count);
+            let take = need.min(slice.len());
+            let (head, tail) = slice.split_at(take);
+            for &raw in head {
+                let s = if raw.is_finite() {
+                    raw.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+                let abs = s.abs();
+                sum_sq += (s as f64) * (s as f64);
+                if abs > max_abs {
+                    max_abs = abs;
+                }
+                if abs >= 0.999 {
+                    clipped_samples = clipped_samples.saturating_add(1);
+                }
+                if s < partial_min {
+                    partial_min = s;
+                }
+                if s > partial_max {
+                    partial_max = s;
+                }
+            }
+            partial_count += take;
+            total_samples = total_samples.saturating_add(take as u64);
+            slice = tail;
+
+            if partial_count >= bucket_samples {
+                let b = PeakBucket::from_f32_bounds(partial_min, partial_max);
                 self.push_l0_bucket(b);
-                self.partial_count = 0;
-                self.partial_min = 0.0;
-                self.partial_max = 0.0;
+                partial_count = 0;
+                partial_min = 0.0;
+                partial_max = 0.0;
             }
         }
+
+        // 2. Process all full aligned buckets in tight branch-light inner loops.
+        let mut chunks = slice.chunks_exact(bucket_samples);
+        for chunk in &mut chunks {
+            let mut b_min = f32::INFINITY;
+            let mut b_max = f32::NEG_INFINITY;
+            for &raw in chunk {
+                let s = if raw.is_finite() {
+                    raw.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+                let abs = s.abs();
+                sum_sq += (s as f64) * (s as f64);
+                if abs > max_abs {
+                    max_abs = abs;
+                }
+                if abs >= 0.999 {
+                    clipped_samples = clipped_samples.saturating_add(1);
+                }
+                if s < b_min {
+                    b_min = s;
+                }
+                if s > b_max {
+                    b_max = s;
+                }
+            }
+            self.push_l0_bucket(PeakBucket::from_f32_bounds(b_min, b_max));
+            total_samples = total_samples.saturating_add(bucket_samples as u64);
+        }
+
+        // 3. Stash any trailing partial samples.
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut b_min = f32::INFINITY;
+            let mut b_max = f32::NEG_INFINITY;
+            for &raw in rem {
+                let s = if raw.is_finite() {
+                    raw.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+                let abs = s.abs();
+                sum_sq += (s as f64) * (s as f64);
+                if abs > max_abs {
+                    max_abs = abs;
+                }
+                if abs >= 0.999 {
+                    clipped_samples = clipped_samples.saturating_add(1);
+                }
+                if s < b_min {
+                    b_min = s;
+                }
+                if s > b_max {
+                    b_max = s;
+                }
+            }
+            partial_count = rem.len();
+            partial_min = b_min;
+            partial_max = b_max;
+            total_samples = total_samples.saturating_add(rem.len() as u64);
+        }
+
+        self.sum_sq = sum_sq;
+        self.max_abs = max_abs;
+        self.clipped_samples = clipped_samples;
+        self.total_samples_ingested = total_samples;
+        self.partial_count = partial_count;
+        self.partial_min = partial_min;
+        self.partial_max = partial_max;
     }
 
     pub fn finish(&mut self) {
@@ -253,7 +359,7 @@ impl PeakPyramid {
         self.levels[0].push(bucket);
         for lvl in 1..NUM_LEVELS {
             let child_len = self.levels[lvl - 1].len();
-            if child_len % LOD_FACTOR == 0 {
+            if child_len.is_multiple_of(LOD_FACTOR) {
                 let start = child_len - LOD_FACTOR;
                 let mut merged = self.levels[lvl - 1][start];
                 for &b in &self.levels[lvl - 1][start + 1..child_len] {

@@ -1,5 +1,6 @@
 use crate::MediaEngineError;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use tokio::process::Command;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +30,7 @@ impl ToolPaths {
 pub fn configure_command(program: &Path) -> Command {
     let mut cmd = Command::new(program);
     cmd.kill_on_drop(true);
+    cmd.stdin(Stdio::null());
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;

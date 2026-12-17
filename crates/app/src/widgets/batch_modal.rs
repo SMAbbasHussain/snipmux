@@ -82,7 +82,7 @@ pub fn view<'a, Message: Clone + 'a>(
         .size(11.5)
         .color(theme::TEXT_MUTED);
 
-    let ops: Vec<(&'static str, BatchOperation)> = vec![
+    let ops: [(&'static str, BatchOperation); 8] = [
         (
             "Remux .mp4",
             BatchOperation::Remux {
@@ -194,8 +194,8 @@ pub fn view<'a, Message: Clone + 'a>(
     ]
     .spacing(12);
 
-    if matches!(operation, BatchOperation::Preset { .. }) {
-        let opts_row = row![
+    if let BatchOperation::Preset { preset, .. } = operation {
+        let mut opts_row = row![
             checkbox(normalize_lufs)
                 .label("Normalize −14 LUFS")
                 .on_toggle_maybe(
@@ -205,18 +205,22 @@ pub fn view<'a, Message: Clone + 'a>(
                 .size(14)
                 .text_size(11.5)
                 .style(theme::studio_checkbox),
-            checkbox(use_hw_encode)
-                .label("GPU hardware encode")
-                .on_toggle_maybe(
-                    (!is_running)
-                        .then_some(move |v| on_action(BatchModalAction::ToggleHwEncode(v))),
-                )
-                .size(14)
-                .text_size(11.5)
-                .style(theme::studio_checkbox),
         ]
         .spacing(14)
         .align_y(Alignment::Center);
+        if !preset.is_audio_only() {
+            opts_row = opts_row.push(
+                checkbox(use_hw_encode)
+                    .label("GPU hardware encode")
+                    .on_toggle_maybe(
+                        (!is_running)
+                            .then_some(move |v| on_action(BatchModalAction::ToggleHwEncode(v))),
+                    )
+                    .size(14)
+                    .text_size(11.5)
+                    .style(theme::studio_checkbox),
+            );
+        }
         body = body.push(
             row![
                 text("Options")
@@ -317,15 +321,29 @@ pub fn view<'a, Message: Clone + 'a>(
     match phase {
         BatchPhase::Ready => {}
         BatchPhase::Running(prog) => {
+            let frac = if prog.fraction.is_finite() {
+                prog.fraction.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             body = body.push(
                 column![
-                    progress_bar(0.0..=1.0, prog.fraction)
+                    progress_bar(0.0..=1.0, frac)
                         .girth(8)
                         .style(theme::studio_progress_bar),
-                    text(&prog.current_file)
-                        .size(11)
-                        .font(Font::MONOSPACE)
-                        .color(theme::TEXT_SECONDARY),
+                    row![
+                        text(&prog.current_file)
+                            .size(11)
+                            .font(Font::MONOSPACE)
+                            .color(theme::TEXT_SECONDARY)
+                            .width(Length::Fill),
+                        text(format!("{:.0}%", frac * 100.0))
+                            .size(11)
+                            .font(theme::FONT_MONO_SEMIBOLD)
+                            .color(theme::ACCENT_TEAL),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
                 ]
                 .spacing(6),
             );
@@ -351,35 +369,61 @@ pub fn view<'a, Message: Clone + 'a>(
             } else {
                 format!("Batch finished: {ok_count} succeeded, {err_count} failed")
             };
+            let mut done_col = column![
+                row![
+                    text(banner_text)
+                        .size(11.5)
+                        .font(theme::FONT_UI_SEMIBOLD)
+                        .color(if err_count == 0 {
+                            theme::ACCENT_TEAL
+                        } else {
+                            theme::ACCENT_AMBER
+                        })
+                        .width(Length::Fill),
+                    button(text("Open Folder").size(11).font(theme::FONT_UI_SEMIBOLD))
+                        .padding([5, 10])
+                        .style(theme::secondary_button)
+                        .on_press(on_action(BatchModalAction::OpenOutputFolder(
+                            output_dir.clone(),
+                        ))),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(5);
+            if err_count > 0 {
+                let mut err_lines: Vec<String> = results
+                    .iter()
+                    .filter_map(|r| {
+                        let err = r.output.as_ref().err()?;
+                        let fname = r
+                            .input
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("file");
+                        Some(format!("• {fname}: {err}"))
+                    })
+                    .take(4)
+                    .collect();
+                if err_count > 4 {
+                    err_lines.push(format!("(+{} more failures)", err_count - 4));
+                }
+                done_col = done_col.push(
+                    text(err_lines.join("\n"))
+                        .size(10)
+                        .font(Font::MONOSPACE)
+                        .color(theme::TEXT_SECONDARY),
+                );
+            }
             body = body.push(
-                container(
-                    row![
-                        text(banner_text)
-                            .size(11.5)
-                            .font(theme::FONT_UI_SEMIBOLD)
-                            .color(if err_count == 0 {
-                                theme::ACCENT_TEAL
-                            } else {
-                                theme::ACCENT_AMBER
-                            })
-                            .width(Length::Fill),
-                        button(text("Open Folder").size(11).font(theme::FONT_UI_SEMIBOLD))
-                            .padding([5, 10])
-                            .style(theme::secondary_button)
-                            .on_press(on_action(BatchModalAction::OpenOutputFolder(
-                                output_dir.clone(),
-                            ))),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                )
-                .padding([8, 10])
-                .width(Length::Fill)
-                .style(theme::callout_banner(if err_count == 0 {
-                    theme::ACCENT_TEAL
-                } else {
-                    theme::ACCENT_AMBER
-                })),
+                container(done_col)
+                    .padding([8, 10])
+                    .width(Length::Fill)
+                    .style(theme::callout_banner(if err_count == 0 {
+                        theme::ACCENT_TEAL
+                    } else {
+                        theme::ACCENT_AMBER
+                    })),
             );
         }
         BatchPhase::Failed(err) => {
@@ -392,16 +436,21 @@ pub fn view<'a, Message: Clone + 'a>(
         }
     }
 
-    let footer = if is_running {
-        row![
+    let footer = match phase {
+        BatchPhase::Running(_) => row![
             container(text("")).width(Length::Fill),
             button(text("Cancel Batch").size(12).font(theme::FONT_UI_SEMIBOLD))
                 .padding([7, 14])
                 .style(theme::danger_button)
                 .on_press(on_action(BatchModalAction::CancelBatch)),
-        ]
-    } else {
-        row![
+        ],
+        BatchPhase::Cancelling => row![
+            container(text("")).width(Length::Fill),
+            button(text("Cancelling…").size(12).font(theme::FONT_UI_SEMIBOLD))
+                .padding([7, 14])
+                .style(theme::danger_button),
+        ],
+        _ => row![
             button(text("Close").size(12).font(theme::FONT_UI_MEDIUM))
                 .padding([7, 14])
                 .style(theme::secondary_button)
@@ -415,7 +464,7 @@ pub fn view<'a, Message: Clone + 'a>(
             .padding([7, 16])
             .style(theme::primary_button)
             .on_press_maybe((!files.is_empty()).then(|| on_action(BatchModalAction::StartBatch))),
-        ]
+        ],
     };
 
     body = body

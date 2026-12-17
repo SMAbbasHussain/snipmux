@@ -1,5 +1,7 @@
 use crate::container::ContainerError;
-use crate::probe::{Chapter, KeyframeIndex, MediaInfo, ProbeSource, TrackInfo, TrackKind};
+use crate::probe::{
+    Chapter, ColorSpace, KeyframeIndex, MediaInfo, ProbeSource, TrackInfo, TrackKind,
+};
 use crate::time::TimestampUs;
 use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom};
@@ -27,6 +29,8 @@ const ID_DEFAULT_DURATION: u32 = 0x0023_E383;
 const ID_VIDEO: u32 = 0xE0;
 const ID_PIXEL_WIDTH: u32 = 0xB0;
 const ID_PIXEL_HEIGHT: u32 = 0xBA;
+const ID_COLOUR: u32 = 0x55B0;
+const ID_MATRIX_COEFFICIENTS: u32 = 0x55B1;
 const ID_AUDIO: u32 = 0xE1;
 const ID_SAMPLING_FREQ: u32 = 0xB5;
 const ID_CHANNELS: u32 = 0x9F;
@@ -53,7 +57,8 @@ struct MkvState {
     timestamp_scale_ns: u64,
     duration_ticks: Option<f64>,
     tracks: Vec<(u64, TrackInfo)>,
-    cue_points: Vec<(u64, Vec<u64>)>, // (cue_time_ticks, track_numbers)
+    /// Flat `(cue_time_ticks, optional_track_number)` entries avoiding per-CuePoint `Vec` allocs.
+    cue_points: Vec<(u64, Option<u64>)>,
     raw_chapters: Vec<(TimestampUs, Option<TimestampUs>, String)>,
     seek_targets: Vec<(u32, u64)>, // (element_id, relative_offset_in_segment)
     seen_info: bool,
@@ -116,7 +121,13 @@ pub fn parse_mkv<R: Read + Seek>(
         }
         match size {
             Some(s) => {
-                reader.seek(SeekFrom::Current(s as i64))?;
+                let cur = reader.stream_position()?;
+                let skip = s.min(file_size_bytes.saturating_sub(cur));
+                if skip > 0 && skip <= i64::MAX as u64 {
+                    reader.seek(SeekFrom::Current(skip as i64))?;
+                } else if skip > 0 {
+                    reader.seek(SeekFrom::Start(file_size_bytes))?;
+                }
             }
             None => return Ok(None),
         }
@@ -160,8 +171,14 @@ pub fn parse_mkv<R: Read + Seek>(
             let mut buf = vec![0u8; size as usize];
             reader.read_exact(&mut buf)?;
             handle_segment_element(id, &buf, &mut state);
+        } else {
+            let skip = next_pos.saturating_sub(elem_data_pos);
+            if skip > 0 && skip <= i64::MAX as u64 {
+                reader.seek(SeekFrom::Current(skip as i64))?;
+            } else {
+                reader.seek(SeekFrom::Start(next_pos))?;
+            }
         }
-        reader.seek(SeekFrom::Start(next_pos))?;
     }
 
     // Follow SeekHead pointers directly to any missing metadata or EOF Cues.
@@ -222,14 +239,14 @@ pub fn parse_mkv<R: Read + Seek>(
         return Ok(None);
     }
 
-    let mut kf_pts: Vec<TimestampUs> = Vec::new();
-    for (cue_time, cue_tracks) in &state.cue_points {
-        let matches_primary = match primary_video_track_num {
-            Some(vid_num) => cue_tracks.is_empty() || cue_tracks.contains(&vid_num),
-            None => true,
+    let mut kf_pts: Vec<TimestampUs> = Vec::with_capacity(state.cue_points.len());
+    for &(cue_time, cue_track) in &state.cue_points {
+        let matches_primary = match (primary_video_track_num, cue_track) {
+            (Some(vid_num), Some(tn)) => tn == vid_num,
+            (Some(_), None) | (None, _) => true,
         };
         if matches_primary {
-            let us = ((*cue_time as u128) * (state.timestamp_scale_ns as u128)) / 1_000;
+            let us = ((cue_time as u128) * (state.timestamp_scale_ns as u128)) / 1_000;
             kf_pts.push(TimestampUs(us.min(i64::MAX as u128) as i64));
         }
     }
@@ -238,18 +255,20 @@ pub fn parse_mkv<R: Read + Seek>(
         return Ok(None);
     }
 
-    let keyframes = KeyframeIndex::from_unsorted(kf_pts);
+    // Require a valid positive Info.Duration; otherwise fall back to ffprobe so we never
+    // silently truncate the final GOP or report 0s on audio-only/live-muxed MKV/WebM files.
     let duration = match state.duration_ticks {
         Some(ticks) if ticks.is_finite() && ticks > 0.0 => {
             let us = (ticks * (state.timestamp_scale_ns as f64) / 1_000.0).round();
-            TimestampUs(us.clamp(0.0, i64::MAX as f64) as i64)
+            let clamped = us.clamp(0.0, i64::MAX as f64) as i64;
+            if clamped <= 0 {
+                return Ok(None);
+            }
+            TimestampUs(clamped)
         }
-        _ => keyframes
-            .as_slice()
-            .last()
-            .copied()
-            .unwrap_or(TimestampUs::ZERO),
+        _ => return Ok(None),
     };
+    let keyframes = KeyframeIndex::from_unsorted(kf_pts);
 
     let chapters = finalize_mkv_chapters(state.raw_chapters, duration);
 
@@ -359,9 +378,11 @@ fn parse_tracks(data: &[u8], state: &mut MkvState) {
         let mut kind = TrackKind::Other;
         let mut codec_name = "unknown".to_string();
         let mut language: Option<String> = None;
+        let mut has_bcp47 = false;
         let mut title: Option<String> = None;
         let mut width: Option<u32> = None;
         let mut height: Option<u32> = None;
+        let mut color_space: Option<ColorSpace> = None;
         let mut fps_num: Option<u32> = None;
         let mut fps_den: Option<u32> = None;
         let mut sample_rate: Option<u32> = None;
@@ -384,12 +405,23 @@ fn parse_tracks(data: &[u8], state: &mut MkvState) {
                     let raw = String::from_utf8_lossy(cpay);
                     codec_name = map_mkv_codec_id(raw.trim_end_matches('\0'));
                 }
-                ID_LANGUAGE | ID_LANGUAGE_BCP47 => {
+                ID_LANGUAGE_BCP47 => {
                     let s = String::from_utf8_lossy(cpay)
                         .trim_end_matches('\0')
                         .to_string();
                     if !s.is_empty() && s != "und" {
                         language = Some(s);
+                        has_bcp47 = true;
+                    }
+                }
+                ID_LANGUAGE => {
+                    if !has_bcp47 {
+                        let s = String::from_utf8_lossy(cpay)
+                            .trim_end_matches('\0')
+                            .to_string();
+                        if !s.is_empty() && s != "und" {
+                            language = Some(s);
+                        }
                     }
                 }
                 ID_NAME => {
@@ -420,6 +452,20 @@ fn parse_tracks(data: &[u8], state: &mut MkvState) {
                             ID_PIXEL_HEIGHT => {
                                 height = read_be_uint(vpay).and_then(|v| u32::try_from(v).ok());
                             }
+                            ID_COLOUR => {
+                                for (col_id, col_pay) in iter_ebml_slice(vpay) {
+                                    if col_id == ID_MATRIX_COEFFICIENTS
+                                        && let Some(matrix) = read_be_uint(col_pay)
+                                    {
+                                        color_space = match matrix {
+                                            1 => Some(ColorSpace::Bt709),
+                                            5 | 6 => Some(ColorSpace::Bt601),
+                                            9 | 10 => Some(ColorSpace::Bt2020),
+                                            _ => color_space,
+                                        };
+                                    }
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -429,7 +475,7 @@ fn parse_tracks(data: &[u8], state: &mut MkvState) {
                         match aid {
                             ID_SAMPLING_FREQ => {
                                 sample_rate = read_be_float(apay)
-                                    .filter(|f| f.is_finite() && *f > 0.0)
+                                    .filter(|f| f.is_finite() && *f > 0.0 && *f <= 768_000.0)
                                     .map(|f| f.round() as u32)
                                     .filter(|&r| r > 0);
                             }
@@ -464,7 +510,7 @@ fn parse_tracks(data: &[u8], state: &mut MkvState) {
                 sample_rate,
                 channels,
                 bit_rate: None,
-                color_space: None,
+                color_space,
                 pix_fmt: None,
                 default_selected: matches!(
                     kind,
@@ -481,7 +527,8 @@ fn parse_cues(data: &[u8], state: &mut MkvState) {
             continue;
         }
         let mut cue_time: Option<u64> = None;
-        let mut tracks = Vec::new();
+        let before_len = state.cue_points.len();
+        let mut saw_track = false;
         for (cid, cpay) in iter_ebml_slice(payload) {
             match cid {
                 ID_CUE_TIME => {
@@ -492,7 +539,10 @@ fn parse_cues(data: &[u8], state: &mut MkvState) {
                         if pid == ID_CUE_TRACK
                             && let Some(tn) = read_be_uint(ppay)
                         {
-                            tracks.push(tn);
+                            // Temporarily store 0 for cue_time if CueTrackPositions precedes CueTime;
+                            // patched immediately below once CuePoint finishes.
+                            state.cue_points.push((cue_time.unwrap_or(0), Some(tn)));
+                            saw_track = true;
                         }
                     }
                 }
@@ -500,7 +550,15 @@ fn parse_cues(data: &[u8], state: &mut MkvState) {
             }
         }
         if let Some(t) = cue_time {
-            state.cue_points.push((t, tracks));
+            if saw_track {
+                for entry in &mut state.cue_points[before_len..] {
+                    entry.0 = t;
+                }
+            } else {
+                state.cue_points.push((t, None));
+            }
+        } else {
+            state.cue_points.truncate(before_len);
         }
     }
 }
@@ -578,7 +636,7 @@ fn finalize_mkv_chapters(
         };
         if end > start {
             chapters.push(Chapter {
-                title: raw[i].2.clone(),
+                title: std::mem::take(&mut raw[i].2),
                 start,
                 end,
             });

@@ -9,13 +9,13 @@ const TOOLTIP_DELAY: Duration = Duration::from_millis(260);
 /// an optional right-aligned keyboard shortcut pill, and a concise plain-English description.
 pub fn tip<'a, Message: 'a>(
     target: impl Into<Element<'a, Message>>,
-    title: impl Into<String>,
-    description: impl Into<String>,
+    title: impl text::IntoFragment<'a>,
+    description: impl text::IntoFragment<'a>,
     shortcut: Option<&'a str>,
     position: tooltip::Position,
 ) -> Element<'a, Message> {
     let mut header = row![
-        text(title.into())
+        text(title)
             .size(11.5)
             .font(theme::FONT_UI_SEMIBOLD)
             .color(theme::TEXT_PRIMARY),
@@ -39,9 +39,7 @@ pub fn tip<'a, Message: 'a>(
     let body = container(
         column![
             header,
-            text(description.into())
-                .size(11)
-                .color(theme::TEXT_SECONDARY),
+            text(description).size(11).color(theme::TEXT_SECONDARY),
         ]
         .spacing(3),
     )
@@ -58,8 +56,8 @@ pub fn tip<'a, Message: 'a>(
 
 pub fn tip_bottom<'a, Message: 'a>(
     target: impl Into<Element<'a, Message>>,
-    title: impl Into<String>,
-    description: impl Into<String>,
+    title: impl text::IntoFragment<'a>,
+    description: impl text::IntoFragment<'a>,
     shortcut: Option<&'a str>,
 ) -> Element<'a, Message> {
     tip(
@@ -73,8 +71,8 @@ pub fn tip_bottom<'a, Message: 'a>(
 
 pub fn tip_top<'a, Message: 'a>(
     target: impl Into<Element<'a, Message>>,
-    title: impl Into<String>,
-    description: impl Into<String>,
+    title: impl text::IntoFragment<'a>,
+    description: impl text::IntoFragment<'a>,
     shortcut: Option<&'a str>,
 ) -> Element<'a, Message> {
     tip(target, title, description, shortcut, tooltip::Position::Top)
@@ -82,8 +80,8 @@ pub fn tip_top<'a, Message: 'a>(
 
 pub fn tip_left<'a, Message: 'a>(
     target: impl Into<Element<'a, Message>>,
-    title: impl Into<String>,
-    description: impl Into<String>,
+    title: impl text::IntoFragment<'a>,
+    description: impl text::IntoFragment<'a>,
     shortcut: Option<&'a str>,
 ) -> Element<'a, Message> {
     tip(

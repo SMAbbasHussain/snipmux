@@ -1709,3 +1709,147 @@ async fn test_custom_caption_style_burn_in_and_png_watermark_overlay() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn test_audio_only_sidecar_subtitles_survive_and_soft_mux_preserves_existing_sub_metadata() {
+    let tools = ToolPaths::discover(None).expect("ffmpeg/ffprobe must be installed");
+    let dir = std::env::temp_dir().join("snipmux_sidecar_and_multisub_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Build an MKV with video, audio, and an existing English subtitle stream #0.
+    let sub0_srt = dir.join("orig_en.srt");
+    std::fs::write(
+        &sub0_srt,
+        "1\n00:00:00,200 --> 00:00:01,800\nOriginal English\n\n",
+    )
+    .unwrap();
+    let input = dir.join("with_sub0.mkv");
+    let st = Command::new(&tools.ffmpeg)
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=duration=2:size=320x180:rate=25",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2:sample_rate=48000",
+            "-i",
+            sub0_srt.to_str().unwrap(),
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-map",
+            "2:0",
+            "-c:v",
+            "libx264",
+            "-g",
+            "25",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-c:s",
+            "srt",
+            "-metadata:s:s:0",
+            "language=eng",
+            "-metadata:s:s:0",
+            "title=Original Track",
+            input.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    let info = probe_media(&tools, &input).await.unwrap();
+    let cuts = CutList::new(info.duration);
+    let eff = cuts.effective_cut_ranges(&info.keyframes, SnapMode::PreviousKeyframe);
+
+    let mut extra_sub = media_core::SubtitleTrack::new(media_core::SubtitleFormat::Srt);
+    extra_sub.language = Some("jpn".into());
+    extra_sub.title = Some("Japanese Added".into());
+    extra_sub
+        .add_cue(
+            TimestampUs::from_millis(100),
+            TimestampUs::from_millis(1_500),
+            "Konnichiwa",
+        )
+        .unwrap();
+
+    // 1. AudioOnly (.wav) + Sidecar (.srt): sidecar must land next to `out.wav` and NOT be deleted!
+    let out_wav = dir.join("audio_out.wav");
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let (_c, crx) = watch::channel(false);
+    let outs = run_lossless_export(
+        &tools,
+        ExportRequest {
+            input: input.clone(),
+            output: out_wav.clone(),
+            segments: eff.clone(),
+            smart_cut_hints: SmartCutCodecHints::from_media_info(&info),
+            selected_streams: info.default_selected_streams(),
+            mode: ExportMode::Merge,
+            subtitles: Some(extra_sub.clone()),
+            subtitle_export: SubtitleExportMode::Sidecar(media_core::SubtitleFormat::Srt),
+            export_preset: media_core::ExportPreset::AudioOnly(media_core::AudioExportFormat::Wav),
+            ..ExportRequest::default()
+        },
+        tx,
+        crx,
+    )
+    .await
+    .unwrap();
+    let expected_sidecar = out_wav.with_extension("srt");
+    assert!(out_wav.is_file(), "WAV audio output must exist");
+    assert!(
+        expected_sidecar.is_file(),
+        "sidecar subtitle beside AudioOnly output must NOT be deleted with stage dir (got {outs:?})"
+    );
+    assert!(outs.contains(&expected_sidecar));
+
+    // 2. SoftMux onto MKV that ALREADY has subtitle #0: must preserve #0 metadata and tag #1 as jpn!
+    let out_mkv = dir.join("two_subs.mkv");
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    let (_c2, crx2) = watch::channel(false);
+    run_lossless_export(
+        &tools,
+        ExportRequest {
+            input,
+            output: out_mkv.clone(),
+            segments: eff,
+            smart_cut_hints: SmartCutCodecHints::from_media_info(&info),
+            selected_streams: info.default_selected_streams(),
+            mode: ExportMode::Merge,
+            subtitles: Some(extra_sub),
+            subtitle_export: SubtitleExportMode::SoftMux,
+            ..ExportRequest::default()
+        },
+        tx2,
+        crx2,
+    )
+    .await
+    .unwrap();
+
+    let out_info = probe_with_ffprobe(&tools, &out_mkv).await.unwrap();
+    let subs: Vec<_> = out_info
+        .tracks
+        .iter()
+        .filter(|t| t.kind == media_core::TrackKind::Subtitle)
+        .collect();
+    assert_eq!(
+        subs.len(),
+        2,
+        "expected 2 subtitle tracks (orig + soft-muxed)"
+    );
+    assert_eq!(subs[0].language.as_deref(), Some("eng"));
+    assert_eq!(subs[0].title.as_deref(), Some("Original Track"));
+    assert_eq!(subs[1].language.as_deref(), Some("jpn"));
+    assert_eq!(subs[1].title.as_deref(), Some("Japanese Added"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

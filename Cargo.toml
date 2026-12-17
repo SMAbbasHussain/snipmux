@@ -8,11 +8,11 @@ members = [
 ]
 
 [workspace.package]
-version = "0.8.0"
+version = "0.8.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/SMAbbasHussain/snipmux"
-rust-version = "1.85"
+rust-version = "1.88"
 
 [workspace.dependencies]
 media-core = { path = "crates/media-core" }
@@ -20,7 +20,7 @@ media-engine = { path = "crates/media-engine" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "process", "io-util", "sync", "time", "fs", "macros", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "process", "io-util", "sync", "time", "fs", "macros"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 sha2 = "0.10"
@@ -29,9 +29,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 cpal = "0.15"
 rfd = "0.15"
 bytemuck = { version = "1", features = ["derive"] }
-iced = { version = "0.14", features = ["wgpu", "canvas", "tokio", "advanced", "svg", "image"] }
+iced = { version = "0.14", default-features = false, features = ["wgpu", "crisp", "web-colors", "canvas", "tokio", "advanced", "svg", "image-without-codecs", "x11", "wayland", "linux-theme-detection"] }
 
 [profile.release]
-lto = "thin"
+lto = true
+panic = "abort"
 codegen-units = 1
 strip = "symbols"

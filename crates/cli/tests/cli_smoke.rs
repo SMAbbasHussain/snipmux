@@ -155,5 +155,31 @@ fn test_snipmux_cli_probe_export_cutlist_render_and_join() {
     assert!(batch_dir.join("clip_a.wav").is_file());
     assert!(batch_dir.join("clip_b.wav").is_file());
 
+    // 6. Conflicting `--trim-black` + `--preset` must fail clearly rather than silently dropping flags.
+    let conflict_out = Command::new(cli_bin)
+        .args([
+            "batch",
+            clip_a.to_str().unwrap(),
+            "-o",
+            batch_dir.to_str().unwrap(),
+            "--trim-black",
+            "--preset",
+            "wav",
+        ])
+        .output()
+        .unwrap();
+    assert!(!conflict_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&conflict_out.stderr).contains("cannot be combined"),
+        "expected conflict error message"
+    );
+
+    // 7. `--` end-of-flags separator works with `probe`.
+    let dash_probe = Command::new(cli_bin)
+        .args(["probe", "--json", "--", clip_a.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(dash_probe.status.success());
+
     let _ = std::fs::remove_dir_all(&dir);
 }

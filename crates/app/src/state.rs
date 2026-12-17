@@ -7,7 +7,9 @@ use crate::widgets::hint;
 use crate::widgets::join_modal::{self, JoinModalAction};
 use crate::widgets::menu_bar::{self, MenuCommand, MenuContext, TopMenu};
 use crate::widgets::segment_list::{self, SegmentAction};
-use crate::widgets::subtitle_panel::{self, ModelDownloadPhase, SubtitleAction, TranscribePhase};
+use crate::widgets::subtitle_panel::{
+    self, ModelDownloadPhase, SubtitleAction, SubtitlePanelCache, TranscribePhase,
+};
 use crate::widgets::timeline_canvas::{TimelineCanvas, TimelineEvent, TimelineThumbnail};
 use crate::widgets::track_panel::{self, StreamAction};
 use crate::widgets::video_viewport::VideoViewport;
@@ -19,13 +21,13 @@ use iced::{Alignment, Color, Element, Event, Font, Length, Padding, Subscription
 use media_core::{
     AppPreferences, AudioProcessingOptions, BlurRegion, BlurStyle, CaptionPosition,
     CaptionStylePreset, Chapter, ContainerMetadata, CustomCaptionStyle, CutList,
-    CutListExportFormat, CutMode, ExportPreset, ExternalTrack, JoinItem, MAX_RECENT_FILES,
-    MediaInfo, PeakPyramid, PreviewCutsAction, ProbeSource, ProjectFile, SilenceConfig, SnapMode,
-    StreamMetadataOverride, SubtitleFormat, SubtitleIssue, SubtitleLintConfig, SubtitleTrack,
-    TimeRange, TimestampUs, TrackKind, TranscodeOptions, VideoEffects, WatermarkConfig,
-    add_chapter_marker, chapters_from_segments, default_autosave_path,
-    detect_silences_from_pyramid, estimate_export_bytes, export_cut_list, next_common_language,
-    non_silent_ranges, strip_markup_tags,
+    CutListExportFormat, CutMode, EffectiveSegment, ExportPreset, ExternalTrack, JoinCompatibility,
+    JoinItem, MAX_RECENT_FILES, MediaInfo, PeakPyramid, PreviewCutsAction, ProbeSource,
+    ProjectFile, SilenceConfig, SmartCutPlan, SnapMode, StreamMetadataOverride, SubtitleFormat,
+    SubtitleIssue, SubtitleLintConfig, SubtitleTrack, TimeRange, TimestampUs, TrackKind,
+    TranscodeOptions, VideoEffects, WatermarkConfig, add_chapter_marker, chapters_from_segments,
+    default_autosave_path, detect_silences_from_pyramid, estimate_export_bytes, export_cut_list,
+    next_common_language, non_silent_ranges, strip_markup_tags, validate_join_compatibility,
 };
 use media_engine::{
     AudioPlayer, BatchItemResult, BatchJobRequest, BatchOperation, BatchQueueProgress,
@@ -33,22 +35,29 @@ use media_engine::{
     ModelDownloadProgress, SmartCutCodecHints, SubtitleExportMode, ThumbnailStrip, ToolPaths,
     TranscribeProgress, TranscribeRequest, VideoDecoderHandle, WhisperModelPreset, Yuv420Frame,
     build_ffmpeg_command_preview, capture_frame_snapshot, default_snapshot_filename,
-    demux_all_tracks, detect_black_frames, detect_hw_encoders, detect_scene_changes,
-    discover_local_models, discover_whisper_cli, download_whisper_preset,
-    extract_embedded_subtitle, install_whisper_cli, probe_media, ranges_from_split_points,
-    run_batch_join, run_batch_queue, run_lossless_export, run_whisper_transcription,
-    spawn_thumbnail_extraction, spawn_waveform_extraction,
+    demux_all_tracks, detect_black_frames_cancellable, detect_hw_encoders,
+    detect_scenes_cancellable, discover_local_models, discover_whisper_cli,
+    download_whisper_preset, extract_embedded_subtitle_cancellable, install_whisper_cli,
+    probe_media, ranges_from_split_points, run_batch_join, run_batch_queue, run_lossless_export,
+    run_whisper_transcription, spawn_thumbnail_extraction, spawn_waveform_extraction,
 };
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::task::JoinSet;
 
 const MIN_TIMELINE_VIEW_US: i64 = 500_000; // 0.5s max zoom-in
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(450);
 const PLAYBACK_RATES: &[f64] = &[0.5, 1.0, 1.5, 2.0];
 const WHISPER_LANGUAGES: &[&str] = &["en", "auto", "es", "fr", "de", "ja", "zh"];
+const MAX_UNIFIED_UNDO: usize = 200;
+const AUTOSAVE_DEBOUNCE: Duration = Duration::from_millis(450);
+const PREFS_DEBOUNCE: Duration = Duration::from_millis(400);
+const SUBTITLE_DRAG_LINT_THROTTLE: Duration = Duration::from_millis(120);
+const DEFAULT_STATUS_TEXT: &str =
+    "Ready — drop MP4, MKV, MOV, WebM, TS, .snipmux.json, or .srt/.vtt/.ass";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SidebarTab {
@@ -56,6 +65,19 @@ pub enum SidebarTab {
     Segments,
     Subtitles,
     Streams,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UndoDomain {
+    CutList,
+    Subtitles,
+    Both,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WhisperDownloadKind {
+    Model(WhisperModelPreset),
+    Cli,
 }
 
 #[derive(Debug, Clone)]
@@ -78,14 +100,28 @@ pub struct ExportSnapshot {
     pub reverse: bool,
     pub cover_frame_pts: Option<TimestampUs>,
     pub metadata: ContainerMetadata,
-    pub write_chapters: bool,
     pub external_tracks: Vec<ExternalTrack>,
     pub stream_overrides: BTreeMap<usize, StreamMetadataOverride>,
     pub transcode: TranscodeOptions,
+    pub segments: Vec<EffectiveSegment>,
+    pub smart_cut_plans: Option<Vec<SmartCutPlan>>,
+    pub selected_streams: Vec<usize>,
+    pub subtitles: Option<SubtitleTrack>,
+    pub chapters: Vec<Chapter>,
 }
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    Noop,
+    DialogCancelled,
+    StartupProbeFinished {
+        whisper_cli_available: bool,
+        local_models: Vec<(Option<WhisperModelPreset>, PathBuf)>,
+        recoverable_autosave: Option<(PathBuf, PathBuf)>,
+    },
+    FlushAutosave(u64),
+    FlushPrefs(u64),
+    FlushSubtitleLint(u64, u64),
     OpenFileDialog,
     OpenPath(PathBuf),
     ClearRecentFiles,
@@ -93,13 +129,16 @@ pub enum Message {
     DiscardAutosave,
     SaveProjectDialog,
     SaveProjectTo(u64, Option<PathBuf>),
+    ProjectSaved(u64, Result<PathBuf, String>),
     SaveSnapshotDialog,
     SaveSnapshotTo(u64, TimestampUs, Option<PathBuf>),
     SnapshotFinished(u64, Result<PathBuf, String>),
     ExportCutListDialog(CutListExportFormat),
     ExportCutListTo(u64, CutListExportFormat, Option<PathBuf>),
+    CutListExported(u64, CutListExportFormat, Result<PathBuf, String>),
     LoadProjectDialog,
     LoadProjectFrom(Option<PathBuf>),
+    ProjectLoaded(Result<Box<ProjectFile>, String>),
     MediaProbed(u64, Result<MediaInfo, String>),
     HwEncodersDetected(DetectedHwEncoders),
     Tick,
@@ -132,7 +171,7 @@ pub enum Message {
     Stream(StreamAction),
     ExternalTrackPicked(u64, Option<PathBuf>),
     DemuxDirPicked(u64, Option<PathBuf>),
-    DemuxFinished(u64, Result<Vec<PathBuf>, String>),
+    DemuxFinished(u64, u64, Result<Vec<PathBuf>, String>),
     SelectSidebarTab(SidebarTab),
     Timeline(TimelineEvent),
     Segment(SegmentAction),
@@ -140,11 +179,14 @@ pub enum Message {
     BlackDetectFinished(u64, Result<Vec<TimeRange>, String>),
     Subtitle(SubtitleAction),
     SubtitleFilePicked(u64, Option<PathBuf>),
+    SubtitleFileLoaded(u64, PathBuf, Result<SubtitleTrack, String>),
     TranslationFilePicked(u64, Option<PathBuf>),
+    TranslationFileLoaded(u64, PathBuf, Result<SubtitleTrack, String>),
     SubtitleExportPicked(u64, Option<PathBuf>, SubtitleFormat),
+    SubtitleExported(u64, Result<PathBuf, String>),
     EmbeddedSubtitleExtracted(u64, Result<SubtitleTrack, String>),
     WhisperModelPicked(Option<PathBuf>),
-    WhisperModelDownloadFinished(u64, Result<PathBuf, String>),
+    WhisperModelDownloadFinished(u64, WhisperModelPreset, Result<PathBuf, String>),
     WhisperCliInstallFinished(u64, Result<PathBuf, String>),
     TranscribeFinished(u64, Result<SubtitleTrack, String>),
     OpenExportModal,
@@ -155,7 +197,9 @@ pub enum Message {
     OpenJoinModal,
     JoinModal(JoinModalAction),
     JoinFilesPicked(Option<Vec<PathBuf>>),
+    #[cfg(test)]
     JoinItemProbed(u64, Result<MediaInfo, String>),
+    JoinBatchProbed(u64, Vec<Result<MediaInfo, String>>),
     JoinDestinationPicked(u64, Option<PathBuf>),
     JoinFinished(u64, Result<PathBuf, String>),
     OpenBatchModal,
@@ -170,16 +214,50 @@ pub enum Message {
     CloseMedia,
     OpenShortcutsModal,
     CloseShortcutsModal,
-    GlobalEvent(Event),
+    FileDropped(PathBuf),
+    KeyPressed(Key, Modifiers),
+    WindowCloseRequested,
+}
+
+#[derive(Default)]
+struct LiveCaptionCache {
+    cue_ids: Vec<u64>,
+    active_word_indices: Vec<Option<usize>>,
+    style: CaptionStylePreset,
+    subtitle_rev: u64,
+    cues: Vec<LiveCaptionCue>,
+    combined_text: String,
+    combined_upper: String,
+    combined_translation: String,
 }
 
 struct LoadedSession {
     info: MediaInfo,
+    specs_summary: String,
+    show_hours: bool,
+    duration_label: String,
     cut_list: CutList,
+    cached_effective_segments: Vec<EffectiveSegment>,
+    cached_smart_edges: usize,
+    cached_ffmpeg_cmd: String,
     chapters: Vec<Chapter>,
     subtitles: Option<SubtitleTrack>,
+    subtitle_rev: u64,
     subtitle_issues: Vec<SubtitleIssue>,
     subtitle_issue_ids: HashSet<u64>,
+    subtitle_filler_count: usize,
+    subtitle_has_word_timings: bool,
+    subtitle_has_translations: bool,
+    subtitle_search_matches: Option<HashSet<u64>>,
+    last_subtitle_lint: Option<Instant>,
+    subtitle_lint_gen: u64,
+    subtitle_scroll_y: f32,
+    subtitle_viewport_h: f32,
+    segment_scroll_y: f32,
+    segment_viewport_h: f32,
+    live_caption_cache: LiveCaptionCache,
+    undo_history: VecDeque<UndoDomain>,
+    redo_history: VecDeque<UndoDomain>,
     selected_streams: BTreeSet<usize>,
     external_tracks: Vec<ExternalTrack>,
     stream_overrides: BTreeMap<usize, StreamMetadataOverride>,
@@ -207,6 +285,78 @@ impl LoadedSession {
         self.timeline_cache.clear();
     }
 
+    fn record_undo(&mut self, domain: UndoDomain) {
+        if self.undo_history.len() >= MAX_UNIFIED_UNDO {
+            self.undo_history.pop_front();
+        }
+        self.undo_history.push_back(domain);
+        self.redo_history.clear();
+    }
+
+    fn reset_subtitle_undo_history(&mut self) {
+        let filter_stack = |stack: &mut VecDeque<UndoDomain>| {
+            let mut next = VecDeque::with_capacity(stack.len());
+            while let Some(d) = stack.pop_front() {
+                match d {
+                    UndoDomain::CutList => next.push_back(UndoDomain::CutList),
+                    UndoDomain::Both => next.push_back(UndoDomain::CutList),
+                    UndoDomain::Subtitles => {}
+                }
+            }
+            *stack = next;
+        };
+        filter_stack(&mut self.undo_history);
+        filter_stack(&mut self.redo_history);
+    }
+
+    fn refresh_cut_cache(&mut self, cut_mode: CutMode) {
+        let snap = match cut_mode {
+            CutMode::KeyframeSnap(s) => s,
+            CutMode::SmartCut => SnapMode::Exact,
+        };
+        self.cached_effective_segments = self
+            .cut_list
+            .effective_cut_ranges(&self.info.keyframes, snap);
+        self.cached_smart_edges = if cut_mode == CutMode::SmartCut {
+            self.cut_list
+                .smart_cut_plans(&self.info.keyframes)
+                .iter()
+                .filter(|p| p.leading_reencode.is_some())
+                .count()
+        } else {
+            0
+        };
+        self.invalidate_timeline_cache();
+    }
+
+    fn refresh_subtitle_metadata(&mut self, search_open: bool, search_query: &str) {
+        self.subtitle_rev = self.subtitle_rev.saturating_add(1);
+        if let Some(ref sub) = self.subtitles {
+            self.subtitle_filler_count = sub.count_filler_cues();
+            self.subtitle_has_word_timings = sub.cues().iter().any(|c| !c.words.is_empty());
+            self.subtitle_has_translations = sub
+                .cues()
+                .iter()
+                .any(|c| c.translation.as_ref().is_some_and(|t| !t.trim().is_empty()));
+        } else {
+            self.subtitle_filler_count = 0;
+            self.subtitle_has_word_timings = false;
+            self.subtitle_has_translations = false;
+        }
+        self.refresh_subtitle_search_matches(search_open, search_query);
+    }
+
+    fn refresh_subtitle_search_matches(&mut self, search_open: bool, search_query: &str) {
+        self.subtitle_search_matches = if search_open
+            && !search_query.trim().is_empty()
+            && let Some(ref sub) = self.subtitles
+        {
+            Some(sub.search_cue_ids(search_query).into_iter().collect())
+        } else {
+            None
+        };
+    }
+
     fn refresh_subtitle_issues(&mut self) {
         self.subtitle_issues = self
             .subtitles
@@ -214,7 +364,90 @@ impl LoadedSession {
             .map(|t| t.lint(SubtitleLintConfig::default()))
             .unwrap_or_default();
         self.subtitle_issue_ids = self.subtitle_issues.iter().map(|i| i.cue_id).collect();
+        self.last_subtitle_lint = Some(Instant::now());
         self.invalidate_timeline_cache();
+    }
+
+    fn refresh_live_captions(&mut self, style: CaptionStylePreset) {
+        let Some(ref sub) = self.subtitles else {
+            if !self.live_caption_cache.cues.is_empty() {
+                self.live_caption_cache = LiveCaptionCache::default();
+            }
+            return;
+        };
+        let is_karaoke = style == CaptionStylePreset::KaraokeHighlight;
+        let mut ids: Vec<u64> = Vec::new();
+        let mut word_idxs: Vec<Option<usize>> = Vec::new();
+        for c in sub.active_cues_iter_at(self.playhead) {
+            ids.push(c.id);
+            if is_karaoke {
+                word_idxs.push(c.active_word_index_at(self.playhead));
+            }
+        }
+        if self.live_caption_cache.subtitle_rev == self.subtitle_rev
+            && self.live_caption_cache.style == style
+            && self.live_caption_cache.cue_ids == ids
+            && (!is_karaoke || self.live_caption_cache.active_word_indices == word_idxs)
+        {
+            return;
+        }
+
+        let mut cues = Vec::with_capacity(ids.len());
+        let mut combined_text = String::new();
+        let mut combined_translation = String::new();
+        for c in sub.active_cues_iter_at(self.playhead) {
+            let cleaned = strip_markup_tags(&c.text);
+            if cleaned.trim().is_empty() {
+                continue;
+            }
+            if !combined_text.is_empty() {
+                combined_text.push('\n');
+            }
+            combined_text.push_str(&cleaned);
+
+            let words: Vec<String> = if is_karaoke {
+                if !c.words.is_empty() {
+                    c.words.iter().map(|w| w.text.clone()).collect()
+                } else {
+                    cleaned.split_whitespace().map(str::to_string).collect()
+                }
+            } else {
+                Vec::new()
+            };
+            let active_word_idx = is_karaoke
+                .then(|| c.active_word_index_at(self.playhead))
+                .flatten();
+            let translation = c
+                .translation
+                .as_deref()
+                .map(strip_markup_tags)
+                .filter(|s| !s.trim().is_empty());
+            if let Some(ref tr) = translation {
+                if !combined_translation.is_empty() {
+                    combined_translation.push('\n');
+                }
+                combined_translation.push_str(tr);
+            }
+            cues.push(LiveCaptionCue {
+                words,
+                active_word_idx,
+            });
+        }
+        let combined_upper = if style == CaptionStylePreset::ShortsBoldYellow {
+            combined_text.to_uppercase()
+        } else {
+            String::new()
+        };
+        self.live_caption_cache = LiveCaptionCache {
+            cue_ids: ids,
+            active_word_indices: word_idxs,
+            style,
+            subtitle_rev: self.subtitle_rev,
+            cues,
+            combined_text,
+            combined_upper,
+            combined_translation,
+        };
     }
 
     fn has_selected_video(&self) -> bool {
@@ -251,6 +484,52 @@ impl Drop for LoadedSession {
     }
 }
 
+fn build_specs_summary(info: &MediaInfo) -> String {
+    let mut specs = Vec::with_capacity(4);
+    if let Some(v) = info.primary_video_track() {
+        specs.push(v.codec_name.to_ascii_uppercase());
+        if let (Some(w), Some(h)) = (v.width, v.height) {
+            specs.push(format!("{w}×{h}"));
+        }
+        let fps = info.fps();
+        if fps.is_finite() && fps > 0.0 {
+            specs.push(format!("{fps:.2} fps"));
+        }
+    } else if let Some(a) = info.primary_audio_track() {
+        specs.push(a.codec_name.to_ascii_uppercase());
+        if let Some(sr) = a.sample_rate {
+            specs.push(format!("{:.1} kHz", sr as f64 / 1000.0));
+        }
+    }
+    let src_tag = match info.probe_source {
+        ProbeSource::PureRustMp4 => "MP4 Native",
+        ProbeSource::PureRustMkv => "MKV Native",
+        ProbeSource::Ffprobe => "ffprobe",
+    };
+    specs.push(src_tag.to_string());
+    specs.join(" · ")
+}
+
+fn format_tc_short(t: TimestampUs, show_hours: bool) -> String {
+    let full = t.format_hms_ms();
+    if show_hours {
+        full
+    } else {
+        full.strip_prefix("00:").unwrap_or(&full).to_string()
+    }
+}
+
+fn sanitize_status_text(raw: &str) -> String {
+    let single_line = raw.replace(['\r', '\n'], " ");
+    if single_line.chars().count() > 110 {
+        let mut s: String = single_line.chars().take(108).collect();
+        s.push('…');
+        s
+    } else {
+        single_line
+    }
+}
+
 pub struct AppState {
     tools: Option<ToolPaths>,
     tool_error: Option<String>,
@@ -259,12 +538,22 @@ pub struct AppState {
     export_job_id: u64,
     transcribe_job_id: u64,
     extract_sub_job_id: u64,
+    extract_sub_cancel_tx: Option<watch::Sender<bool>>,
     detect_job_id: u64,
     detect_busy: bool,
+    detect_cancel_tx: Option<watch::Sender<bool>>,
+    demux_job_id: u64,
+    demux_cancel_tx: Option<watch::Sender<bool>>,
     export_dialog_open: bool,
+    file_dialog_open: bool,
     loading_path: Option<PathBuf>,
     pending_project: Option<(u64, ProjectFile)>,
     status_message: Option<String>,
+    sanitized_status: String,
+    autosave_gen: u64,
+    autosave_dirty: bool,
+    prefs_gen: u64,
+    prefs_dirty: bool,
     cut_mode: CutMode,
     silence_cfg: SilenceConfig,
     volume: f32,
@@ -325,6 +614,7 @@ pub struct AppState {
     join_probe_seq: u64,
     join_probing_count: usize,
     join_items: Vec<JoinItem>,
+    join_compat: JoinCompatibility,
     join_container: String,
     join_reencode: bool,
     join_phase: ExportPhase,
@@ -344,8 +634,10 @@ pub struct AppState {
     whisper_preset: WhisperModelPreset,
     whisper_language: String,
     whisper_use_gpu: bool,
+    local_whisper_models: Vec<(Option<WhisperModelPreset>, PathBuf)>,
     whisper_model_path: Option<PathBuf>,
     model_download_job_id: u64,
+    model_download_kind: Option<WhisperDownloadKind>,
     model_download_phase: ModelDownloadPhase,
     model_download_progress_rx: Option<mpsc::UnboundedReceiver<ModelDownloadProgress>>,
     model_download_cancel_tx: Option<watch::Sender<bool>>,
@@ -356,6 +648,14 @@ pub struct AppState {
 
 impl Drop for AppState {
     fn drop(&mut self) {
+        if self.prefs_dirty {
+            self.write_prefs_sync();
+            self.prefs_dirty = false;
+        }
+        if self.autosave_dirty {
+            self.write_autosave_sync();
+            self.autosave_dirty = false;
+        }
         if let Some(tx) = self.export_cancel_tx.take() {
             let _ = tx.send(true);
         }
@@ -371,14 +671,26 @@ impl Drop for AppState {
         if let Some(tx) = self.model_download_cancel_tx.take() {
             let _ = tx.send(true);
         }
+        if let Some(tx) = self.demux_cancel_tx.take() {
+            let _ = tx.send(true);
+        }
+        if let Some(tx) = self.detect_cancel_tx.take() {
+            let _ = tx.send(true);
+        }
+        if let Some(tx) = self.extract_sub_cancel_tx.take() {
+            let _ = tx.send(true);
+        }
     }
 }
 
-fn find_local_model_for_preset(preset: WhisperModelPreset) -> Option<PathBuf> {
-    discover_local_models()
-        .into_iter()
+fn find_model_in_cache(
+    models: &[(Option<WhisperModelPreset>, PathBuf)],
+    preset: WhisperModelPreset,
+) -> Option<PathBuf> {
+    models
+        .iter()
         .find(|(p, _)| *p == Some(preset))
-        .map(|(_, path)| path)
+        .map(|(_, path)| path.clone())
 }
 
 impl AppState {
@@ -393,18 +705,10 @@ impl AppState {
         } else {
             AppPreferences::load_default()
         };
-        let recoverable_autosave = if cfg!(test) {
-            None
-        } else {
-            let auto_path = default_autosave_path();
-            std::fs::read_to_string(&auto_path)
-                .ok()
-                .and_then(|raw| ProjectFile::from_json(&raw).ok())
-                .filter(|proj| proj.media_path.exists())
-                .map(|proj| (auto_path, proj.media_path))
-        };
 
         let default_preset = WhisperModelPreset::default();
+        let initial_sanitized =
+            sanitize_status_text(tool_error.as_deref().unwrap_or(DEFAULT_STATUS_TEXT));
         let mut state = Self {
             tools,
             tool_error,
@@ -413,12 +717,22 @@ impl AppState {
             export_job_id: 0,
             transcribe_job_id: 0,
             extract_sub_job_id: 0,
+            extract_sub_cancel_tx: None,
             detect_job_id: 0,
             detect_busy: false,
+            detect_cancel_tx: None,
+            demux_job_id: 0,
+            demux_cancel_tx: None,
             export_dialog_open: false,
+            file_dialog_open: false,
             loading_path: None,
             pending_project: None,
             status_message: None,
+            sanitized_status: initial_sanitized,
+            autosave_gen: 0,
+            autosave_dirty: false,
+            prefs_gen: 0,
+            prefs_dirty: false,
             cut_mode: prefs.cut_mode,
             silence_cfg: SilenceConfig::default(),
             volume: prefs.volume,
@@ -464,7 +778,7 @@ impl AppState {
             export_container: prefs.export_container,
             filename_template: prefs.filename_template,
             recent_files: prefs.recent_files,
-            recoverable_autosave,
+            recoverable_autosave: None,
             export_metadata: ContainerMetadata::default(),
             export_write_chapters: true,
             export_speed_factor: 1.0,
@@ -483,6 +797,7 @@ impl AppState {
             join_probe_seq: 0,
             join_probing_count: 0,
             join_items: Vec::new(),
+            join_compat: validate_join_compatibility(&[]),
             join_container: "mp4".to_string(),
             join_reencode: false,
             join_phase: ExportPhase::Ready,
@@ -500,16 +815,14 @@ impl AppState {
             batch_progress_rx: None,
             batch_cancel_tx: None,
             whisper_expanded: true,
-            whisper_cli_available: if cfg!(test) {
-                true
-            } else {
-                discover_whisper_cli(None).is_some()
-            },
+            whisper_cli_available: cfg!(test),
             whisper_preset: default_preset,
             whisper_language: prefs.whisper_language,
             whisper_use_gpu: prefs.whisper_use_gpu,
-            whisper_model_path: find_local_model_for_preset(default_preset),
+            local_whisper_models: Vec::new(),
+            whisper_model_path: None,
             model_download_job_id: 0,
+            model_download_kind: None,
             model_download_phase: ModelDownloadPhase::Idle,
             model_download_progress_rx: None,
             model_download_cancel_tx: None,
@@ -527,9 +840,8 @@ impl AppState {
                 Task::done(Message::LoadProjectFrom(Some(p)))
             }
             Some(p) if SubtitleFormat::from_path(&p).is_some() => {
-                state.status_message = Some(
-                    "Open a video first, then drop or import a subtitle file (.srt/.vtt/.ass)."
-                        .into(),
+                state.set_status(
+                    "Open a video first, then drop or import a subtitle file (.srt/.vtt/.ass).",
                 );
                 Task::none()
             }
@@ -546,7 +858,38 @@ impl AppState {
         } else {
             Task::none()
         };
-        (state, Task::batch([open_task, hw_probe_task]))
+        let startup_probe_task = if cfg!(test) {
+            Task::none()
+        } else {
+            Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        let whisper_cli_available = discover_whisper_cli(None).is_some();
+                        let local_models = discover_local_models();
+                        let auto_path = default_autosave_path();
+                        let recoverable_autosave = std::fs::read_to_string(&auto_path)
+                            .ok()
+                            .and_then(|raw| ProjectFile::from_json(&raw).ok())
+                            .filter(|proj| proj.media_path.exists())
+                            .map(|proj| (auto_path, proj.media_path));
+                        (whisper_cli_available, local_models, recoverable_autosave)
+                    })
+                    .await
+                    .unwrap_or_default()
+                },
+                |(whisper_cli_available, local_models, recoverable_autosave)| {
+                    Message::StartupProbeFinished {
+                        whisper_cli_available,
+                        local_models,
+                        recoverable_autosave,
+                    }
+                },
+            )
+        };
+        (
+            state,
+            Task::batch([open_task, hw_probe_task, startup_probe_task]),
+        )
     }
 
     pub fn title(&self) -> String {
@@ -580,18 +923,9 @@ impl AppState {
             .session
             .as_ref()
             .is_some_and(|s| s.waveform_rx.is_some() || s.thumb_rx.is_some())
-            || matches!(
-                self.export_phase,
-                ExportPhase::Running(_) | ExportPhase::Cancelling
-            )
-            || matches!(
-                self.join_phase,
-                ExportPhase::Running(_) | ExportPhase::Cancelling
-            )
-            || matches!(
-                self.batch_phase,
-                BatchPhase::Running(_) | BatchPhase::Cancelling
-            )
+            || matches!(self.export_phase, ExportPhase::Running(_))
+            || matches!(self.join_phase, ExportPhase::Running(_))
+            || matches!(self.batch_phase, BatchPhase::Running(_))
             || matches!(self.transcribe_phase, TranscribePhase::Running(_))
             || matches!(
                 self.model_download_phase,
@@ -605,13 +939,28 @@ impl AppState {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        let events = iced::event::listen().map(Message::GlobalEvent);
+        let events = iced::event::listen_with(|event, status, _window| match event {
+            Event::Window(window::Event::FileDropped(path)) => Some(Message::FileDropped(path)),
+            Event::Window(window::Event::CloseRequested) => Some(Message::WindowCloseRequested),
+            Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
+                if status == iced::event::Status::Ignored =>
+            {
+                Some(Message::KeyPressed(key, modifiers))
+            }
+            _ => None,
+        });
         if let Some(interval) = self.tick_interval() {
             let tick = iced::time::every(interval).map(|_| Message::Tick);
             Subscription::batch([events, tick])
         } else {
             events
         }
+    }
+
+    fn set_status(&mut self, msg: impl Into<String>) {
+        let text = msg.into();
+        self.sanitized_status = sanitize_status_text(&text);
+        self.status_message = Some(text);
     }
 
     fn effective_snap_mode(&self) -> SnapMode {
@@ -623,31 +972,91 @@ impl AppState {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::OpenFileDialog => Task::perform(
-                async {
-                    rfd::AsyncFileDialog::new()
-                        .set_title("Open Video or Audio File")
-                        .add_filter(
-                            "Media Files",
-                            &[
-                                "mp4", "mkv", "mov", "webm", "ts", "m2ts", "avi", "m4v", "flv",
-                                "mp3", "wav", "flac",
-                            ],
-                        )
-                        .pick_file()
-                        .await
-                        .map(|h| h.path().to_path_buf())
-                },
-                |opt| match opt {
-                    Some(p) => Message::OpenPath(p),
-                    None => Message::Tick,
-                },
-            ),
+            Message::Noop => Task::none(),
+
+            Message::DialogCancelled => {
+                self.file_dialog_open = false;
+                Task::none()
+            }
+
+            Message::StartupProbeFinished {
+                whisper_cli_available,
+                local_models,
+                recoverable_autosave,
+            } => {
+                self.whisper_cli_available = whisper_cli_available;
+                self.local_whisper_models = local_models;
+                if self.whisper_model_path.is_none() {
+                    self.whisper_model_path =
+                        find_model_in_cache(&self.local_whisper_models, self.whisper_preset);
+                }
+                if self.session.is_none() && self.loading_path.is_none() {
+                    self.recoverable_autosave = recoverable_autosave;
+                }
+                Task::none()
+            }
+
+            Message::FlushAutosave(rev) => {
+                if rev == self.autosave_gen && self.autosave_dirty {
+                    self.autosave_dirty = false;
+                    return self.spawn_autosave_task();
+                }
+                Task::none()
+            }
+
+            Message::FlushPrefs(rev) => {
+                if rev == self.prefs_gen && self.prefs_dirty {
+                    self.prefs_dirty = false;
+                    return self.spawn_prefs_save_task();
+                }
+                Task::none()
+            }
+
+            Message::FlushSubtitleLint(sid, rev) => {
+                if sid == self.session_id
+                    && let Some(ref mut sess) = self.session
+                    && sess.subtitle_lint_gen == rev
+                {
+                    sess.refresh_subtitle_issues();
+                }
+                Task::none()
+            }
+
+            Message::OpenFileDialog => {
+                if self.file_dialog_open {
+                    return Task::none();
+                }
+                self.file_dialog_open = true;
+                Task::perform(
+                    async {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Open Video or Audio File")
+                            .add_filter(
+                                "Media Files",
+                                &[
+                                    "mp4", "mkv", "mov", "webm", "ts", "m2ts", "avi", "m4v", "flv",
+                                    "mp3", "wav", "flac",
+                                ],
+                            )
+                            .pick_file()
+                            .await
+                            .map(|h| h.path().to_path_buf())
+                    },
+                    |opt| match opt {
+                        Some(p) => Message::OpenPath(p),
+                        None => Message::DialogCancelled,
+                    },
+                )
+            }
 
             Message::SaveProjectDialog => {
+                if self.file_dialog_open {
+                    return Task::none();
+                }
                 let Some(ref sess) = self.session else {
                     return Task::none();
                 };
+                self.file_dialog_open = true;
                 let sid = self.session_id;
                 let stem = sess
                     .info
@@ -672,16 +1081,23 @@ impl AppState {
                 )
             }
 
-            Message::SaveProjectTo(_, None) => Task::none(),
+            Message::SaveProjectTo(_, None) => {
+                self.file_dialog_open = false;
+                Task::none()
+            }
 
             Message::SaveSnapshotDialog => {
+                if self.file_dialog_open {
+                    return Task::none();
+                }
                 let Some(ref sess) = self.session else {
                     return Task::none();
                 };
                 if sess.info.primary_video_track().is_none() {
-                    self.status_message = Some("Snapshots require a video stream.".into());
+                    self.set_status("Snapshots require a video stream.");
                     return Task::none();
                 }
+                self.file_dialog_open = true;
                 let sid = self.session_id;
                 let pts = sess.playhead;
                 let default_name = default_snapshot_filename(&sess.info.path, pts, "png");
@@ -703,9 +1119,13 @@ impl AppState {
                 )
             }
 
-            Message::SaveSnapshotTo(_, _, None) => Task::none(),
+            Message::SaveSnapshotTo(_, _, None) => {
+                self.file_dialog_open = false;
+                Task::none()
+            }
 
             Message::SaveSnapshotTo(sid, pts, Some(dest)) => {
+                self.file_dialog_open = false;
                 if sid != self.session_id {
                     return Task::none();
                 }
@@ -717,7 +1137,7 @@ impl AppState {
                 };
                 let input = sess.info.path.clone();
                 let vid_idx = vid.index;
-                self.status_message = Some(format!(
+                self.set_status(format!(
                     "Capturing full-res frame at {}…",
                     pts.format_hms_ms()
                 ));
@@ -737,58 +1157,80 @@ impl AppState {
                 }
                 match res {
                     Ok(path) => {
-                        self.status_message =
-                            Some(format!("Saved frame snapshot: {}", path.display()));
+                        self.set_status(format!("Saved frame snapshot: {}", path.display()));
                     }
                     Err(err) => {
-                        self.status_message = Some(format!("Snapshot failed: {err}"));
+                        self.set_status(format!("Snapshot failed: {err}"));
                     }
                 }
                 Task::none()
             }
 
             Message::SaveProjectTo(sid, Some(dest)) => {
+                self.file_dialog_open = false;
                 if sid != self.session_id {
                     return Task::none();
                 }
-                if let Some(ref sess) = self.session {
-                    let project = ProjectFile {
-                        version: ProjectFile::CURRENT_VERSION,
-                        media_path: sess.info.path.clone(),
-                        snap_mode: self.effective_snap_mode(),
-                        cut_mode: self.cut_mode,
-                        export_container: Some(self.export_container.clone()),
-                        selected_streams: sess.selected_streams.iter().copied().collect(),
-                        cut_list: sess.cut_list.clone(),
-                        subtitles: sess.subtitles.clone(),
-                        metadata: self.export_metadata.clone(),
-                        chapters: sess.chapters.clone(),
-                        external_tracks: sess.external_tracks.clone(),
-                        stream_overrides: sess.stream_overrides.clone(),
-                    };
+                let Some(project) = self.build_project_snapshot() else {
+                    return Task::none();
+                };
+                if cfg!(test) {
                     match project.to_json_pretty() {
                         Ok(json) => match std::fs::write(&dest, json) {
                             Ok(()) => {
                                 self.clear_autosave_file();
-                                self.status_message =
-                                    Some(format!("Saved project: {}", dest.display()));
+                                self.set_status(format!("Saved project: {}", dest.display()));
                             }
                             Err(e) => {
-                                self.status_message = Some(format!("Failed to write project: {e}"));
+                                self.set_status(format!("Failed to write project: {e}"));
                             }
                         },
                         Err(e) => {
-                            self.status_message = Some(format!("Failed to serialize project: {e}"));
+                            self.set_status(format!("Failed to serialize project: {e}"));
                         }
                     }
+                    Task::none()
+                } else {
+                    Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                let json = project
+                                    .to_json_pretty()
+                                    .map_err(|e| format!("Failed to serialize project: {e}"))?;
+                                std::fs::write(&dest, json)
+                                    .map_err(|e| format!("Failed to write project: {e}"))?;
+                                Ok(dest)
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(format!("Save task failed: {e}")))
+                        },
+                        move |res| Message::ProjectSaved(sid, res),
+                    )
+                }
+            }
+
+            Message::ProjectSaved(sid, res) => {
+                if sid != self.session_id {
+                    return Task::none();
+                }
+                match res {
+                    Ok(path) => {
+                        self.clear_autosave_file();
+                        self.set_status(format!("Saved project: {}", path.display()));
+                    }
+                    Err(err) => self.set_status(err),
                 }
                 Task::none()
             }
 
             Message::ExportCutListDialog(fmt) => {
+                if self.file_dialog_open {
+                    return Task::none();
+                }
                 let Some(ref sess) = self.session else {
                     return Task::none();
                 };
+                self.file_dialog_open = true;
                 let sid = self.session_id;
                 let default_name = format!(
                     "{}_cutlist.{}",
@@ -817,66 +1259,138 @@ impl AppState {
                 )
             }
 
-            Message::ExportCutListTo(_, _, None) => Task::none(),
+            Message::ExportCutListTo(_, _, None) => {
+                self.file_dialog_open = false;
+                Task::none()
+            }
 
             Message::ExportCutListTo(sid, fmt, Some(dest)) => {
+                self.file_dialog_open = false;
                 if sid == self.session_id
                     && let Some(ref sess) = self.session
                 {
                     let body =
                         export_cut_list(fmt, &sess.info, sess.cut_list.segments(), &sess.chapters);
-                    match std::fs::write(&dest, body.as_bytes()) {
-                        Ok(()) => {
-                            self.status_message =
-                                Some(format!("Exported {} to {}", fmt.label(), dest.display()));
+                    if cfg!(test) {
+                        match std::fs::write(&dest, body.as_bytes()) {
+                            Ok(()) => {
+                                self.set_status(format!(
+                                    "Exported {} to {}",
+                                    fmt.label(),
+                                    dest.display()
+                                ));
+                            }
+                            Err(e) => {
+                                self.set_status(format!("Failed to export {}: {e}", fmt.label()));
+                            }
                         }
-                        Err(e) => {
-                            self.status_message =
-                                Some(format!("Failed to export {}: {e}", fmt.label()));
-                        }
+                        return Task::none();
+                    }
+                    return Task::perform(
+                        async move {
+                            tokio::fs::write(&dest, body.as_bytes())
+                                .await
+                                .map(|()| dest)
+                                .map_err(|e| e.to_string())
+                        },
+                        move |res| Message::CutListExported(sid, fmt, res),
+                    );
+                }
+                Task::none()
+            }
+
+            Message::CutListExported(sid, fmt, res) => {
+                if sid != self.session_id {
+                    return Task::none();
+                }
+                match res {
+                    Ok(dest) => {
+                        self.set_status(format!("Exported {} to {}", fmt.label(), dest.display()));
+                    }
+                    Err(e) => {
+                        self.set_status(format!("Failed to export {}: {e}", fmt.label()));
                     }
                 }
                 Task::none()
             }
 
-            Message::LoadProjectDialog => Task::perform(
-                async {
-                    rfd::AsyncFileDialog::new()
-                        .set_title("Open SnipMux Project")
-                        .add_filter("SnipMux Project", &["json"])
-                        .pick_file()
-                        .await
-                        .map(|h| h.path().to_path_buf())
-                },
-                Message::LoadProjectFrom,
-            ),
+            Message::LoadProjectDialog => {
+                if self.file_dialog_open {
+                    return Task::none();
+                }
+                self.file_dialog_open = true;
+                Task::perform(
+                    async {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Open SnipMux Project")
+                            .add_filter("SnipMux Project", &["json"])
+                            .pick_file()
+                            .await
+                            .map(|h| h.path().to_path_buf())
+                    },
+                    Message::LoadProjectFrom,
+                )
+            }
 
-            Message::LoadProjectFrom(None) => Task::none(),
+            Message::LoadProjectFrom(None) => {
+                self.file_dialog_open = false;
+                Task::none()
+            }
 
-            Message::LoadProjectFrom(Some(path)) => match std::fs::read_to_string(&path) {
-                Ok(raw) => match ProjectFile::from_json(&raw) {
-                    Ok(proj) => {
-                        let media_path = proj.media_path.clone();
-                        self.open_path_internal(media_path, Some(proj))
+            Message::LoadProjectFrom(Some(path)) => {
+                self.file_dialog_open = false;
+                if cfg!(test) {
+                    match std::fs::read_to_string(&path) {
+                        Ok(raw) => match ProjectFile::from_json(&raw) {
+                            Ok(proj) => {
+                                let media_path = proj.media_path.clone();
+                                self.open_path_internal(media_path, Some(proj))
+                            }
+                            Err(e) => {
+                                self.set_status(format!("Invalid project JSON: {e}"));
+                                Task::none()
+                            }
+                        },
+                        Err(e) => {
+                            self.set_status(format!("Failed to read project: {e}"));
+                            Task::none()
+                        }
                     }
-                    Err(e) => {
-                        self.status_message = Some(format!("Invalid project JSON: {e}"));
-                        Task::none()
-                    }
-                },
+                } else {
+                    Task::perform(
+                        async move {
+                            let raw = tokio::fs::read_to_string(&path)
+                                .await
+                                .map_err(|e| format!("Failed to read project: {e}"))?;
+                            ProjectFile::from_json(&raw)
+                                .map(Box::new)
+                                .map_err(|e| format!("Invalid project JSON: {e}"))
+                        },
+                        Message::ProjectLoaded,
+                    )
+                }
+            }
+
+            Message::ProjectLoaded(res) => match res {
+                Ok(proj) => {
+                    let media_path = proj.media_path.clone();
+                    self.open_path_internal(media_path, Some(*proj))
+                }
                 Err(e) => {
-                    self.status_message = Some(format!("Failed to read project: {e}"));
+                    self.set_status(e);
                     Task::none()
                 }
             },
 
-            Message::OpenPath(path) => self.open_path_internal(path, None),
+            Message::OpenPath(path) => {
+                self.file_dialog_open = false;
+                self.open_path_internal(path, None)
+            }
 
             Message::ClearRecentFiles => {
                 self.recent_files.clear();
-                self.persist_prefs();
-                self.status_message = Some("Cleared recent files list".into());
-                Task::none()
+                self.set_status("Cleared recent files list");
+                self.schedule_prefs_save()
             }
 
             Message::RecoverAutosave => {
@@ -889,16 +1403,27 @@ impl AppState {
 
             Message::DiscardAutosave => {
                 self.clear_autosave_file();
-                self.status_message = Some("Discarded previous unsaved session".into());
+                self.set_status("Discarded previous unsaved session");
                 Task::none()
             }
 
-            Message::MediaProbed(seq, Ok(info)) => {
+            Message::MediaProbed(seq, Ok(mut info)) => {
                 if seq != self.open_seq {
                     return Task::none();
                 }
+                let Some(tools) = self.tools.clone() else {
+                    self.loading_path = None;
+                    self.pending_project = None;
+                    self.set_status("FFmpeg/ffprobe not available.");
+                    return Task::none();
+                };
+                info.duration = info.duration.max(TimestampUs::ZERO);
                 self.loading_path = None;
                 self.session_id = self.session_id.saturating_add(1);
+                self.cancel_session_jobs();
+                let has_video = info.primary_video_track().is_some();
+                self.reset_session_scoped_state(has_video);
+
                 let source_label = match info.probe_source {
                     ProbeSource::PureRustMp4 => "Pure-Rust MP4",
                     ProbeSource::PureRustMkv => "Pure-Rust MKV",
@@ -912,7 +1437,7 @@ impl AppState {
                     chapters = info.chapters.len(),
                     "opened media file"
                 );
-                self.status_message = Some(format!(
+                self.set_status(format!(
                     "Indexed in {:.2} ms ({source_label}) · {} keyframes{}",
                     info.probe_elapsed_us as f64 / 1000.0,
                     info.keyframes.len(),
@@ -935,7 +1460,6 @@ impl AppState {
                 } else {
                     "mkv".into()
                 };
-                self.subtitle_export = SubtitleExportMode::None;
 
                 let mut selected_streams: BTreeSet<usize> =
                     info.default_selected_streams().into_iter().collect();
@@ -946,8 +1470,6 @@ impl AppState {
                 let mut restored_external_tracks: Vec<ExternalTrack> = Vec::new();
                 let mut restored_stream_overrides: BTreeMap<usize, StreamMetadataOverride> =
                     BTreeMap::new();
-                self.export_metadata = ContainerMetadata::default();
-                self.export_write_chapters = true;
 
                 // Restore pending `.snipmux.json` project state paired with this exact open sequence.
                 if let Some((proj_seq, proj)) = self.pending_project.take()
@@ -982,7 +1504,7 @@ impl AppState {
                         self.subtitle_export = SubtitleExportMode::SoftMux;
                         self.whisper_expanded = false;
                     }
-                    self.status_message = Some(format!(
+                    self.set_status(format!(
                         "Restored project ({} segments{}) · {:.2} ms ({source_label})",
                         cut_list.segments().len(),
                         restored_subtitles
@@ -995,17 +1517,10 @@ impl AppState {
                     self.whisper_expanded = true;
                 }
 
-                let subtitle_issues = restored_subtitles
-                    .as_ref()
-                    .map(|t| t.lint(SubtitleLintConfig::default()))
-                    .unwrap_or_default();
-                let subtitle_issue_ids: HashSet<u64> =
-                    subtitle_issues.iter().map(|i| i.cue_id).collect();
-
                 // Explicitly drop previous session (audio stream + decoder + waveform worker) BEFORE
                 // opening the new `cpal::Stream` so exclusive audio backends never collide!
                 self.session = None;
-                self.last_segment_click = None;
+                self.recoverable_autosave = None;
 
                 let clock = MasterClock::new();
                 clock.set_rate(self.playback_rate);
@@ -1017,8 +1532,7 @@ impl AppState {
                 audio.set_volume(self.volume);
                 audio.set_muted(self.muted);
 
-                let tools = self.tools.clone().expect("tools checked before probe");
-                let decoder = if info.primary_video_track().is_some() {
+                let decoder = if has_video {
                     let dec = VideoDecoderHandle::spawn(tools.clone(), &info, clock.clone());
                     dec.set_hw_accel(self.hw_accel);
                     dec.request_scrub_frame(TimestampUs::ZERO);
@@ -1044,7 +1558,8 @@ impl AppState {
                     None => (None, None),
                 };
 
-                let (thumb_rx, thumb_cancel) = if cfg!(test) {
+                // Lazy thumbnail extraction: only spawn FFmpeg thumbnails when enabled.
+                let (thumb_rx, thumb_cancel) = if cfg!(test) || !self.show_timeline_thumbnails {
                     (None, None)
                 } else if let Some(vid) = info.primary_video_track() {
                     let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -1062,30 +1577,38 @@ impl AppState {
                     (None, None)
                 };
 
-                self.recoverable_autosave = None;
-                self.shorts_crop_x = 0.0;
-                self.video_effects.clear();
-                self.audio_options.track_gains_db.clear();
-                self.transcode_options = TranscodeOptions::default();
-                self.export_speed_factor = 1.0;
-                self.export_reverse = false;
-                self.export_embed_cover = false;
-                self.renaming_stream = None;
-                self.editing_translation = None;
-                self.sync_point_a = None;
-                self.sync_point_b = None;
-                self.demux_busy = false;
-                if self.overlay_mode != ViewportOverlayMode::Guide9x16 {
-                    self.overlay_mode = ViewportOverlayMode::Off;
-                }
+                let specs_summary = build_specs_summary(&info);
+                let show_hours = info.duration.0 >= 3_600_000_000;
+                let duration_label = format!("/ {}", format_tc_short(info.duration, show_hours));
                 let opened_path = info.path.clone();
-                self.session = Some(LoadedSession {
+
+                let mut sess = LoadedSession {
                     info,
+                    specs_summary,
+                    show_hours,
+                    duration_label,
                     cut_list,
+                    cached_effective_segments: Vec::new(),
+                    cached_smart_edges: 0,
+                    cached_ffmpeg_cmd: String::new(),
                     chapters,
                     subtitles: restored_subtitles,
-                    subtitle_issues,
-                    subtitle_issue_ids,
+                    subtitle_rev: 0,
+                    subtitle_issues: Vec::new(),
+                    subtitle_issue_ids: HashSet::new(),
+                    subtitle_filler_count: 0,
+                    subtitle_has_word_timings: false,
+                    subtitle_has_translations: false,
+                    subtitle_search_matches: None,
+                    last_subtitle_lint: None,
+                    subtitle_lint_gen: 0,
+                    subtitle_scroll_y: 0.0,
+                    subtitle_viewport_h: 0.0,
+                    segment_scroll_y: 0.0,
+                    segment_viewport_h: 0.0,
+                    live_caption_cache: LiveCaptionCache::default(),
+                    undo_history: VecDeque::new(),
+                    redo_history: VecDeque::new(),
                     selected_streams,
                     external_tracks: restored_external_tracks,
                     stream_overrides: restored_stream_overrides,
@@ -1106,9 +1629,16 @@ impl AppState {
                     thumb_cancel,
                     thumbnails: Vec::new(),
                     timeline_cache: canvas::Cache::new(),
-                });
-                self.record_recent_file(opened_path);
-                Task::none()
+                };
+                sess.refresh_cut_cache(self.cut_mode);
+                sess.refresh_subtitle_metadata(
+                    self.subtitle_search_open,
+                    &self.subtitle_search_query,
+                );
+                sess.refresh_subtitle_issues();
+                sess.refresh_live_captions(self.caption_style);
+                self.session = Some(sess);
+                self.record_recent_file(opened_path)
             }
 
             Message::MediaProbed(seq, Err(err)) => {
@@ -1117,13 +1647,14 @@ impl AppState {
                 }
                 self.loading_path = None;
                 self.pending_project = None;
-                self.status_message = Some(format!("Failed to open media: {err}"));
+                self.set_status(format!("Failed to open media: {err}"));
                 Task::none()
             }
 
             Message::HwEncodersDetected(detected) => {
                 self.detected_hw_encoders = detected;
                 self.detected_hw_badge = Some(detected.summary_badge());
+                self.refresh_ffmpeg_cmd_preview_if_open();
                 Task::none()
             }
 
@@ -1217,12 +1748,14 @@ impl AppState {
                                 }
                             }
                             Ok(false) => {
-                                let strip = rx.borrow().clone();
-                                if sync_thumbs(&strip, &mut sess.thumbnails) {
-                                    sess.invalidate_timeline_cache();
-                                }
-                                if strip.is_finished() {
-                                    sess.thumb_rx = None;
+                                if sess.thumbnails.is_empty() {
+                                    let strip = rx.borrow().clone();
+                                    if sync_thumbs(&strip, &mut sess.thumbnails) {
+                                        sess.invalidate_timeline_cache();
+                                    }
+                                    if strip.is_finished() {
+                                        sess.thumb_rx = None;
+                                    }
                                 }
                             }
                             Err(_) => {
@@ -1267,6 +1800,7 @@ impl AppState {
                         } else {
                             sess.playhead = now_pts;
                         }
+                        sess.refresh_live_captions(self.caption_style);
                     }
                     if let Some(jump_target) = preview_jump_to {
                         self.start_playback_from(jump_target);
@@ -1316,38 +1850,20 @@ impl AppState {
             Message::TogglePlayPause => {
                 if self.session.as_ref().is_some_and(|s| s.playing) {
                     self.pause_playback();
-                } else if let Some(start) = self.session.as_ref().map(|s| {
-                    let candidate = if s.playhead >= s.info.duration {
-                        TimestampUs::ZERO
-                    } else {
-                        s.playhead
-                    };
-                    if self.preview_cuts_only {
-                        match s.cut_list.preview_kept_target(candidate) {
-                            PreviewCutsAction::KeepPlaying => candidate,
-                            PreviewCutsAction::JumpTo(next) => next,
-                            PreviewCutsAction::StopAtEnd(_) => {
-                                s.cut_list.first_kept_start().unwrap_or(TimestampUs::ZERO)
-                            }
-                        }
-                    } else {
-                        candidate
-                    }
-                }) {
-                    self.start_playback_from(start);
+                } else {
+                    self.play_from_current_playhead();
                 }
                 Task::none()
             }
 
             Message::TogglePreviewCutsOnly => {
                 self.preview_cuts_only = !self.preview_cuts_only;
-                self.persist_prefs();
-                self.status_message = Some(if self.preview_cuts_only {
-                    "Preview Cuts Only ON — playback skips cut-out segments automatically".into()
+                self.set_status(if self.preview_cuts_only {
+                    "Preview Cuts Only ON — playback skips cut-out segments automatically"
                 } else {
-                    "Preview Cuts Only OFF — normal full-timeline playback".into()
+                    "Preview Cuts Only OFF — normal full-timeline playback"
                 });
-                Task::none()
+                self.schedule_prefs_save()
             }
 
             Message::ToggleMute => {
@@ -1355,8 +1871,7 @@ impl AppState {
                 if let Some(ref mut sess) = self.session {
                     sess.audio.set_muted(self.muted);
                 }
-                self.persist_prefs();
-                Task::none()
+                self.schedule_prefs_save()
             }
 
             Message::ToggleHwAccel => {
@@ -1369,20 +1884,19 @@ impl AppState {
                 {
                     dec.set_hw_accel(self.hw_accel);
                 }
-                self.persist_prefs();
-                self.status_message = Some(match self.hw_accel {
+                self.set_status(match self.hw_accel {
                     HwAccelMode::Auto => {
                         "Hardware decode enabled (D3D11VA / VAAPI / VideoToolbox for 4K HEVC/AV1)."
-                            .into()
                     }
-                    HwAccelMode::Off => {
-                        "Hardware decode disabled (low-latency CPU decode active).".into()
-                    }
+                    HwAccelMode::Off => "Hardware decode disabled (low-latency CPU decode active).",
                 });
-                Task::none()
+                self.schedule_prefs_save()
             }
 
             Message::SetVolume(vol) => {
+                if !vol.is_finite() {
+                    return Task::none();
+                }
                 self.volume = vol.clamp(0.0, 1.0);
                 if self.volume > 0.01 && self.muted {
                     self.muted = false;
@@ -1391,8 +1905,7 @@ impl AppState {
                     sess.audio.set_volume(self.volume);
                     sess.audio.set_muted(self.muted);
                 }
-                self.persist_prefs();
-                Task::none()
+                self.schedule_prefs_save()
             }
 
             Message::SetPlaybackRate(rate) => {
@@ -1444,12 +1957,7 @@ impl AppState {
                             self.apply_playback_rate(next);
                         }
                     } else {
-                        let start = if sess.playhead >= sess.info.duration {
-                            TimestampUs::ZERO
-                        } else {
-                            sess.playhead
-                        };
-                        self.start_playback_from(start);
+                        self.play_from_current_playhead();
                     }
                 }
                 Task::none()
@@ -1462,9 +1970,19 @@ impl AppState {
 
             Message::StepFrames(delta) => {
                 if let Some(ref sess) = self.session {
-                    let frame_us = (1_000_000.0 / sess.info.fps().max(1.0)).round() as i64;
-                    let target = TimestampUs(sess.playhead.0.saturating_add(delta * frame_us))
-                        .clamp(TimestampUs::ZERO, sess.info.duration.max(TimestampUs::ZERO));
+                    let fps = sess.info.fps();
+                    let safe_fps = if fps.is_finite() && fps > 0.0 {
+                        fps.clamp(1.0, 240.0)
+                    } else {
+                        30.0
+                    };
+                    let frame_us = (1_000_000.0 / safe_fps).round() as i64;
+                    let target = TimestampUs(
+                        sess.playhead
+                            .0
+                            .saturating_add(delta.saturating_mul(frame_us)),
+                    )
+                    .clamp(TimestampUs::ZERO, sess.info.duration.max(TimestampUs::ZERO));
                     self.seek_to(target);
                 }
                 Task::none()
@@ -1485,31 +2003,61 @@ impl AppState {
             }
 
             Message::SetInAtPlayhead => {
+                let mut mutated = false;
+                let cut_mode = self.cut_mode;
                 if let Some(ref mut sess) = self.session
                     && let Some(id) = sess.cut_list.active_segment_id()
                 {
+                    let prev_start = sess
+                        .cut_list
+                        .segments()
+                        .iter()
+                        .find(|s| s.id == id)
+                        .map(|s| s.start);
                     match sess.cut_list.set_in_point(id, sess.playhead) {
                         Ok(()) => {
-                            sess.invalidate_timeline_cache();
-                            self.write_autosave();
+                            if prev_start != Some(sess.playhead) {
+                                sess.record_undo(UndoDomain::CutList);
+                                sess.refresh_cut_cache(cut_mode);
+                                mutated = true;
+                            }
                         }
-                        Err(e) => self.status_message = Some(e.to_string()),
+                        Err(e) => self.set_status(e.to_string()),
                     }
+                }
+                if mutated {
+                    self.refresh_ffmpeg_cmd_preview_if_open();
+                    return self.schedule_autosave();
                 }
                 Task::none()
             }
 
             Message::SetOutAtPlayhead => {
+                let mut mutated = false;
+                let cut_mode = self.cut_mode;
                 if let Some(ref mut sess) = self.session
                     && let Some(id) = sess.cut_list.active_segment_id()
                 {
+                    let prev_end = sess
+                        .cut_list
+                        .segments()
+                        .iter()
+                        .find(|s| s.id == id)
+                        .map(|s| s.end);
                     match sess.cut_list.set_out_point(id, sess.playhead) {
                         Ok(()) => {
-                            sess.invalidate_timeline_cache();
-                            self.write_autosave();
+                            if prev_end != Some(sess.playhead) {
+                                sess.record_undo(UndoDomain::CutList);
+                                sess.refresh_cut_cache(cut_mode);
+                                mutated = true;
+                            }
                         }
-                        Err(e) => self.status_message = Some(e.to_string()),
+                        Err(e) => self.set_status(e.to_string()),
                     }
+                }
+                if mutated {
+                    self.refresh_ffmpeg_cmd_preview_if_open();
+                    return self.schedule_autosave();
                 }
                 Task::none()
             }
@@ -1525,76 +2073,217 @@ impl AppState {
                     CutMode::KeyframeSnap(SnapMode::Exact) => CutMode::SmartCut,
                     CutMode::SmartCut => CutMode::KeyframeSnap(SnapMode::PreviousKeyframe),
                 };
-                if let Some(ref sess) = self.session {
-                    sess.invalidate_timeline_cache();
+                if let Some(ref mut sess) = self.session {
+                    sess.refresh_cut_cache(self.cut_mode);
                 }
-                self.persist_prefs();
-                Task::none()
+                self.refresh_ffmpeg_cmd_preview_if_open();
+                self.schedule_prefs_save()
             }
 
             Message::SetCutMode(mode) => {
                 if self.cut_mode != mode {
                     self.cut_mode = mode;
-                    if let Some(ref sess) = self.session {
-                        sess.invalidate_timeline_cache();
+                    if let Some(ref mut sess) = self.session {
+                        sess.refresh_cut_cache(self.cut_mode);
                     }
-                    self.persist_prefs();
+                    self.refresh_ffmpeg_cmd_preview_if_open();
+                    return self.schedule_prefs_save();
                 }
                 Task::none()
             }
 
             Message::Undo => {
+                let mut changed = false;
+                let cut_mode = self.cut_mode;
+                let caption_style = self.caption_style;
+                let search_open = self.subtitle_search_open;
+                let search_query = self.subtitle_search_query.clone();
+                let mut undo_msg: Option<String> = None;
+
                 if let Some(ref mut sess) = self.session {
-                    if self.sidebar_tab == SidebarTab::Subtitles
-                        && let Some(ref mut sub) = sess.subtitles
-                    {
-                        let label = sub.undo_label();
-                        if sub.undo() {
-                            sess.refresh_subtitle_issues();
-                            self.editing_cue = None;
-                            if let Some(l) = label {
-                                self.status_message = Some(format!("Undid: {l}"));
-                            }
+                    let domain = sess.undo_history.pop_back().or_else(|| {
+                        if self.sidebar_tab == SidebarTab::Subtitles
+                            && sess
+                                .subtitles
+                                .as_ref()
+                                .is_some_and(|s| s.undo_label().is_some())
+                        {
+                            Some(UndoDomain::Subtitles)
+                        } else if sess.cut_list.undo_label().is_some() {
+                            Some(UndoDomain::CutList)
+                        } else if sess
+                            .subtitles
+                            .as_ref()
+                            .is_some_and(|s| s.undo_label().is_some())
+                        {
+                            Some(UndoDomain::Subtitles)
+                        } else {
+                            None
                         }
-                    } else {
-                        let label = sess.cut_list.undo_label();
-                        if sess.cut_list.undo() {
-                            sess.invalidate_timeline_cache();
-                            self.renaming_segment = None;
-                            if let Some(l) = label {
-                                self.status_message = Some(format!("Undid: {l}"));
+                    });
+                    if let Some(dom) = domain {
+                        match dom {
+                            UndoDomain::CutList => {
+                                let label = sess.cut_list.undo_label();
+                                if sess.cut_list.undo() {
+                                    sess.redo_history.push_back(UndoDomain::CutList);
+                                    sess.refresh_cut_cache(cut_mode);
+                                    changed = true;
+                                    if let Some(l) = label {
+                                        undo_msg = Some(format!("Undid: {l}"));
+                                    }
+                                }
+                            }
+                            UndoDomain::Subtitles => {
+                                if let Some(ref mut sub) = sess.subtitles {
+                                    let label = sub.undo_label();
+                                    if sub.undo() {
+                                        sess.redo_history.push_back(UndoDomain::Subtitles);
+                                        sess.refresh_subtitle_metadata(search_open, &search_query);
+                                        sess.refresh_subtitle_issues();
+                                        sess.refresh_live_captions(caption_style);
+                                        changed = true;
+                                        if let Some(l) = label {
+                                            undo_msg = Some(format!("Undid: {l}"));
+                                        }
+                                    }
+                                }
+                            }
+                            UndoDomain::Both => {
+                                let cut_label = sess.cut_list.undo_label();
+                                let cut_ok = sess.cut_list.undo();
+                                let sub_ok =
+                                    sess.subtitles.as_mut().is_some_and(SubtitleTrack::undo);
+                                if cut_ok || sub_ok {
+                                    let redo_dom = match (cut_ok, sub_ok) {
+                                        (true, true) => UndoDomain::Both,
+                                        (true, false) => UndoDomain::CutList,
+                                        (false, true) => UndoDomain::Subtitles,
+                                        (false, false) => unreachable!(),
+                                    };
+                                    sess.redo_history.push_back(redo_dom);
+                                    if cut_ok {
+                                        sess.refresh_cut_cache(cut_mode);
+                                    }
+                                    if sub_ok {
+                                        sess.refresh_subtitle_metadata(search_open, &search_query);
+                                        sess.refresh_subtitle_issues();
+                                        sess.refresh_live_captions(caption_style);
+                                    }
+                                    changed = true;
+                                    if let Some(l) = cut_label {
+                                        undo_msg = Some(format!("Undid: {l}"));
+                                    }
+                                }
                             }
                         }
                     }
-                    self.write_autosave();
+                }
+                if changed {
+                    self.clear_inline_editors();
+                    if let Some(m) = undo_msg {
+                        self.set_status(m);
+                    }
+                    self.refresh_ffmpeg_cmd_preview_if_open();
+                    return self.schedule_autosave();
                 }
                 Task::none()
             }
 
             Message::Redo => {
+                let mut changed = false;
+                let cut_mode = self.cut_mode;
+                let caption_style = self.caption_style;
+                let search_open = self.subtitle_search_open;
+                let search_query = self.subtitle_search_query.clone();
+                let mut redo_msg: Option<String> = None;
+
                 if let Some(ref mut sess) = self.session {
-                    if self.sidebar_tab == SidebarTab::Subtitles
-                        && let Some(ref mut sub) = sess.subtitles
-                    {
-                        let label = sub.redo_label();
-                        if sub.redo() {
-                            sess.refresh_subtitle_issues();
-                            self.editing_cue = None;
-                            if let Some(l) = label {
-                                self.status_message = Some(format!("Redid: {l}"));
-                            }
+                    let domain = sess.redo_history.pop_back().or_else(|| {
+                        if self.sidebar_tab == SidebarTab::Subtitles
+                            && sess
+                                .subtitles
+                                .as_ref()
+                                .is_some_and(|s| s.redo_label().is_some())
+                        {
+                            Some(UndoDomain::Subtitles)
+                        } else if sess.cut_list.redo_label().is_some() {
+                            Some(UndoDomain::CutList)
+                        } else if sess
+                            .subtitles
+                            .as_ref()
+                            .is_some_and(|s| s.redo_label().is_some())
+                        {
+                            Some(UndoDomain::Subtitles)
+                        } else {
+                            None
                         }
-                    } else {
-                        let label = sess.cut_list.redo_label();
-                        if sess.cut_list.redo() {
-                            sess.invalidate_timeline_cache();
-                            self.renaming_segment = None;
-                            if let Some(l) = label {
-                                self.status_message = Some(format!("Redid: {l}"));
+                    });
+                    if let Some(dom) = domain {
+                        match dom {
+                            UndoDomain::CutList => {
+                                let label = sess.cut_list.redo_label();
+                                if sess.cut_list.redo() {
+                                    sess.undo_history.push_back(UndoDomain::CutList);
+                                    sess.refresh_cut_cache(cut_mode);
+                                    changed = true;
+                                    if let Some(l) = label {
+                                        redo_msg = Some(format!("Redid: {l}"));
+                                    }
+                                }
+                            }
+                            UndoDomain::Subtitles => {
+                                if let Some(ref mut sub) = sess.subtitles {
+                                    let label = sub.redo_label();
+                                    if sub.redo() {
+                                        sess.undo_history.push_back(UndoDomain::Subtitles);
+                                        sess.refresh_subtitle_metadata(search_open, &search_query);
+                                        sess.refresh_subtitle_issues();
+                                        sess.refresh_live_captions(caption_style);
+                                        changed = true;
+                                        if let Some(l) = label {
+                                            redo_msg = Some(format!("Redid: {l}"));
+                                        }
+                                    }
+                                }
+                            }
+                            UndoDomain::Both => {
+                                let cut_label = sess.cut_list.redo_label();
+                                let cut_ok = sess.cut_list.redo();
+                                let sub_ok =
+                                    sess.subtitles.as_mut().is_some_and(SubtitleTrack::redo);
+                                if cut_ok || sub_ok {
+                                    let undo_dom = match (cut_ok, sub_ok) {
+                                        (true, true) => UndoDomain::Both,
+                                        (true, false) => UndoDomain::CutList,
+                                        (false, true) => UndoDomain::Subtitles,
+                                        (false, false) => unreachable!(),
+                                    };
+                                    sess.undo_history.push_back(undo_dom);
+                                    if cut_ok {
+                                        sess.refresh_cut_cache(cut_mode);
+                                    }
+                                    if sub_ok {
+                                        sess.refresh_subtitle_metadata(search_open, &search_query);
+                                        sess.refresh_subtitle_issues();
+                                        sess.refresh_live_captions(caption_style);
+                                    }
+                                    changed = true;
+                                    if let Some(l) = cut_label {
+                                        redo_msg = Some(format!("Redid: {l}"));
+                                    }
+                                }
                             }
                         }
                     }
-                    self.write_autosave();
+                }
+                if changed {
+                    self.clear_inline_editors();
+                    if let Some(m) = redo_msg {
+                        self.set_status(m);
+                    }
+                    self.refresh_ffmpeg_cmd_preview_if_open();
+                    return self.schedule_autosave();
                 }
                 Task::none()
             }
@@ -1618,23 +2307,49 @@ impl AppState {
 
             Message::ToggleTimelineThumbnails => {
                 self.show_timeline_thumbnails = !self.show_timeline_thumbnails;
-                if let Some(ref sess) = self.session {
+                if let Some(ref mut sess) = self.session {
+                    if self.show_timeline_thumbnails {
+                        if !cfg!(test)
+                            && sess.thumbnails.is_empty()
+                            && sess.thumb_rx.is_none()
+                            && let (Some(tools), Some(vid)) =
+                                (self.tools.clone(), sess.info.primary_video_track())
+                        {
+                            let (cancel_tx, cancel_rx) = watch::channel(false);
+                            let rx = spawn_thumbnail_extraction(
+                                tools,
+                                sess.info.path.clone(),
+                                vid.index,
+                                vid.width.unwrap_or(640),
+                                vid.height.unwrap_or(360),
+                                sess.info.duration.max(TimestampUs(1)),
+                                cancel_rx,
+                            );
+                            sess.thumb_rx = Some(rx);
+                            sess.thumb_cancel = Some(cancel_tx);
+                        }
+                    } else {
+                        if let Some(tx) = sess.thumb_cancel.take() {
+                            let _ = tx.send(true);
+                        }
+                        sess.thumb_rx = None;
+                        sess.thumbnails.clear();
+                    }
                     sess.invalidate_timeline_cache();
                 }
-                self.persist_prefs();
-                Task::none()
+                self.schedule_prefs_save()
             }
 
             Message::ToggleVerticalGuide => {
                 if self.overlay_mode == ViewportOverlayMode::Guide9x16 {
                     self.overlay_mode = ViewportOverlayMode::Off;
                     self.show_vertical_guide = false;
-                    self.status_message = Some("9:16 Shorts safe-zone guide hidden".into());
+                    self.set_status("9:16 Shorts safe-zone guide hidden");
                 } else {
                     self.overlay_mode = ViewportOverlayMode::Guide9x16;
                     self.show_vertical_guide = true;
-                    self.status_message = Some(
-                        "9:16 Shorts safe-zone guide ON — drag horizontally on video to pan crop (double-click to center)".into(),
+                    self.set_status(
+                        "9:16 Shorts safe-zone guide ON — drag horizontally on video to pan crop (double-click to center)",
                     );
                 }
                 Task::none()
@@ -1647,7 +2362,7 @@ impl AppState {
                 } else {
                     self.overlay_mode = mode;
                     self.show_vertical_guide = mode == ViewportOverlayMode::Guide9x16;
-                    self.status_message = Some(match mode {
+                    self.set_status(match mode {
                         ViewportOverlayMode::Off => "Viewport overlay hidden".into(),
                         ViewportOverlayMode::Guide9x16 => {
                             "9:16 guide ON — drag left/right to reframe portrait Shorts".into()
@@ -1670,7 +2385,8 @@ impl AppState {
                 for reg in &mut self.video_effects.blur_regions {
                     reg.style = self.blur_style;
                 }
-                self.status_message = Some(format!(
+                self.refresh_ffmpeg_cmd_preview_if_open();
+                self.set_status(format!(
                     "Privacy redaction style switched to {}",
                     self.blur_style.label()
                 ));
@@ -1679,7 +2395,8 @@ impl AppState {
 
             Message::ClearVideoEffects => {
                 self.video_effects.clear();
-                self.status_message = Some("Cleared visual crop and privacy blur regions".into());
+                self.refresh_ffmpeg_cmd_preview_if_open();
+                self.set_status("Cleared visual crop and privacy blur regions");
                 Task::none()
             }
 
@@ -1694,7 +2411,7 @@ impl AppState {
                     }
                     crop_guide::CropGuideEvent::SetFreeCrop(crop) => {
                         self.video_effects.crop = crop;
-                        self.status_message = Some(if let Some(c) = crop {
+                        self.set_status(if let Some(c) = crop {
                             format!(
                                 "Set visual crop box ({}% × {}% of frame)",
                                 (c.w * 100.0).round() as u32,
@@ -1710,13 +2427,14 @@ impl AppState {
                             style: self.blur_style,
                             strength: 14,
                         });
-                        self.status_message = Some(format!(
+                        self.set_status(format!(
                             "Added privacy {} mask #{}",
                             self.blur_style.label().to_lowercase(),
                             self.video_effects.blur_regions.len()
                         ));
                     }
                 }
+                self.refresh_ffmpeg_cmd_preview_if_open();
                 Task::none()
             }
 
@@ -1727,14 +2445,17 @@ impl AppState {
                     {
                         sess.selected_streams.insert(idx);
                     }
-                    self.write_autosave();
-                    Task::none()
+                    self.refresh_ffmpeg_cmd_preview_if_open();
+                    self.schedule_autosave()
                 }
                 StreamAction::SetPreviewAudio(idx) => {
                     self.switch_preview_audio_stream(idx);
                     Task::none()
                 }
                 StreamAction::AdjustAudioGain(idx, delta_db) => {
+                    if !delta_db.is_finite() {
+                        return Task::none();
+                    }
                     let cur = self.audio_options.gain_for_stream(idx);
                     let next = (cur + delta_db).clamp(-18.0, 12.0);
                     if next.abs() < 0.05 {
@@ -1742,13 +2463,15 @@ impl AppState {
                     } else {
                         self.audio_options.track_gains_db.insert(idx, next);
                     }
-                    self.status_message = Some(format!(
+                    self.refresh_ffmpeg_cmd_preview_if_open();
+                    self.set_status(format!(
                         "Audio track #{idx} export gain set to {:+.0} dB",
                         next
                     ));
                     Task::none()
                 }
                 StreamAction::AdjustDelayMs(idx, delta_ms) => {
+                    let mut msg = None;
                     if let Some(ref mut sess) = self.session {
                         let entry = sess.stream_overrides.entry(idx).or_default();
                         entry.delay_ms =
@@ -1757,13 +2480,17 @@ impl AppState {
                         if entry.is_empty() {
                             sess.stream_overrides.remove(&idx);
                         }
-                        self.status_message =
-                            Some(format!("Track #{idx} lossless sync offset: {cur:+} ms"));
-                        self.write_autosave();
+                        msg = Some(format!("Track #{idx} lossless sync offset: {cur:+} ms"));
+                    }
+                    if let Some(m) = msg {
+                        self.set_status(m);
+                        self.refresh_ffmpeg_cmd_preview_if_open();
+                        return self.schedule_autosave();
                     }
                     Task::none()
                 }
                 StreamAction::ResetDelayMs(idx) => {
+                    let mut changed = false;
                     if let Some(ref mut sess) = self.session
                         && let Some(entry) = sess.stream_overrides.get_mut(&idx)
                     {
@@ -1771,13 +2498,17 @@ impl AppState {
                         if entry.is_empty() {
                             sess.stream_overrides.remove(&idx);
                         }
-                        self.status_message =
-                            Some(format!("Track #{idx} sync offset reset to 0 ms"));
-                        self.write_autosave();
+                        changed = true;
+                    }
+                    if changed {
+                        self.set_status(format!("Track #{idx} sync offset reset to 0 ms"));
+                        self.refresh_ffmpeg_cmd_preview_if_open();
+                        return self.schedule_autosave();
                     }
                     Task::none()
                 }
                 StreamAction::CycleLanguage(idx) => {
+                    let mut msg = None;
                     if let Some(ref mut sess) = self.session {
                         let entry = sess.stream_overrides.entry(idx).or_default();
                         let next = next_common_language(&entry.language);
@@ -1790,13 +2521,17 @@ impl AppState {
                         if entry.is_empty() {
                             sess.stream_overrides.remove(&idx);
                         }
-                        self.status_message =
-                            Some(format!("Track #{idx} language tag set to {label}"));
-                        self.write_autosave();
+                        msg = Some(format!("Track #{idx} language tag set to {label}"));
+                    }
+                    if let Some(m) = msg {
+                        self.set_status(m);
+                        self.refresh_ffmpeg_cmd_preview_if_open();
+                        return self.schedule_autosave();
                     }
                     Task::none()
                 }
                 StreamAction::ToggleDefaultFlag(idx) => {
+                    let mut msg = None;
                     if let Some(ref mut sess) = self.session {
                         let entry = sess.stream_overrides.entry(idx).or_default();
                         entry.is_default = match entry.is_default {
@@ -1807,15 +2542,20 @@ impl AppState {
                         if entry.is_empty() {
                             sess.stream_overrides.remove(&idx);
                         }
-                        self.status_message = Some(format!(
+                        msg = Some(format!(
                             "Track #{idx} default disposition {}",
                             if on { "ON (+default)" } else { "cleared" }
                         ));
-                        self.write_autosave();
+                    }
+                    if let Some(m) = msg {
+                        self.set_status(m);
+                        self.refresh_ffmpeg_cmd_preview_if_open();
+                        return self.schedule_autosave();
                     }
                     Task::none()
                 }
                 StreamAction::ToggleForcedFlag(idx) => {
+                    let mut msg = None;
                     if let Some(ref mut sess) = self.session {
                         let entry = sess.stream_overrides.entry(idx).or_default();
                         entry.is_forced = match entry.is_forced {
@@ -1826,11 +2566,15 @@ impl AppState {
                         if entry.is_empty() {
                             sess.stream_overrides.remove(&idx);
                         }
-                        self.status_message = Some(format!(
+                        msg = Some(format!(
                             "Track #{idx} forced disposition {}",
                             if on { "ON (+forced)" } else { "cleared" }
                         ));
-                        self.write_autosave();
+                    }
+                    if let Some(m) = msg {
+                        self.set_status(m);
+                        self.refresh_ffmpeg_cmd_preview_if_open();
+                        return self.schedule_autosave();
                     }
                     Task::none()
                 }
@@ -1849,6 +2593,7 @@ impl AppState {
                                     .and_then(|t| t.title.clone())
                             })
                             .unwrap_or_default();
+                        self.clear_inline_editors();
                         self.renaming_stream = Some((idx, existing));
                     }
                     Task::none()
@@ -1860,6 +2605,7 @@ impl AppState {
                     Task::none()
                 }
                 StreamAction::CommitRenameTrack => {
+                    let mut msg = None;
                     if let Some((idx, draft)) = self.renaming_stream.take()
                         && let Some(ref mut sess) = self.session
                     {
@@ -1869,12 +2615,16 @@ impl AppState {
                         if entry.is_empty() {
                             sess.stream_overrides.remove(&idx);
                         }
-                        self.status_message = Some(if shown.is_empty() {
+                        msg = Some(if shown.is_empty() {
                             format!("Cleared custom title for track #{idx}")
                         } else {
                             format!("Track #{idx} title set to \"{shown}\"")
                         });
-                        self.write_autosave();
+                    }
+                    if let Some(m) = msg {
+                        self.set_status(m);
+                        self.refresh_ffmpeg_cmd_preview_if_open();
+                        return self.schedule_autosave();
                     }
                     Task::none()
                 }
@@ -1883,9 +2633,13 @@ impl AppState {
                     Task::none()
                 }
                 StreamAction::AddExternalTrack => {
+                    if self.file_dialog_open {
+                        return Task::none();
+                    }
                     let Some(ref sess) = self.session else {
                         return Task::none();
                     };
+                    self.file_dialog_open = true;
                     let sid = self.session_id;
                     let dir = sess.info.path.parent().map(PathBuf::from);
                     Task::perform(
@@ -1908,43 +2662,58 @@ impl AppState {
                     )
                 }
                 StreamAction::RemoveExternalTrack(ext_idx) => {
+                    let mut msg = None;
                     if let Some(ref mut sess) = self.session
                         && ext_idx < sess.external_tracks.len()
                     {
                         let removed = sess.external_tracks.remove(ext_idx);
-                        self.status_message = Some(format!(
+                        msg = Some(format!(
                             "Removed external track: {}",
                             removed.display_name()
                         ));
-                        self.write_autosave();
+                    }
+                    if let Some(m) = msg {
+                        self.set_status(m);
+                        self.refresh_ffmpeg_cmd_preview_if_open();
+                        return self.schedule_autosave();
                     }
                     Task::none()
                 }
                 StreamAction::AdjustExternalDelayMs(ext_idx, delta_ms) => {
+                    let mut msg = None;
                     if let Some(ref mut sess) = self.session
                         && let Some(ext) = sess.external_tracks.get_mut(ext_idx)
                     {
                         ext.delay_ms =
                             StreamMetadataOverride::clamp_delay_ms(ext.delay_ms + delta_ms);
-                        self.status_message = Some(format!(
+                        msg = Some(format!(
                             "External track \"{}\" sync offset: {:+} ms",
                             ext.display_name(),
                             ext.delay_ms
                         ));
-                        self.write_autosave();
+                    }
+                    if let Some(m) = msg {
+                        self.set_status(m);
+                        self.refresh_ffmpeg_cmd_preview_if_open();
+                        return self.schedule_autosave();
                     }
                     Task::none()
                 }
                 StreamAction::ResetExternalDelayMs(ext_idx) => {
+                    let mut msg = None;
                     if let Some(ref mut sess) = self.session
                         && let Some(ext) = sess.external_tracks.get_mut(ext_idx)
                     {
                         ext.delay_ms = 0;
-                        self.status_message = Some(format!(
+                        msg = Some(format!(
                             "External track \"{}\" sync offset reset to 0 ms",
                             ext.display_name()
                         ));
-                        self.write_autosave();
+                    }
+                    if let Some(m) = msg {
+                        self.set_status(m);
+                        self.refresh_ffmpeg_cmd_preview_if_open();
+                        return self.schedule_autosave();
                     }
                     Task::none()
                 }
@@ -1953,7 +2722,8 @@ impl AppState {
                         && let Some(ext) = sess.external_tracks.get_mut(ext_idx)
                     {
                         ext.language = next_common_language(&ext.language);
-                        self.write_autosave();
+                        self.refresh_ffmpeg_cmd_preview_if_open();
+                        return self.schedule_autosave();
                     }
                     Task::none()
                 }
@@ -1962,7 +2732,8 @@ impl AppState {
                         && let Some(ext) = sess.external_tracks.get_mut(ext_idx)
                     {
                         ext.is_default = !ext.is_default;
-                        self.write_autosave();
+                        self.refresh_ffmpeg_cmd_preview_if_open();
+                        return self.schedule_autosave();
                     }
                     Task::none()
                 }
@@ -1971,17 +2742,19 @@ impl AppState {
                         && let Some(ext) = sess.external_tracks.get_mut(ext_idx)
                     {
                         ext.is_forced = !ext.is_forced;
-                        self.write_autosave();
+                        self.refresh_ffmpeg_cmd_preview_if_open();
+                        return self.schedule_autosave();
                     }
                     Task::none()
                 }
                 StreamAction::DemuxAllTracks => {
-                    if self.demux_busy {
+                    if self.demux_busy || self.file_dialog_open {
                         return Task::none();
                     }
                     let Some(ref sess) = self.session else {
                         return Task::none();
                     };
+                    self.file_dialog_open = true;
                     let sid = self.session_id;
                     let dir = sess.info.path.parent().map(PathBuf::from);
                     Task::perform(
@@ -1999,26 +2772,36 @@ impl AppState {
             },
 
             Message::ExternalTrackPicked(sid, Some(path)) => {
+                self.file_dialog_open = false;
                 if sid != self.session_id {
                     return Task::none();
                 }
+                let mut msg = None;
                 if let Some(ref mut sess) = self.session {
                     let ext = ExternalTrack::from_path(path);
                     let name = ext.display_name();
                     let badge = ext.kind.badge();
                     sess.external_tracks.push(ext);
                     self.sidebar_tab = SidebarTab::Streams;
-                    self.status_message = Some(format!(
+                    msg = Some(format!(
                         "Attached {badge} track \"{name}\" — will mux losslessly on export"
                     ));
-                    self.write_autosave();
+                }
+                if let Some(m) = msg {
+                    self.set_status(m);
+                    self.refresh_ffmpeg_cmd_preview_if_open();
+                    return self.schedule_autosave();
                 }
                 Task::none()
             }
 
-            Message::ExternalTrackPicked(_, None) => Task::none(),
+            Message::ExternalTrackPicked(_, None) => {
+                self.file_dialog_open = false;
+                Task::none()
+            }
 
             Message::DemuxDirPicked(sid, Some(out_dir)) => {
+                self.file_dialog_open = false;
                 if sid != self.session_id || self.demux_busy {
                     return Task::none();
                 }
@@ -2026,29 +2809,39 @@ impl AppState {
                     return Task::none();
                 };
                 let info = sess.info.clone();
+                self.demux_job_id = self.demux_job_id.saturating_add(1);
+                let job_id = self.demux_job_id;
+                if let Some(tx) = self.demux_cancel_tx.take() {
+                    let _ = tx.send(true);
+                }
+                let (cancel_tx, mut cancel_rx) = watch::channel(false);
+                self.demux_cancel_tx = Some(cancel_tx);
                 self.demux_busy = true;
-                self.status_message = Some("Demuxing all tracks losslessly…".into());
+                self.set_status("Demuxing all tracks losslessly…");
                 Task::perform(
                     async move {
-                        let (_tx, mut rx) = watch::channel(false);
-                        demux_all_tracks(&tools, &info, &out_dir, &mut rx)
+                        demux_all_tracks(&tools, &info, &out_dir, &mut cancel_rx)
                             .await
                             .map_err(|e| e.to_string())
                     },
-                    move |res| Message::DemuxFinished(sid, res),
+                    move |res| Message::DemuxFinished(sid, job_id, res),
                 )
             }
 
-            Message::DemuxDirPicked(_, None) => Task::none(),
+            Message::DemuxDirPicked(_, None) => {
+                self.file_dialog_open = false;
+                Task::none()
+            }
 
-            Message::DemuxFinished(sid, res) => {
-                self.demux_busy = false;
-                if sid != self.session_id {
+            Message::DemuxFinished(sid, job_id, res) => {
+                if sid != self.session_id || job_id != self.demux_job_id {
                     return Task::none();
                 }
+                self.demux_busy = false;
+                self.demux_cancel_tx = None;
                 match res {
                     Ok(files) => {
-                        self.status_message = Some(format!(
+                        self.set_status(format!(
                             "Demuxed {} tracks losslessly to {}",
                             files.len(),
                             files
@@ -2059,7 +2852,7 @@ impl AppState {
                         ));
                     }
                     Err(err) => {
-                        self.status_message = Some(format!("Demux failed: {err}"));
+                        self.set_status(format!("Demux failed: {err}"));
                     }
                 }
                 Task::none()
@@ -2067,20 +2860,20 @@ impl AppState {
 
             Message::SelectSidebarTab(tab) => {
                 self.sidebar_tab = tab;
-                self.renaming_segment = None;
-                self.renaming_stream = None;
-                self.editing_cue = None;
-                self.editing_translation = None;
+                self.clear_inline_editors();
                 Task::none()
             }
 
             Message::Timeline(ev) => {
+                let mut tasks: Vec<Task<Message>> = Vec::new();
                 match ev {
                     TimelineEvent::Scrub(t) => {
+                        self.clear_inline_editors();
                         self.last_segment_click = None;
                         self.seek_to(t);
                     }
                     TimelineEvent::ClickTrack { time, segment_id } => {
+                        self.clear_inline_editors();
                         self.last_segment_click = None;
                         if let Some(id) = segment_id
                             && let Some(ref mut sess) = self.session
@@ -2091,18 +2884,22 @@ impl AppState {
                         self.seek_to(time);
                     }
                     TimelineEvent::FocusSegment(id) => {
+                        self.clear_inline_editors();
                         self.last_segment_click = None;
                         self.focus_segment_duration(id);
                     }
                     TimelineEvent::BeginSegmentDrag(id) => {
+                        self.clear_inline_editors();
                         if let Some(ref mut sess) = self.session {
                             let _ = sess.cut_list.set_active_segment(id);
                             sess.cut_list.push_undo_checkpoint();
+                            sess.record_undo(UndoDomain::CutList);
                             sess.invalidate_timeline_cache();
                         }
                     }
                     TimelineEvent::MoveSegmentStart { id, time } => {
                         let mut target = None;
+                        let cut_mode = self.cut_mode;
                         if let Some(ref mut sess) = self.session
                             && let Some(cur_end) = sess
                                 .cut_list
@@ -2117,16 +2914,18 @@ impl AppState {
                             if clamped < cur_end
                                 && sess.cut_list.set_in_point_no_undo(id, clamped).is_ok()
                             {
-                                sess.invalidate_timeline_cache();
+                                sess.refresh_cut_cache(cut_mode);
                                 target = Some(clamped);
                             }
                         }
                         if let Some(t) = target {
                             self.seek_to(t);
+                            tasks.push(self.schedule_autosave());
                         }
                     }
                     TimelineEvent::MoveSegmentEnd { id, time } => {
                         let mut target = None;
+                        let cut_mode = self.cut_mode;
                         if let Some(ref mut sess) = self.session {
                             let dur = sess.info.duration.0.max(1);
                             if let Some(cur_start) = sess
@@ -2141,13 +2940,14 @@ impl AppState {
                                 if clamped > cur_start
                                     && sess.cut_list.set_out_point_no_undo(id, clamped).is_ok()
                                 {
-                                    sess.invalidate_timeline_cache();
+                                    sess.refresh_cut_cache(cut_mode);
                                     target = Some(clamped);
                                 }
                             }
                         }
                         if let Some(t) = target {
                             self.seek_to(t);
+                            tasks.push(self.schedule_autosave());
                         }
                     }
                     TimelineEvent::SelectCue { id, jump_to } => {
@@ -2156,8 +2956,7 @@ impl AppState {
                         {
                             sub.set_active_cue(Some(id));
                             sess.invalidate_timeline_cache();
-                            self.renaming_segment = None;
-                            self.editing_cue = None;
+                            self.clear_inline_editors();
                             self.sidebar_tab = SidebarTab::Subtitles;
                         }
                         self.seek_to(jump_to);
@@ -2168,15 +2967,18 @@ impl AppState {
                         {
                             sub.set_active_cue(Some(id));
                             sub.push_undo_checkpoint();
+                            sess.record_undo(UndoDomain::Subtitles);
                             sess.invalidate_timeline_cache();
-                            self.renaming_segment = None;
-                            self.editing_cue = None;
+                            self.clear_inline_editors();
                             self.sidebar_tab = SidebarTab::Subtitles;
                         }
                         self.seek_to(jump_to);
                     }
                     TimelineEvent::MoveCueStart { id, time } => {
                         let mut moved_to = None;
+                        let mut deferred_lint = None;
+                        let caption_style = self.caption_style;
+                        let sid = self.session_id;
                         if let Some(ref mut sess) = self.session
                             && let Some(ref mut sub) = sess.subtitles
                             && let Some(cur_end) =
@@ -2188,16 +2990,42 @@ impl AppState {
                             if clamped < cur_end
                                 && sub.set_cue_timing_no_undo(id, clamped, cur_end).is_ok()
                             {
-                                sess.refresh_subtitle_issues();
+                                let cue_count = sub.len();
+                                sess.subtitle_rev = sess.subtitle_rev.saturating_add(1);
+                                let should_lint_now = cue_count <= 200
+                                    || sess
+                                        .last_subtitle_lint
+                                        .is_none_or(|t| t.elapsed() >= SUBTITLE_DRAG_LINT_THROTTLE);
+                                if should_lint_now {
+                                    sess.refresh_subtitle_issues();
+                                } else {
+                                    sess.subtitle_lint_gen =
+                                        sess.subtitle_lint_gen.saturating_add(1);
+                                    deferred_lint = Some((sid, sess.subtitle_lint_gen));
+                                    sess.invalidate_timeline_cache();
+                                }
+                                sess.refresh_live_captions(caption_style);
                                 moved_to = Some(clamped);
                             }
                         }
+                        if let Some((lint_sid, lint_gen)) = deferred_lint {
+                            tasks.push(Task::perform(
+                                async {
+                                    tokio::time::sleep(Duration::from_millis(150)).await;
+                                },
+                                move |()| Message::FlushSubtitleLint(lint_sid, lint_gen),
+                            ));
+                        }
                         if let Some(t) = moved_to {
                             self.seek_to(t);
+                            tasks.push(self.schedule_autosave());
                         }
                     }
                     TimelineEvent::MoveCueEnd { id, time } => {
                         let mut moved_to = None;
+                        let mut deferred_lint = None;
+                        let caption_style = self.caption_style;
+                        let sid = self.session_id;
                         if let Some(ref mut sess) = self.session {
                             let dur = sess.info.duration.0.max(1);
                             if let Some(ref mut sub) = sess.subtitles
@@ -2210,23 +3038,62 @@ impl AppState {
                                 if clamped > cur_start
                                     && sub.set_cue_timing_no_undo(id, cur_start, clamped).is_ok()
                                 {
-                                    sess.refresh_subtitle_issues();
+                                    let cue_count = sub.len();
+                                    sess.subtitle_rev = sess.subtitle_rev.saturating_add(1);
+                                    let should_lint_now = cue_count <= 200
+                                        || sess.last_subtitle_lint.is_none_or(|t| {
+                                            t.elapsed() >= SUBTITLE_DRAG_LINT_THROTTLE
+                                        });
+                                    if should_lint_now {
+                                        sess.refresh_subtitle_issues();
+                                    } else {
+                                        sess.subtitle_lint_gen =
+                                            sess.subtitle_lint_gen.saturating_add(1);
+                                        deferred_lint = Some((sid, sess.subtitle_lint_gen));
+                                        sess.invalidate_timeline_cache();
+                                    }
+                                    sess.refresh_live_captions(caption_style);
                                     moved_to = Some(clamped);
                                 }
                             }
                         }
+                        if let Some((lint_sid, lint_gen)) = deferred_lint {
+                            tasks.push(Task::perform(
+                                async {
+                                    tokio::time::sleep(Duration::from_millis(150)).await;
+                                },
+                                move |()| Message::FlushSubtitleLint(lint_sid, lint_gen),
+                            ));
+                        }
                         if let Some(t) = moved_to {
                             self.seek_to(t);
+                            tasks.push(self.schedule_autosave());
                         }
                     }
                     TimelineEvent::Zoom { factor, anchor } => self.zoom_around(factor, anchor),
                     TimelineEvent::Pan { delta_us } => self.pan_by(delta_us),
                 }
-                Task::none()
+                if tasks.is_empty() {
+                    Task::none()
+                } else {
+                    Task::batch(tasks)
+                }
             }
 
             Message::Segment(action) => {
+                let mut mutated = false;
+                let cut_mode = self.cut_mode;
                 match action {
+                    SegmentAction::ScrollList {
+                        offset_y,
+                        viewport_height,
+                    } => {
+                        if let Some(ref mut sess) = self.session {
+                            sess.segment_scroll_y = offset_y.max(0.0);
+                            sess.segment_viewport_h = viewport_height.max(0.0);
+                        }
+                        return Task::none();
+                    }
                     SegmentAction::SetSilenceDb(db) => {
                         self.silence_cfg.threshold_db = db;
                     }
@@ -2234,23 +3101,29 @@ impl AppState {
                         if let Some(ref mut sess) = self.session
                             && sess.cut_list.move_segment_up(id)
                         {
-                            sess.invalidate_timeline_cache();
-                            self.status_message = Some("Moved clip earlier in export order".into());
+                            sess.record_undo(UndoDomain::CutList);
+                            sess.refresh_cut_cache(cut_mode);
+                            mutated = true;
+                            self.set_status("Moved clip earlier in export order");
                         }
                     }
                     SegmentAction::MoveDown(id) => {
                         if let Some(ref mut sess) = self.session
                             && sess.cut_list.move_segment_down(id)
                         {
-                            sess.invalidate_timeline_cache();
-                            self.status_message = Some("Moved clip later in export order".into());
+                            sess.record_undo(UndoDomain::CutList);
+                            sess.refresh_cut_cache(cut_mode);
+                            mutated = true;
+                            self.set_status("Moved clip later in export order");
                         }
                     }
                     SegmentAction::StartRename(id) => {
                         if let Some(ref sess) = self.session
                             && let Some(seg) = sess.cut_list.segments().iter().find(|s| s.id == id)
                         {
-                            self.renaming_segment = Some((id, seg.label.clone()));
+                            let label = seg.label.clone();
+                            self.clear_inline_editors();
+                            self.renaming_segment = Some((id, label));
                         }
                     }
                     SegmentAction::RenameChanged(draft) => {
@@ -2261,15 +3134,30 @@ impl AppState {
                     SegmentAction::CommitRename => {
                         if let Some((id, label)) = self.renaming_segment.take()
                             && let Some(ref mut sess) = self.session
-                            && sess.cut_list.rename_segment(id, label).is_ok()
                         {
-                            sess.invalidate_timeline_cache();
+                            let prev_label = sess
+                                .cut_list
+                                .segments()
+                                .iter()
+                                .find(|s| s.id == id)
+                                .map(|s| s.label.clone());
+                            let trimmed = label.trim().to_string();
+                            if sess.cut_list.rename_segment(id, label).is_ok() {
+                                if prev_label.as_deref() != Some(trimmed.as_str()) {
+                                    sess.record_undo(UndoDomain::CutList);
+                                    sess.refresh_cut_cache(cut_mode);
+                                    mutated = true;
+                                } else {
+                                    sess.invalidate_timeline_cache();
+                                }
+                            }
                         }
                     }
                     SegmentAction::CancelRename => {
                         self.renaming_segment = None;
                     }
                     SegmentAction::AutoSplitSilence => {
+                        let mut status_out = None;
                         if let Some(ref mut sess) = self.session
                             && let Some(ref wf) = sess.latest_waveform
                         {
@@ -2279,7 +3167,7 @@ impl AppState {
                                 self.silence_cfg,
                             );
                             if silences.is_empty() {
-                                self.status_message = Some(format!(
+                                status_out = Some(format!(
                                     "No silences found below {} dB",
                                     self.silence_cfg.threshold_db as i32
                                 ));
@@ -2296,20 +3184,27 @@ impl AppState {
                                     .collect();
                                 match sess.cut_list.replace_with_ranges(&labeled) {
                                     Ok(()) => {
-                                        sess.invalidate_timeline_cache();
-                                        self.renaming_segment = None;
-                                        self.last_segment_click = None;
-                                        self.status_message = Some(format!(
+                                        sess.record_undo(UndoDomain::CutList);
+                                        sess.refresh_cut_cache(cut_mode);
+                                        mutated = true;
+                                        status_out = Some(format!(
                                             "Auto-cut removed {} silence gap(s) -> {} clip(s)",
                                             silences.len(),
                                             labeled.len()
                                         ));
                                     }
                                     Err(e) => {
-                                        self.status_message = Some(e.to_string());
+                                        status_out = Some(e.to_string());
                                     }
                                 }
                             }
+                        }
+                        if mutated {
+                            self.clear_inline_editors();
+                            self.last_segment_click = None;
+                        }
+                        if let Some(m) = status_out {
+                            self.set_status(m);
                         }
                     }
                     SegmentAction::DetectScenes => {
@@ -2321,19 +3216,23 @@ impl AppState {
                             return Task::none();
                         };
                         let Some(vid) = sess.info.primary_video_track() else {
-                            self.status_message =
-                                Some("Scene detection requires a video stream.".into());
+                            self.set_status("Scene detection requires a video stream.");
                             return Task::none();
                         };
                         self.detect_job_id = self.detect_job_id.saturating_add(1);
                         let job_id = self.detect_job_id;
+                        if let Some(tx) = self.detect_cancel_tx.take() {
+                            let _ = tx.send(true);
+                        }
+                        let (cancel_tx, cancel_rx) = watch::channel(false);
+                        self.detect_cancel_tx = Some(cancel_tx);
                         self.detect_busy = true;
                         let input = sess.info.path.clone();
                         let vid_idx = vid.index;
-                        self.status_message = Some("Scanning video for scene changes…".into());
+                        self.set_status("Scanning video for scene changes…");
                         return Task::perform(
                             async move {
-                                detect_scene_changes(&tools, &input, vid_idx, 0.30)
+                                detect_scenes_cancellable(&tools, &input, vid_idx, 0.30, cancel_rx)
                                     .await
                                     .map_err(|e| e.to_string())
                             },
@@ -2349,80 +3248,108 @@ impl AppState {
                             return Task::none();
                         };
                         let Some(vid) = sess.info.primary_video_track() else {
-                            self.status_message =
-                                Some("Black-frame detection requires a video stream.".into());
+                            self.set_status("Black-frame detection requires a video stream.");
                             return Task::none();
                         };
                         self.detect_job_id = self.detect_job_id.saturating_add(1);
                         let job_id = self.detect_job_id;
+                        if let Some(tx) = self.detect_cancel_tx.take() {
+                            let _ = tx.send(true);
+                        }
+                        let (cancel_tx, cancel_rx) = watch::channel(false);
+                        self.detect_cancel_tx = Some(cancel_tx);
                         self.detect_busy = true;
                         let input = sess.info.path.clone();
                         let vid_idx = vid.index;
-                        self.status_message = Some("Scanning video for black frames…".into());
+                        self.set_status("Scanning video for black frames…");
                         return Task::perform(
                             async move {
-                                detect_black_frames(&tools, &input, vid_idx, 0.40, 0.10)
-                                    .await
-                                    .map_err(|e| e.to_string())
+                                detect_black_frames_cancellable(
+                                    &tools, &input, vid_idx, 0.40, 0.10, cancel_rx,
+                                )
+                                .await
+                                .map_err(|e| e.to_string())
                             },
                             move |res| Message::BlackDetectFinished(job_id, res),
                         );
                     }
                     SegmentAction::SplitByDurationSecs(secs) => {
+                        let mut status_out = None;
                         if let Some(ref mut sess) = self.session {
                             let chunk =
                                 TimestampUs::from_millis((secs as i64).saturating_mul(1_000));
                             match sess.cut_list.split_by_fixed_duration(chunk) {
                                 Ok(n) => {
-                                    self.renaming_segment = None;
-                                    sess.invalidate_timeline_cache();
-                                    self.write_autosave();
-                                    self.status_message = Some(format!(
+                                    sess.record_undo(UndoDomain::CutList);
+                                    sess.refresh_cut_cache(cut_mode);
+                                    mutated = true;
+                                    status_out = Some(format!(
                                         "Split timeline into {n} chunk(s) of {secs}s (Ctrl+Z to undo)"
                                     ));
                                 }
                                 Err(e) => {
-                                    self.status_message = Some(e.to_string());
+                                    status_out = Some(e.to_string());
                                 }
                             }
                         }
+                        if mutated {
+                            self.clear_inline_editors();
+                        }
+                        if let Some(m) = status_out {
+                            self.set_status(m);
+                        }
                     }
                     SegmentAction::SplitIntoNParts(count) => {
+                        let mut status_out = None;
                         if let Some(ref mut sess) = self.session {
                             match sess.cut_list.split_into_n_parts(count) {
                                 Ok(n) => {
-                                    self.renaming_segment = None;
-                                    sess.invalidate_timeline_cache();
-                                    self.write_autosave();
-                                    self.status_message = Some(format!(
+                                    sess.record_undo(UndoDomain::CutList);
+                                    sess.refresh_cut_cache(cut_mode);
+                                    mutated = true;
+                                    status_out = Some(format!(
                                         "Split timeline into {n} equal part(s) (Ctrl+Z to undo)"
                                     ));
                                 }
                                 Err(e) => {
-                                    self.status_message = Some(e.to_string());
+                                    status_out = Some(e.to_string());
                                 }
                             }
                         }
+                        if mutated {
+                            self.clear_inline_editors();
+                        }
+                        if let Some(m) = status_out {
+                            self.set_status(m);
+                        }
                     }
                     SegmentAction::SplitByMaxSizeMb(max_mb) => {
+                        let mut status_out = None;
                         if let Some(ref mut sess) = self.session {
                             let bytes = sess.info.file_size_bytes;
                             match sess.cut_list.split_by_max_size_mb(bytes, max_mb) {
                                 Ok(n) => {
-                                    self.renaming_segment = None;
-                                    sess.invalidate_timeline_cache();
-                                    self.write_autosave();
-                                    self.status_message = Some(format!(
+                                    sess.record_undo(UndoDomain::CutList);
+                                    sess.refresh_cut_cache(cut_mode);
+                                    mutated = true;
+                                    status_out = Some(format!(
                                         "Split timeline into {n} part(s) targeting <{max_mb} MB each (Ctrl+Z to undo)"
                                     ));
                                 }
                                 Err(e) => {
-                                    self.status_message = Some(e.to_string());
+                                    status_out = Some(e.to_string());
                                 }
                             }
                         }
+                        if mutated {
+                            self.clear_inline_editors();
+                        }
+                        if let Some(m) = status_out {
+                            self.set_status(m);
+                        }
                     }
                     SegmentAction::Select(id) => {
+                        self.clear_inline_editors();
                         let is_double_tap =
                             self.last_segment_click.is_some_and(|(prev_id, prev_at)| {
                                 prev_id == id && prev_at.elapsed() <= DOUBLE_CLICK_WINDOW
@@ -2454,41 +3381,60 @@ impl AppState {
                         if let Some(ref mut sess) = self.session
                             && sess.cut_list.toggle_segment(id).is_ok()
                         {
-                            sess.invalidate_timeline_cache();
+                            sess.record_undo(UndoDomain::CutList);
+                            sess.refresh_cut_cache(cut_mode);
+                            mutated = true;
                         }
                     }
                     SegmentAction::Delete(id) => {
+                        let mut err_msg = None;
                         if let Some(ref mut sess) = self.session {
                             match sess.cut_list.delete_segment(id) {
                                 Ok(()) => {
-                                    sess.invalidate_timeline_cache();
-                                    self.last_segment_click = None;
-                                    if self
-                                        .renaming_segment
-                                        .as_ref()
-                                        .is_some_and(|(rid, _)| *rid == id)
-                                    {
-                                        self.renaming_segment = None;
-                                    }
+                                    sess.record_undo(UndoDomain::CutList);
+                                    sess.refresh_cut_cache(cut_mode);
+                                    mutated = true;
                                 }
-                                Err(e) => self.status_message = Some(e.to_string()),
+                                Err(e) => err_msg = Some(e.to_string()),
                             }
+                        }
+                        if mutated {
+                            self.last_segment_click = None;
+                            if self
+                                .renaming_segment
+                                .as_ref()
+                                .is_some_and(|(rid, _)| *rid == id)
+                            {
+                                self.renaming_segment = None;
+                            }
+                        }
+                        if let Some(m) = err_msg {
+                            self.set_status(m);
                         }
                     }
                     SegmentAction::SplitAtPlayhead => {
+                        let mut err_msg = None;
                         if let Some(ref mut sess) = self.session {
                             match sess.cut_list.split_at(sess.playhead) {
-                                Ok(_) => sess.invalidate_timeline_cache(),
-                                Err(e) => self.status_message = Some(e.to_string()),
+                                Ok(_) => {
+                                    sess.record_undo(UndoDomain::CutList);
+                                    sess.refresh_cut_cache(cut_mode);
+                                    mutated = true;
+                                }
+                                Err(e) => err_msg = Some(e.to_string()),
                             }
+                        }
+                        if let Some(m) = err_msg {
+                            self.set_status(m);
                         }
                     }
                     SegmentAction::AddAtPlayhead => {
+                        let mut err_msg = None;
                         if let Some(ref mut sess) = self.session {
+                            let dur = sess.info.duration.max(TimestampUs::ZERO);
                             let default_len = TimestampUs::from_micros(5_000_000);
-                            let start = sess.playhead;
-                            let end =
-                                (start + default_len).clamp(TimestampUs::ZERO, sess.info.duration);
+                            let start = sess.playhead.clamp(TimestampUs::ZERO, dur);
+                            let end = (start + default_len).clamp(TimestampUs::ZERO, dur);
                             let (s, e) = if end > start {
                                 (start, end)
                             } else {
@@ -2496,46 +3442,79 @@ impl AppState {
                                     start
                                         .saturating_sub(default_len)
                                         .clamp(TimestampUs::ZERO, start),
-                                    sess.info.duration,
+                                    dur,
                                 )
                             };
                             match sess.cut_list.add_segment(s, e, "") {
-                                Ok(_) => sess.invalidate_timeline_cache(),
-                                Err(err) => self.status_message = Some(err.to_string()),
+                                Ok(_) => {
+                                    sess.record_undo(UndoDomain::CutList);
+                                    sess.refresh_cut_cache(cut_mode);
+                                    mutated = true;
+                                }
+                                Err(err) => err_msg = Some(err.to_string()),
                             }
+                        }
+                        if let Some(m) = err_msg {
+                            self.set_status(m);
                         }
                     }
                     SegmentAction::InvertAll => {
                         if let Some(ref mut sess) = self.session {
                             sess.cut_list.invert_enabled();
-                            sess.invalidate_timeline_cache();
+                            sess.record_undo(UndoDomain::CutList);
+                            sess.refresh_cut_cache(cut_mode);
+                            mutated = true;
                         }
                     }
                     SegmentAction::LoadChapters => {
+                        let mut status_out = None;
                         if let Some(ref mut sess) = self.session {
                             let count = sess.chapters.len();
                             match sess.cut_list.load_from_chapters(&sess.chapters) {
                                 Ok(()) => {
-                                    sess.invalidate_timeline_cache();
-                                    self.renaming_segment = None;
-                                    self.last_segment_click = None;
-                                    self.status_message =
+                                    sess.record_undo(UndoDomain::CutList);
+                                    sess.refresh_cut_cache(cut_mode);
+                                    mutated = true;
+                                    status_out =
                                         Some(format!("Loaded {count} chapter(s) as segments"));
                                 }
-                                Err(e) => self.status_message = Some(e.to_string()),
+                                Err(e) => status_out = Some(e.to_string()),
                             }
+                        }
+                        if mutated {
+                            self.clear_inline_editors();
+                            self.last_segment_click = None;
+                        }
+                        if let Some(m) = status_out {
+                            self.set_status(m);
                         }
                     }
                     SegmentAction::ResetAll => {
                         if let Some(ref mut sess) = self.session {
-                            sess.cut_list.reset();
-                            sess.invalidate_timeline_cache();
-                            self.renaming_segment = None;
+                            let segs = sess.cut_list.segments();
+                            let dur = sess.cut_list.duration();
+                            let already_default = segs.len() == 1
+                                && segs[0].start == TimestampUs::ZERO
+                                && segs[0].end == dur
+                                && segs[0].enabled
+                                && segs[0].label == "Segment 1";
+                            if !already_default {
+                                sess.cut_list.reset();
+                                sess.record_undo(UndoDomain::CutList);
+                                sess.refresh_cut_cache(cut_mode);
+                                mutated = true;
+                            }
+                        }
+                        if mutated {
+                            self.clear_inline_editors();
                             self.last_segment_click = None;
                         }
                     }
                 }
-                self.write_autosave();
+                if mutated {
+                    self.refresh_ffmpeg_cmd_preview_if_open();
+                    return self.schedule_autosave();
+                }
                 Task::none()
             }
 
@@ -2544,6 +3523,10 @@ impl AppState {
                     return Task::none();
                 }
                 self.detect_busy = false;
+                self.detect_cancel_tx = None;
+                let mut mutated = false;
+                let mut status_out = None;
+                let cut_mode = self.cut_mode;
                 match res {
                     Ok(cuts) => {
                         if let Some(ref mut sess) = self.session {
@@ -2553,8 +3536,7 @@ impl AppState {
                                 TimestampUs::from_millis(500),
                             );
                             if ranges.len() <= 1 {
-                                self.status_message =
-                                    Some("No distinct scene changes detected.".into());
+                                status_out = Some("No distinct scene changes detected.".into());
                             } else {
                                 let labeled: Vec<_> = ranges
                                     .into_iter()
@@ -2563,20 +3545,29 @@ impl AppState {
                                     .collect();
                                 match sess.cut_list.replace_with_ranges(&labeled) {
                                     Ok(()) => {
-                                        sess.invalidate_timeline_cache();
-                                        self.renaming_segment = None;
-                                        self.last_segment_click = None;
-                                        self.status_message = Some(format!(
+                                        sess.record_undo(UndoDomain::CutList);
+                                        sess.refresh_cut_cache(cut_mode);
+                                        mutated = true;
+                                        status_out = Some(format!(
                                             "Detected {} scene(s) (Ctrl+Z to undo)",
                                             labeled.len()
                                         ));
                                     }
-                                    Err(e) => self.status_message = Some(e.to_string()),
+                                    Err(e) => status_out = Some(e.to_string()),
                                 }
                             }
                         }
                     }
-                    Err(e) => self.status_message = Some(format!("Scene detection failed: {e}")),
+                    Err(e) => status_out = Some(format!("Scene detection failed: {e}")),
+                }
+                if let Some(m) = status_out {
+                    self.set_status(m);
+                }
+                if mutated {
+                    self.clear_inline_editors();
+                    self.last_segment_click = None;
+                    self.refresh_ffmpeg_cmd_preview_if_open();
+                    return self.schedule_autosave();
                 }
                 Task::none()
             }
@@ -2586,12 +3577,15 @@ impl AppState {
                     return Task::none();
                 }
                 self.detect_busy = false;
+                self.detect_cancel_tx = None;
+                let mut mutated = false;
+                let mut status_out = None;
+                let cut_mode = self.cut_mode;
                 match res {
                     Ok(blacks) => {
                         if let Some(ref mut sess) = self.session {
                             if blacks.is_empty() {
-                                self.status_message =
-                                    Some("No black-frame gaps (>=0.4s) detected.".into());
+                                status_out = Some("No black-frame gaps (>=0.4s) detected.".into());
                             } else {
                                 let keeps = non_silent_ranges(
                                     &blacks,
@@ -2599,7 +3593,7 @@ impl AppState {
                                     TimestampUs::ZERO,
                                 );
                                 if keeps.is_empty() {
-                                    self.status_message = Some(
+                                    status_out = Some(
                                         "Entire video appears black — kept existing clips.".into(),
                                     );
                                 } else {
@@ -2610,89 +3604,196 @@ impl AppState {
                                         .collect();
                                     match sess.cut_list.replace_with_ranges(&labeled) {
                                         Ok(()) => {
-                                            sess.invalidate_timeline_cache();
-                                            self.renaming_segment = None;
-                                            self.last_segment_click = None;
-                                            self.status_message = Some(format!(
+                                            sess.record_undo(UndoDomain::CutList);
+                                            sess.refresh_cut_cache(cut_mode);
+                                            mutated = true;
+                                            status_out = Some(format!(
                                                 "Trimmed {} black gap(s) -> {} clip(s) (Ctrl+Z to undo)",
                                                 blacks.len(),
                                                 labeled.len()
                                             ));
                                         }
-                                        Err(e) => self.status_message = Some(e.to_string()),
+                                        Err(e) => status_out = Some(e.to_string()),
                                     }
                                 }
                             }
                         }
                     }
                     Err(e) => {
-                        self.status_message = Some(format!("Black-frame detection failed: {e}"))
+                        status_out = Some(format!("Black-frame detection failed: {e}"));
                     }
+                }
+                if let Some(m) = status_out {
+                    self.set_status(m);
+                }
+                if mutated {
+                    self.clear_inline_editors();
+                    self.last_segment_click = None;
+                    self.refresh_ffmpeg_cmd_preview_if_open();
+                    return self.schedule_autosave();
                 }
                 Task::none()
             }
 
             Message::Subtitle(action) => self.handle_subtitle_action(action),
 
-            Message::SubtitleFilePicked(_, None) => Task::none(),
+            Message::SubtitleFilePicked(_, None) => {
+                self.file_dialog_open = false;
+                Task::none()
+            }
 
             Message::TranslationFilePicked(sid, Some(path)) => {
+                self.file_dialog_open = false;
                 if sid != self.session_id {
                     return Task::none();
                 }
-                if let Some(ref mut sess) = self.session
-                    && let Some(ref mut sub) = sess.subtitles
+                if self
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.subtitles.as_ref())
+                    .is_none()
                 {
-                    match std::fs::read_to_string(&path) {
-                        Ok(raw) => match SubtitleTrack::parse_auto(&raw, Some(&path)) {
-                            Ok(other) => {
-                                let matched = sub.import_translations_from(&other);
-                                self.bilingual_mode = true;
-                                self.status_message = Some(format!(
-                                    "Imported {matched} bilingual translation(s) from {}",
-                                    path.file_name().and_then(|s| s.to_str()).unwrap_or("file")
-                                ));
-                                self.write_autosave();
+                    return Task::none();
+                }
+                if cfg!(test) {
+                    let res = std::fs::read_to_string(&path)
+                        .map_err(|e| format!("Failed to read translation file: {e}"))
+                        .and_then(|raw| {
+                            SubtitleTrack::parse_auto(&raw, Some(&path))
+                                .map_err(|e| format!("Failed to parse translation file: {e}"))
+                        });
+                    return self.update(Message::TranslationFileLoaded(sid, path, res));
+                }
+                Task::perform(
+                    async move {
+                        let res = tokio::fs::read_to_string(&path)
+                            .await
+                            .map_err(|e| format!("Failed to read translation file: {e}"))
+                            .and_then(|raw| {
+                                SubtitleTrack::parse_auto(&raw, Some(&path))
+                                    .map_err(|e| format!("Failed to parse translation file: {e}"))
+                            });
+                        (path, res)
+                    },
+                    move |(p, res)| Message::TranslationFileLoaded(sid, p, res),
+                )
+            }
+
+            Message::TranslationFileLoaded(sid, path, res) => {
+                if sid != self.session_id {
+                    return Task::none();
+                }
+                match res {
+                    Ok(other) => {
+                        let mut matched = 0usize;
+                        let search_open = self.subtitle_search_open;
+                        let search_query = self.subtitle_search_query.clone();
+                        let caption_style = self.caption_style;
+                        if let Some(ref mut sess) = self.session
+                            && let Some(ref mut sub) = sess.subtitles
+                        {
+                            matched = sub.import_translations_from(&other);
+                            if matched > 0 {
+                                sess.record_undo(UndoDomain::Subtitles);
                             }
-                            Err(e) => {
-                                self.status_message =
-                                    Some(format!("Failed to parse translation file: {e}"));
-                            }
-                        },
-                        Err(e) => {
-                            self.status_message =
-                                Some(format!("Failed to read translation file: {e}"));
+                            sess.refresh_subtitle_metadata(search_open, &search_query);
+                            sess.refresh_live_captions(caption_style);
                         }
+                        self.bilingual_mode = true;
+                        self.set_status(format!(
+                            "Imported {matched} bilingual translation(s) from {}",
+                            path.file_name().and_then(|s| s.to_str()).unwrap_or("file")
+                        ));
+                        self.schedule_autosave()
+                    }
+                    Err(e) => {
+                        self.set_status(e);
+                        Task::none()
                     }
                 }
+            }
+
+            Message::TranslationFilePicked(_, None) => {
+                self.file_dialog_open = false;
                 Task::none()
             }
 
-            Message::TranslationFilePicked(_, None) => Task::none(),
-
             Message::SubtitleFilePicked(sid, Some(path)) => {
+                self.file_dialog_open = false;
                 if sid == self.session_id {
-                    self.load_subtitle_file(path);
+                    return self.load_subtitle_file(path);
                 }
                 Task::none()
             }
 
-            Message::SubtitleExportPicked(_, None, _) => Task::none(),
+            Message::SubtitleFileLoaded(sid, path, res) => {
+                if sid != self.session_id {
+                    return Task::none();
+                }
+                match res {
+                    Ok(track) => {
+                        let count = track.len();
+                        let fmt = track.format.extension().to_ascii_uppercase();
+                        let fname = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("subtitles");
+                        let msg = format!("Loaded {count} {fmt} cue(s) from {fname}");
+                        self.apply_loaded_subtitles(track, msg)
+                    }
+                    Err(e) => {
+                        self.set_status(e);
+                        Task::none()
+                    }
+                }
+            }
+
+            Message::SubtitleExportPicked(_, None, _) => {
+                self.file_dialog_open = false;
+                Task::none()
+            }
 
             Message::SubtitleExportPicked(sid, Some(dest), fmt) => {
+                self.file_dialog_open = false;
                 if sid == self.session_id
                     && let Some(ref sess) = self.session
                     && let Some(ref sub) = sess.subtitles
                 {
                     let body = sub.serialize(fmt);
-                    match std::fs::write(&dest, body.as_bytes()) {
-                        Ok(()) => {
-                            self.status_message =
-                                Some(format!("Exported subtitles: {}", dest.display()));
+                    if cfg!(test) {
+                        match std::fs::write(&dest, body.as_bytes()) {
+                            Ok(()) => {
+                                self.set_status(format!("Exported subtitles: {}", dest.display()));
+                            }
+                            Err(e) => {
+                                self.set_status(format!("Failed to export subtitles: {e}"));
+                            }
                         }
-                        Err(e) => {
-                            self.status_message = Some(format!("Failed to export subtitles: {e}"));
-                        }
+                        return Task::none();
+                    }
+                    return Task::perform(
+                        async move {
+                            tokio::fs::write(&dest, body.as_bytes())
+                                .await
+                                .map(|()| dest)
+                                .map_err(|e| e.to_string())
+                        },
+                        move |res| Message::SubtitleExported(sid, res),
+                    );
+                }
+                Task::none()
+            }
+
+            Message::SubtitleExported(sid, res) => {
+                if sid != self.session_id {
+                    return Task::none();
+                }
+                match res {
+                    Ok(dest) => {
+                        self.set_status(format!("Exported subtitles: {}", dest.display()));
+                    }
+                    Err(e) => {
+                        self.set_status(format!("Failed to export subtitles: {e}"));
                     }
                 }
                 Task::none()
@@ -2702,37 +3803,46 @@ impl AppState {
                 if job_id != self.extract_sub_job_id {
                     return Task::none();
                 }
+                self.extract_sub_cancel_tx = None;
                 match res {
                     Ok(track) => {
                         let count = track.len();
-                        if let Some(ref mut sess) = self.session {
-                            sess.subtitles = Some(track);
-                            sess.refresh_subtitle_issues();
-                            if self.subtitle_export == SubtitleExportMode::None {
-                                self.subtitle_export = SubtitleExportMode::SoftMux;
-                            }
-                            self.sidebar_tab = SidebarTab::Subtitles;
-                            self.whisper_expanded = false;
-                            self.renaming_segment = None;
-                            self.editing_cue = None;
-                        }
-                        self.status_message =
-                            Some(format!("Extracted {count} embedded subtitle cue(s)"));
+                        let msg = format!("Extracted {count} embedded subtitle cue(s)");
+                        self.apply_loaded_subtitles(track, msg)
                     }
                     Err(err) => {
-                        self.status_message =
-                            Some(format!("Embedded subtitle extraction failed: {err}"));
+                        self.set_status(format!("Embedded subtitle extraction failed: {err}"));
+                        Task::none()
                     }
                 }
+            }
+
+            Message::WhisperModelPicked(None) => {
+                self.file_dialog_open = false;
                 Task::none()
             }
 
-            Message::WhisperModelPicked(None) => Task::none(),
-
             Message::WhisperModelPicked(Some(path)) => {
+                self.file_dialog_open = false;
                 self.whisper_model_path = Some(path.clone());
-                self.model_download_phase = ModelDownloadPhase::Idle;
-                self.status_message = Some(format!(
+                if matches!(
+                    self.model_download_kind,
+                    Some(WhisperDownloadKind::Model(_))
+                ) {
+                    self.model_download_job_id = self.model_download_job_id.saturating_add(1);
+                    if let Some(tx) = self.model_download_cancel_tx.take() {
+                        let _ = tx.send(true);
+                    }
+                    self.model_download_progress_rx = None;
+                    self.model_download_kind = None;
+                    self.model_download_phase = ModelDownloadPhase::Idle;
+                } else if !matches!(
+                    self.model_download_phase,
+                    ModelDownloadPhase::Downloading(_)
+                ) {
+                    self.model_download_phase = ModelDownloadPhase::Idle;
+                }
+                self.set_status(format!(
                     "Selected Whisper model: {}",
                     path.file_name()
                         .and_then(|n| n.to_str())
@@ -2741,17 +3851,23 @@ impl AppState {
                 Task::none()
             }
 
-            Message::WhisperModelDownloadFinished(job_id, res) => {
+            Message::WhisperModelDownloadFinished(job_id, preset, res) => {
                 if job_id != self.model_download_job_id {
                     return Task::none();
                 }
                 self.model_download_cancel_tx = None;
                 self.model_download_progress_rx = None;
+                self.model_download_kind = None;
                 match res {
                     Ok(path) => {
                         self.model_download_phase = ModelDownloadPhase::Idle;
-                        self.whisper_model_path = Some(path.clone());
-                        self.status_message = Some(format!(
+                        self.local_whisper_models
+                            .retain(|(p, _)| *p != Some(preset));
+                        self.local_whisper_models.push((Some(preset), path.clone()));
+                        if preset == self.whisper_preset {
+                            self.whisper_model_path = Some(path.clone());
+                        }
+                        self.set_status(format!(
                             "Downloaded & verified Whisper model: {}",
                             path.file_name()
                                 .and_then(|n| n.to_str())
@@ -2761,11 +3877,11 @@ impl AppState {
                     Err(err) => {
                         if err.contains("cancelled") {
                             self.model_download_phase = ModelDownloadPhase::Idle;
-                            self.status_message = Some("Whisper model download cancelled".into());
+                            self.set_status("Whisper model download cancelled");
                         } else {
                             self.model_download_phase = ModelDownloadPhase::Error(err.clone());
-                            self.status_message =
-                                Some(format!("Whisper model download failed: {err}"));
+                            self.whisper_expanded = true;
+                            self.set_status(format!("Whisper model download failed: {err}"));
                         }
                     }
                 }
@@ -2778,21 +3894,24 @@ impl AppState {
                 }
                 self.model_download_cancel_tx = None;
                 self.model_download_progress_rx = None;
+                self.model_download_kind = None;
                 match res {
                     Ok(path) => {
                         self.model_download_phase = ModelDownloadPhase::Idle;
                         self.whisper_cli_available = true;
-                        self.status_message =
-                            Some(format!("Installed whisper-cli engine: {}", path.display()));
+                        self.set_status(format!(
+                            "Installed whisper-cli engine: {}",
+                            path.display()
+                        ));
                     }
                     Err(err) => {
                         if err.contains("cancelled") {
                             self.model_download_phase = ModelDownloadPhase::Idle;
-                            self.status_message = Some("whisper-cli install cancelled".into());
+                            self.set_status("whisper-cli install cancelled");
                         } else {
                             self.model_download_phase = ModelDownloadPhase::Error(err.clone());
-                            self.status_message =
-                                Some(format!("whisper-cli install failed: {err}"));
+                            self.whisper_expanded = true;
+                            self.set_status(format!("whisper-cli install failed: {err}"));
                         }
                     }
                 }
@@ -2809,47 +3928,33 @@ impl AppState {
                     Ok(track) => {
                         let count = track.len();
                         self.transcribe_phase = TranscribePhase::Idle;
-                        if let Some(ref mut sess) = self.session {
-                            sess.subtitles = Some(track);
-                            sess.refresh_subtitle_issues();
-                            if self.subtitle_export == SubtitleExportMode::None {
-                                self.subtitle_export = SubtitleExportMode::SoftMux;
-                            }
-                            self.sidebar_tab = SidebarTab::Subtitles;
-                            self.whisper_expanded = false;
-                            self.renaming_segment = None;
-                            self.editing_cue = None;
-                        }
-                        self.status_message =
-                            Some(format!("Whisper generated {count} subtitle cue(s)"));
-                        self.write_autosave();
+                        let msg = format!("Whisper generated {count} subtitle cue(s)");
+                        self.apply_loaded_subtitles(track, msg)
                     }
                     Err(err) => {
                         self.transcribe_phase = TranscribePhase::Error(err.clone());
-                        self.status_message = Some(format!("Transcription failed: {err}"));
+                        self.whisper_expanded = true;
+                        self.set_status(format!("Transcription failed: {err}"));
+                        Task::none()
                     }
                 }
-                Task::none()
             }
 
             Message::OpenExportModal => {
+                if self.has_blocking_modal_job_except_export() {
+                    return Task::none();
+                }
                 self.open_menu = None;
                 self.shortcuts_open = false;
+                self.join_open = false;
+                self.batch_open = false;
                 if self.session.is_some() {
-                    if let Some(ref mut sess) = self.session {
-                        if sess.playing {
-                            sess.playhead = sess.audio.pause();
-                            if let Some(ref dec) = sess.decoder {
-                                dec.pause();
-                            }
-                            sess.playing = false;
-                        }
-                        // Ensure audio-only selection doesn't enter modal with Burn-In selected.
-                        if !sess.has_selected_video()
-                            && self.subtitle_export == SubtitleExportMode::BurnIn
-                        {
-                            self.subtitle_export = SubtitleExportMode::Sidecar(SubtitleFormat::Srt);
-                        }
+                    self.pause_playback();
+                    if let Some(ref sess) = self.session
+                        && !sess.has_selected_video()
+                        && self.subtitle_export == SubtitleExportMode::BurnIn
+                    {
+                        self.subtitle_export = SubtitleExportMode::Sidecar(SubtitleFormat::Srt);
                     }
                     self.export_open = true;
                     if !matches!(
@@ -2858,6 +3963,7 @@ impl AppState {
                     ) {
                         self.export_phase = ExportPhase::Ready;
                     }
+                    self.refresh_ffmpeg_cmd_preview_if_open();
                 }
                 Task::none()
             }
@@ -2865,6 +3971,7 @@ impl AppState {
             Message::ExportModal(action) => match action {
                 ExportModalAction::SetMode(m) => {
                     self.export_mode = m;
+                    self.refresh_ffmpeg_cmd_preview_if_open();
                     Task::none()
                 }
                 ExportModalAction::SetPreset(preset) => {
@@ -2874,100 +3981,126 @@ impl AppState {
                     } else if !export_modal::CONTAINERS.contains(&self.export_container.as_str()) {
                         self.export_container = "mp4".to_string();
                     }
+                    self.refresh_ffmpeg_cmd_preview_if_open();
                     Task::none()
                 }
                 ExportModalAction::SetContainer(ext) => {
                     self.export_container = ext;
-                    self.persist_prefs();
-                    Task::none()
+                    self.refresh_ffmpeg_cmd_preview_if_open();
+                    self.schedule_prefs_save()
                 }
                 ExportModalAction::SetFilenameTemplate(tpl) => {
                     self.filename_template = tpl;
-                    self.persist_prefs();
-                    Task::none()
+                    self.refresh_ffmpeg_cmd_preview_if_open();
+                    self.schedule_prefs_save()
                 }
                 ExportModalAction::SetSubtitleExport(sub_mode) => {
                     self.subtitle_export = sub_mode;
+                    self.refresh_ffmpeg_cmd_preview_if_open();
                     Task::none()
                 }
                 ExportModalAction::SetCaptionStyle(style) => {
                     self.caption_style = style;
-                    self.persist_prefs();
-                    Task::none()
+                    if let Some(ref mut sess) = self.session {
+                        sess.refresh_live_captions(style);
+                    }
+                    self.refresh_ffmpeg_cmd_preview_if_open();
+                    self.schedule_prefs_save()
                 }
                 ExportModalAction::SetRotation(rot) => {
                     self.export_metadata.rotation = rot;
-                    Task::none()
+                    self.refresh_ffmpeg_cmd_preview_if_open();
+                    self.schedule_autosave()
                 }
                 ExportModalAction::SetMetadataTitle(title) => {
                     self.export_metadata.title = title;
-                    Task::none()
+                    self.refresh_ffmpeg_cmd_preview_if_open();
+                    self.schedule_autosave()
                 }
                 ExportModalAction::ToggleWriteChapters(enabled) => {
                     self.export_write_chapters = enabled;
+                    self.refresh_ffmpeg_cmd_preview_if_open();
                     Task::none()
                 }
                 ExportModalAction::ToggleMixAudioTracks(enabled) => {
                     self.audio_options.mix_audio_tracks = enabled;
+                    self.refresh_ffmpeg_cmd_preview_if_open();
                     Task::none()
                 }
                 ExportModalAction::ToggleVoiceDenoise(enabled) => {
                     self.audio_options.voice_denoise = enabled;
+                    self.refresh_ffmpeg_cmd_preview_if_open();
                     Task::none()
                 }
                 ExportModalAction::ToggleNormalizeLufs(enabled) => {
                     self.audio_options.normalize_lufs = enabled;
+                    self.refresh_ffmpeg_cmd_preview_if_open();
                     Task::none()
                 }
                 ExportModalAction::ToggleHwEncode(enabled) => {
                     self.hw_encode = enabled;
-                    self.persist_prefs();
-                    Task::none()
+                    self.refresh_ffmpeg_cmd_preview_if_open();
+                    self.schedule_prefs_save()
                 }
                 ExportModalAction::SetTranscodeCodec(codec) => {
                     self.transcode_options.codec = codec;
                     if self.export_preset == ExportPreset::CustomTranscode {
                         self.export_container = codec.preferred_container().to_string();
                     }
+                    self.refresh_ffmpeg_cmd_preview_if_open();
                     Task::none()
                 }
                 ExportModalAction::AdjustTranscodeCrf(delta) => {
                     let next = (self.transcode_options.crf as i32 + delta).clamp(14, 36) as u32;
                     self.transcode_options.crf = next;
+                    self.refresh_ffmpeg_cmd_preview_if_open();
                     Task::none()
                 }
                 ExportModalAction::AdjustTranscodeBitrateMbps(delta) => {
                     let next = (self.transcode_options.target_bitrate_mbps as i32 + delta)
                         .clamp(0, 60) as u32;
                     self.transcode_options.target_bitrate_mbps = next;
+                    self.refresh_ffmpeg_cmd_preview_if_open();
                     Task::none()
                 }
                 ExportModalAction::SetResolutionScale(res) => {
                     self.transcode_options.resolution = res;
+                    self.refresh_ffmpeg_cmd_preview_if_open();
                     Task::none()
                 }
                 ExportModalAction::ToggleHdrToSdr(enabled) => {
                     self.transcode_options.hdr_to_sdr = enabled;
+                    self.refresh_ffmpeg_cmd_preview_if_open();
                     Task::none()
                 }
                 ExportModalAction::SetFadeDurationMs(ms) => {
                     self.transcode_options.fade_in_ms = ms;
                     self.transcode_options.fade_out_ms = ms;
+                    self.refresh_ffmpeg_cmd_preview_if_open();
                     Task::none()
                 }
                 ExportModalAction::SetSpeedFactor(rate) => {
-                    self.export_speed_factor = rate.clamp(0.25, 8.0);
+                    if rate.is_finite() {
+                        self.export_speed_factor = rate.clamp(0.25, 8.0);
+                        self.refresh_ffmpeg_cmd_preview_if_open();
+                    }
                     Task::none()
                 }
                 ExportModalAction::ToggleReverse(enabled) => {
                     self.export_reverse = enabled;
+                    self.refresh_ffmpeg_cmd_preview_if_open();
                     Task::none()
                 }
                 ExportModalAction::ToggleEmbedCoverFrame(enabled) => {
                     self.export_embed_cover = enabled;
+                    self.refresh_ffmpeg_cmd_preview_if_open();
                     Task::none()
                 }
                 ExportModalAction::PickWatermarkImage => {
+                    if self.file_dialog_open {
+                        return Task::none();
+                    }
+                    self.file_dialog_open = true;
                     let dir = self
                         .session
                         .as_ref()
@@ -2987,33 +4120,40 @@ impl AppState {
                 }
                 ExportModalAction::ClearWatermark => {
                     self.watermark = None;
-                    self.status_message = Some("Cleared watermark overlay".into());
+                    self.refresh_ffmpeg_cmd_preview_if_open();
+                    self.set_status("Cleared watermark overlay");
                     Task::none()
                 }
                 ExportModalAction::SetWatermarkCorner(corner) => {
                     if let Some(ref mut wm) = self.watermark {
                         wm.corner = corner;
+                        self.refresh_ffmpeg_cmd_preview_if_open();
                     }
                     Task::none()
                 }
                 ExportModalAction::AdjustWatermarkScale(delta) => {
                     if let Some(ref mut wm) = self.watermark {
                         wm.scale_pct = (wm.scale_pct as i16 + delta).clamp(6, 40) as u8;
+                        self.refresh_ffmpeg_cmd_preview_if_open();
                     }
                     Task::none()
                 }
                 ExportModalAction::AdjustWatermarkOpacity(delta) => {
-                    if let Some(ref mut wm) = self.watermark {
+                    if delta.is_finite()
+                        && let Some(ref mut wm) = self.watermark
+                    {
                         wm.opacity = (wm.opacity + delta).clamp(0.15, 1.0);
+                        self.refresh_ffmpeg_cmd_preview_if_open();
                     }
                     Task::none()
                 }
                 ExportModalAction::ToggleFfmpegCommandDrawer => {
                     self.ffmpeg_cmd_open = !self.ffmpeg_cmd_open;
+                    self.refresh_ffmpeg_cmd_preview_if_open();
                     Task::none()
                 }
                 ExportModalAction::CopyFfmpegCommand(cmd_text) => {
-                    self.status_message = Some("Copied FFmpeg command to clipboard".into());
+                    self.set_status("Copied FFmpeg command to clipboard");
                     iced::clipboard::write(cmd_text)
                 }
                 ExportModalAction::Close => {
@@ -3038,6 +4178,7 @@ impl AppState {
                 }
                 ExportModalAction::StartExport => {
                     if self.export_dialog_open
+                        || self.file_dialog_open
                         || matches!(
                             self.export_phase,
                             ExportPhase::Running(_) | ExportPhase::Cancelling
@@ -3054,6 +4195,23 @@ impl AppState {
                         .fixed_extension()
                         .unwrap_or(self.export_container.as_str())
                         .to_string();
+                    let (segments, smart_cut_plans) = match self.cut_mode {
+                        CutMode::KeyframeSnap(_) => (sess.cached_effective_segments.clone(), None),
+                        CutMode::SmartCut => (
+                            Vec::new(),
+                            Some(sess.cut_list.smart_cut_plans(&sess.info.keyframes)),
+                        ),
+                    };
+                    let subtitles = sess
+                        .subtitles
+                        .as_ref()
+                        .filter(|t| !t.is_empty())
+                        .map(SubtitleTrack::clone_without_history);
+                    let chapters = if self.export_write_chapters {
+                        sess.chapters.clone()
+                    } else {
+                        Vec::new()
+                    };
                     let snapshot = ExportSnapshot {
                         session_id: self.session_id,
                         cut_mode: self.cut_mode,
@@ -3073,10 +4231,14 @@ impl AppState {
                         reverse: self.export_reverse,
                         cover_frame_pts: self.export_embed_cover.then_some(sess.playhead),
                         metadata: self.export_metadata.clone(),
-                        write_chapters: self.export_write_chapters,
                         external_tracks: sess.external_tracks.clone(),
                         stream_overrides: sess.stream_overrides.clone(),
                         transcode: self.transcode_options.clone(),
+                        segments,
+                        smart_cut_plans,
+                        selected_streams: sess.selected_streams.iter().copied().collect(),
+                        subtitles,
+                        chapters,
                     };
                     let stem = sess
                         .info
@@ -3105,18 +4267,23 @@ impl AppState {
             },
 
             Message::WatermarkImagePicked(Some(path)) => {
+                self.file_dialog_open = false;
                 let wm = WatermarkConfig::from_path(path);
-                self.status_message = Some(format!(
+                self.set_status(format!(
                     "Watermark attached: {} ({}%, {:.0}% opacity)",
                     wm.display_name(),
                     wm.scale_pct,
                     wm.opacity * 100.0
                 ));
                 self.watermark = Some(wm);
+                self.refresh_ffmpeg_cmd_preview_if_open();
                 Task::none()
             }
 
-            Message::WatermarkImagePicked(None) => Task::none(),
+            Message::WatermarkImagePicked(None) => {
+                self.file_dialog_open = false;
+                Task::none()
+            }
 
             Message::ExportDestinationPicked(_, None) => {
                 self.export_dialog_open = false;
@@ -3140,21 +4307,11 @@ impl AppState {
                 if dest.extension().is_none() {
                     dest.set_extension(&snapshot.export_container);
                 }
-                let (segments, smart_cut_plans, total_segs) = match snapshot.cut_mode {
-                    CutMode::KeyframeSnap(snap) => {
-                        let segs = sess
-                            .cut_list
-                            .effective_cut_ranges(&sess.info.keyframes, snap);
-                        let n = segs.len();
-                        (segs, None, n)
-                    }
-                    CutMode::SmartCut => {
-                        let plans = sess.cut_list.smart_cut_plans(&sess.info.keyframes);
-                        let n = plans.len();
-                        (Vec::new(), Some(plans), n)
-                    }
+                let total_segs = match snapshot.smart_cut_plans.as_ref() {
+                    Some(plans) => plans.len(),
+                    None => snapshot.segments.len(),
                 };
-                let selected_streams: Vec<usize> = sess.selected_streams.iter().copied().collect();
+                let has_subtitles = snapshot.subtitles.as_ref().is_some_and(|t| !t.is_empty());
 
                 self.export_job_id = self.export_job_id.saturating_add(1);
                 let job_id = self.export_job_id;
@@ -3174,16 +4331,15 @@ impl AppState {
                     },
                 });
 
-                let has_subtitles = sess.subtitles.as_ref().is_some_and(|t| !t.is_empty());
                 let req = ExportRequest {
                     input: sess.info.path.clone(),
                     output: dest,
-                    segments,
-                    smart_cut_plans,
+                    segments: snapshot.segments,
+                    smart_cut_plans: snapshot.smart_cut_plans,
                     smart_cut_hints: SmartCutCodecHints::from_media_info(&sess.info),
-                    selected_streams,
+                    selected_streams: snapshot.selected_streams,
                     mode: snapshot.export_mode,
-                    subtitles: has_subtitles.then(|| sess.subtitles.clone()).flatten(),
+                    subtitles: snapshot.subtitles,
                     subtitle_export: if has_subtitles {
                         snapshot.subtitle_export
                     } else {
@@ -3192,11 +4348,7 @@ impl AppState {
                     caption_style: snapshot.caption_style,
                     export_preset: snapshot.export_preset,
                     metadata: snapshot.metadata,
-                    chapters: if snapshot.write_chapters {
-                        sess.chapters.clone()
-                    } else {
-                        Vec::new()
-                    },
+                    chapters: snapshot.chapters,
                     filename_template: snapshot.filename_template,
                     shorts_crop_x: snapshot.shorts_crop_x,
                     video_effects: snapshot.video_effects,
@@ -3241,9 +4393,13 @@ impl AppState {
             }
 
             Message::OpenJoinModal => {
+                if self.has_blocking_modal_job_except_join() {
+                    return Task::none();
+                }
                 self.open_menu = None;
                 self.shortcuts_open = false;
                 self.export_open = false;
+                self.batch_open = false;
                 self.join_open = true;
                 if !matches!(
                     self.join_phase,
@@ -3255,43 +4411,55 @@ impl AppState {
             }
 
             Message::JoinModal(action) => match action {
-                JoinModalAction::AddFilesDialog => Task::perform(
-                    async {
-                        rfd::AsyncFileDialog::new()
-                            .set_title("Add Media Files to Batch Join Queue")
-                            .add_filter(
-                                "Media Files",
-                                &[
-                                    "mp4", "mkv", "mov", "webm", "ts", "m2ts", "avi", "m4v", "mp3",
-                                    "wav", "flac",
-                                ],
-                            )
-                            .pick_files()
-                            .await
-                            .map(|list| list.into_iter().map(|h| h.path().to_path_buf()).collect())
-                    },
-                    Message::JoinFilesPicked,
-                ),
+                JoinModalAction::AddFilesDialog => {
+                    if self.file_dialog_open {
+                        return Task::none();
+                    }
+                    self.file_dialog_open = true;
+                    Task::perform(
+                        async {
+                            rfd::AsyncFileDialog::new()
+                                .set_title("Add Media Files to Batch Join Queue")
+                                .add_filter(
+                                    "Media Files",
+                                    &[
+                                        "mp4", "mkv", "mov", "webm", "ts", "m2ts", "avi", "m4v",
+                                        "mp3", "wav", "flac",
+                                    ],
+                                )
+                                .pick_files()
+                                .await
+                                .map(|list| {
+                                    list.into_iter().map(|h| h.path().to_path_buf()).collect()
+                                })
+                        },
+                        Message::JoinFilesPicked,
+                    )
+                }
                 JoinModalAction::MoveUp(idx) => {
                     if idx > 0 && idx < self.join_items.len() {
                         self.join_items.swap(idx, idx - 1);
+                        self.join_compat = validate_join_compatibility(&self.join_items);
                     }
                     Task::none()
                 }
                 JoinModalAction::MoveDown(idx) => {
                     if idx + 1 < self.join_items.len() {
                         self.join_items.swap(idx, idx + 1);
+                        self.join_compat = validate_join_compatibility(&self.join_items);
                     }
                     Task::none()
                 }
                 JoinModalAction::Remove(idx) => {
                     if idx < self.join_items.len() {
                         self.join_items.remove(idx);
+                        self.join_compat = validate_join_compatibility(&self.join_items);
                     }
                     Task::none()
                 }
                 JoinModalAction::ClearAll => {
                     self.join_items.clear();
+                    self.join_compat = validate_join_compatibility(&self.join_items);
                     self.join_probe_seq = self.join_probe_seq.saturating_add(1);
                     self.join_probing_count = 0;
                     Task::none()
@@ -3325,7 +4493,9 @@ impl AppState {
                     Task::none()
                 }
                 JoinModalAction::StartJoin => {
-                    if self.join_items.len() < 2
+                    if self.file_dialog_open
+                        || self.join_probing_count > 0
+                        || self.join_items.len() < 2
                         || matches!(
                             self.join_phase,
                             ExportPhase::Running(_) | ExportPhase::Cancelling
@@ -3333,6 +4503,7 @@ impl AppState {
                     {
                         return Task::none();
                     }
+                    self.file_dialog_open = true;
                     self.join_job_id = self.join_job_id.saturating_add(1);
                     let job_id = self.join_job_id;
                     let ext = self.join_container.clone();
@@ -3357,26 +4528,49 @@ impl AppState {
                 }
             },
 
-            Message::JoinFilesPicked(None) => Task::none(),
+            Message::JoinFilesPicked(None) => {
+                self.file_dialog_open = false;
+                Task::none()
+            }
 
             Message::JoinFilesPicked(Some(paths)) => {
+                self.file_dialog_open = false;
+                if paths.is_empty() {
+                    return Task::none();
+                }
                 let Some(tools) = self.tools.clone() else {
-                    self.status_message = Some("FFmpeg/ffprobe not found.".into());
+                    self.set_status("FFmpeg/ffprobe not found.");
                     return Task::none();
                 };
                 let seq = self.join_probe_seq;
-                let mut tasks = Vec::new();
-                for path in paths {
-                    self.join_probing_count = self.join_probing_count.saturating_add(1);
-                    let t = tools.clone();
-                    tasks.push(Task::perform(
-                        async move { probe_media(&t, &path).await.map_err(|e| e.to_string()) },
-                        move |res| Message::JoinItemProbed(seq, res),
-                    ));
-                }
-                Task::batch(tasks)
+                self.join_probing_count = self.join_probing_count.saturating_add(paths.len());
+                Task::perform(
+                    async move {
+                        let sem = Arc::new(Semaphore::new(4));
+                        let mut set: JoinSet<(usize, Result<MediaInfo, String>)> = JoinSet::new();
+                        for (idx, path) in paths.into_iter().enumerate() {
+                            let sem_c = Arc::clone(&sem);
+                            let t = tools.clone();
+                            set.spawn(async move {
+                                let _permit = sem_c.acquire_owned().await;
+                                let res = probe_media(&t, &path).await.map_err(|e| e.to_string());
+                                (idx, res)
+                            });
+                        }
+                        let mut indexed = Vec::new();
+                        while let Some(joined) = set.join_next().await {
+                            if let Ok(pair) = joined {
+                                indexed.push(pair);
+                            }
+                        }
+                        indexed.sort_by_key(|(idx, _)| *idx);
+                        indexed.into_iter().map(|(_, res)| res).collect()
+                    },
+                    move |results| Message::JoinBatchProbed(seq, results),
+                )
             }
 
+            #[cfg(test)]
             Message::JoinItemProbed(seq, res) => {
                 if seq != self.join_probe_seq {
                     return Task::none();
@@ -3385,18 +4579,53 @@ impl AppState {
                 match res {
                     Ok(info) => {
                         self.join_items.push(JoinItem::from_media_info(&info));
+                        self.join_compat = validate_join_compatibility(&self.join_items);
                     }
                     Err(e) => {
-                        self.status_message = Some(format!("Failed to index file for join: {e}"));
+                        self.set_status(format!("Failed to index file for join: {e}"));
                     }
                 }
                 Task::none()
             }
 
-            Message::JoinDestinationPicked(_, None) => Task::none(),
+            Message::JoinBatchProbed(seq, results) => {
+                if seq != self.join_probe_seq {
+                    return Task::none();
+                }
+                self.join_probing_count = self.join_probing_count.saturating_sub(results.len());
+                let mut first_err: Option<String> = None;
+                let mut added = false;
+                for res in results {
+                    match res {
+                        Ok(info) => {
+                            self.join_items.push(JoinItem::from_media_info(&info));
+                            added = true;
+                        }
+                        Err(e) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                    }
+                }
+                if added {
+                    self.join_compat = validate_join_compatibility(&self.join_items);
+                }
+                if let Some(e) = first_err {
+                    self.set_status(format!("Failed to index file for join: {e}"));
+                }
+                Task::none()
+            }
+
+            Message::JoinDestinationPicked(_, None) => {
+                self.file_dialog_open = false;
+                Task::none()
+            }
 
             Message::JoinDestinationPicked(job_id, Some(mut dest)) => {
+                self.file_dialog_open = false;
                 if job_id != self.join_job_id
+                    || self.join_probing_count > 0
                     || self.join_items.len() < 2
                     || matches!(
                         self.join_phase,
@@ -3459,6 +4688,9 @@ impl AppState {
             }
 
             Message::OpenBatchModal => {
+                if self.has_blocking_modal_job_except_batch() {
+                    return Task::none();
+                }
                 self.open_menu = None;
                 self.shortcuts_open = false;
                 self.export_open = false;
@@ -3474,28 +4706,34 @@ impl AppState {
             }
 
             Message::BatchModal(action) => match action {
-                BatchModalAction::AddFilesDialog => Task::perform(
-                    async {
-                        rfd::AsyncFileDialog::new()
-                            .set_title("Add Media Files to Batch Queue")
-                            .add_filter(
-                                "Media Files",
-                                &[
-                                    "mp4", "mkv", "mov", "webm", "ts", "m2ts", "avi", "m4v", "flv",
-                                    "mp3", "wav", "flac",
-                                ],
-                            )
-                            .pick_files()
-                            .await
-                            .map(|handles| {
-                                handles
-                                    .into_iter()
-                                    .map(|h| h.path().to_path_buf())
-                                    .collect()
-                            })
-                    },
-                    Message::BatchFilesPicked,
-                ),
+                BatchModalAction::AddFilesDialog => {
+                    if self.file_dialog_open {
+                        return Task::none();
+                    }
+                    self.file_dialog_open = true;
+                    Task::perform(
+                        async {
+                            rfd::AsyncFileDialog::new()
+                                .set_title("Add Media Files to Batch Queue")
+                                .add_filter(
+                                    "Media Files",
+                                    &[
+                                        "mp4", "mkv", "mov", "webm", "ts", "m2ts", "avi", "m4v",
+                                        "flv", "mp3", "wav", "flac",
+                                    ],
+                                )
+                                .pick_files()
+                                .await
+                                .map(|handles| {
+                                    handles
+                                        .into_iter()
+                                        .map(|h| h.path().to_path_buf())
+                                        .collect()
+                                })
+                        },
+                        Message::BatchFilesPicked,
+                    )
+                }
                 BatchModalAction::RemoveFile(idx) => {
                     if idx < self.batch_files.len() {
                         self.batch_files.remove(idx);
@@ -3533,7 +4771,8 @@ impl AppState {
                     Task::none()
                 }
                 BatchModalAction::StartBatch => {
-                    if self.batch_files.is_empty()
+                    if self.file_dialog_open
+                        || self.batch_files.is_empty()
                         || matches!(
                             self.batch_phase,
                             BatchPhase::Running(_) | BatchPhase::Cancelling
@@ -3541,6 +4780,7 @@ impl AppState {
                     {
                         return Task::none();
                     }
+                    self.file_dialog_open = true;
                     self.batch_job_id = self.batch_job_id.saturating_add(1);
                     let job_id = self.batch_job_id;
                     let start_dir = self
@@ -3582,21 +4822,36 @@ impl AppState {
                 }
             },
 
-            Message::BatchFilesPicked(None) => Task::none(),
+            Message::BatchFilesPicked(None) => {
+                self.file_dialog_open = false;
+                Task::none()
+            }
 
             Message::BatchFilesPicked(Some(paths)) => {
+                self.file_dialog_open = false;
+                let mut seen: HashSet<PathBuf> = self.batch_files.iter().cloned().collect();
                 for p in paths {
-                    if !self.batch_files.contains(&p) {
+                    if seen.insert(p.clone()) {
                         self.batch_files.push(p);
                     }
                 }
                 Task::none()
             }
 
-            Message::BatchOutputDirPicked(_, None) => Task::none(),
+            Message::BatchOutputDirPicked(_, None) => {
+                self.file_dialog_open = false;
+                Task::none()
+            }
 
             Message::BatchOutputDirPicked(job_id, Some(out_dir)) => {
-                if job_id != self.batch_job_id {
+                self.file_dialog_open = false;
+                if job_id != self.batch_job_id
+                    || self.batch_files.is_empty()
+                    || matches!(
+                        self.batch_phase,
+                        BatchPhase::Running(_) | BatchPhase::Cancelling
+                    )
+                {
                     return Task::none();
                 }
                 let Some(tools) = self.tools.clone() else {
@@ -3738,6 +4993,7 @@ impl AppState {
                         self.update(Message::Segment(SegmentAction::LoadChapters))
                     }
                     MenuCommand::AddChapterAtPlayhead => {
+                        let mut msg = None;
                         if let Some(ref mut sess) = self.session {
                             let idx = sess.chapters.len() + 1;
                             let ph = sess.playhead;
@@ -3749,45 +5005,59 @@ impl AppState {
                                 format!("Chapter {idx}"),
                             );
                             sess.invalidate_timeline_cache();
-                            self.status_message = Some(format!(
+                            msg = Some(format!(
                                 "Added chapter marker at {} ({} total)",
                                 ph.format_hms_ms(),
                                 sess.chapters.len()
                             ));
                         }
+                        if let Some(m) = msg {
+                            self.set_status(m);
+                            self.refresh_ffmpeg_cmd_preview_if_open();
+                            return self.schedule_autosave();
+                        }
                         Task::none()
                     }
                     MenuCommand::ChaptersFromClips => {
-                        let snap = self.effective_snap_mode();
+                        let mut msg = None;
                         if let Some(ref mut sess) = self.session {
-                            let eff = sess
-                                .cut_list
-                                .effective_cut_ranges(&sess.info.keyframes, snap);
-                            let generated = chapters_from_segments(&eff);
+                            let generated = chapters_from_segments(&sess.cached_effective_segments);
                             let count = generated.len();
                             sess.chapters = generated;
                             sess.invalidate_timeline_cache();
-                            self.status_message = Some(format!(
+                            msg = Some(format!(
                                 "Generated {count} chapter marker(s) from kept clips"
                             ));
+                        }
+                        if let Some(m) = msg {
+                            self.set_status(m);
+                            self.refresh_ffmpeg_cmd_preview_if_open();
+                            return self.schedule_autosave();
                         }
                         Task::none()
                     }
                     MenuCommand::ClearChapters => {
+                        let mut cleared = false;
                         if let Some(ref mut sess) = self.session {
                             sess.chapters.clear();
                             sess.invalidate_timeline_cache();
-                            self.status_message = Some("Cleared all chapter markers".into());
+                            cleared = true;
+                        }
+                        if cleared {
+                            self.set_status("Cleared all chapter markers");
+                            self.refresh_ffmpeg_cmd_preview_if_open();
+                            return self.schedule_autosave();
                         }
                         Task::none()
                     }
                     MenuCommand::RotateLosslessCw => {
                         self.export_metadata.rotation = self.export_metadata.rotation.next_cw();
-                        self.status_message = Some(format!(
+                        self.set_status(format!(
                             "Lossless export rotation set to {}",
                             self.export_metadata.rotation.label()
                         ));
-                        Task::none()
+                        self.refresh_ffmpeg_cmd_preview_if_open();
+                        self.schedule_autosave()
                     }
                     MenuCommand::ResetClips => {
                         self.update(Message::Segment(SegmentAction::ResetAll))
@@ -3863,38 +5133,13 @@ impl AppState {
                 self.session_id = self.session_id.saturating_add(1);
                 self.loading_path = None;
                 self.pending_project = None;
-                self.renaming_segment = None;
-                self.renaming_stream = None;
-                self.demux_busy = false;
-                self.last_segment_click = None;
-                self.editing_cue = None;
-                self.editing_translation = None;
-                self.sync_point_a = None;
-                self.sync_point_b = None;
                 self.export_open = false;
                 self.export_dialog_open = false;
-                self.export_job_id = self.export_job_id.saturating_add(1);
-                if let Some(tx) = self.export_cancel_tx.take() {
-                    let _ = tx.send(true);
-                }
-                self.export_progress_rx = None;
-                self.export_phase = ExportPhase::Ready;
-                self.transcribe_job_id = self.transcribe_job_id.saturating_add(1);
-                if let Some(tx) = self.transcribe_cancel_tx.take() {
-                    let _ = tx.send(true);
-                }
-                self.transcribe_progress_rx = None;
-                self.transcribe_phase = TranscribePhase::Idle;
-                self.extract_sub_job_id = self.extract_sub_job_id.saturating_add(1);
-                self.detect_job_id = self.detect_job_id.saturating_add(1);
-                self.detect_busy = false;
+                self.cancel_session_jobs();
+                self.reset_session_scoped_state(false);
                 self.session = None;
-                self.shorts_crop_x = 0.0;
-                self.video_effects.clear();
-                self.overlay_mode = ViewportOverlayMode::Off;
-                self.show_vertical_guide = false;
                 self.clear_autosave_file();
-                self.status_message = Some("Closed media — drop or open a new file.".into());
+                self.set_status("Closed media — drop or open a new file.");
                 Task::none()
             }
 
@@ -3909,67 +5154,79 @@ impl AppState {
                 Task::none()
             }
 
-            Message::GlobalEvent(ev) => match ev {
-                Event::Window(window::Event::FileDropped(path)) => {
-                    if self.batch_open {
-                        if !matches!(
-                            self.batch_phase,
-                            BatchPhase::Running(_) | BatchPhase::Cancelling
-                        ) {
-                            return self.update(Message::BatchFilesPicked(Some(vec![path])));
-                        }
-                        return Task::none();
+            Message::FileDropped(path) => {
+                if self.batch_open {
+                    if !matches!(
+                        self.batch_phase,
+                        BatchPhase::Running(_) | BatchPhase::Cancelling
+                    ) {
+                        return self.update(Message::BatchFilesPicked(Some(vec![path])));
                     }
-                    if self.join_open {
-                        if !matches!(
-                            self.join_phase,
-                            ExportPhase::Running(_) | ExportPhase::Cancelling
-                        ) {
-                            return self.update(Message::JoinFilesPicked(Some(vec![path])));
-                        }
-                        return Task::none();
+                    return Task::none();
+                }
+                if self.join_open {
+                    if !matches!(
+                        self.join_phase,
+                        ExportPhase::Running(_) | ExportPhase::Cancelling
+                    ) {
+                        return self.update(Message::JoinFilesPicked(Some(vec![path])));
                     }
-                    if self.export_open
-                        || matches!(
-                            self.export_phase,
-                            ExportPhase::Running(_) | ExportPhase::Cancelling
-                        )
-                    {
-                        return Task::none();
-                    }
-                    if path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-                    {
-                        self.update(Message::LoadProjectFrom(Some(path)))
-                    } else if SubtitleFormat::from_path(&path).is_some() {
-                        if self.session.is_some() {
-                            self.load_subtitle_file(path);
-                        } else {
-                            self.status_message =
-                                Some("Open a video first before dropping a subtitle file.".into());
-                        }
-                        Task::none()
+                    return Task::none();
+                }
+                if self.export_open
+                    || matches!(
+                        self.export_phase,
+                        ExportPhase::Running(_) | ExportPhase::Cancelling
+                    )
+                    || matches!(self.transcribe_phase, TranscribePhase::Running(_))
+                    || self.detect_busy
+                    || self.demux_busy
+                {
+                    return Task::none();
+                }
+                if path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                {
+                    self.update(Message::LoadProjectFrom(Some(path)))
+                } else if SubtitleFormat::from_path(&path).is_some() {
+                    if self.session.is_some() {
+                        self.load_subtitle_file(path)
                     } else {
-                        self.update(Message::OpenPath(path))
+                        self.set_status("Open a video first before dropping a subtitle file.");
+                        Task::none()
                     }
+                } else {
+                    self.update(Message::OpenPath(path))
                 }
-                Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
-                    self.handle_shortcut(key, modifiers)
+            }
+
+            Message::KeyPressed(key, modifiers) => self.handle_shortcut(key, modifiers),
+
+            Message::WindowCloseRequested => {
+                if self.prefs_dirty {
+                    self.write_prefs_sync();
+                    self.prefs_dirty = false;
                 }
-                _ => Task::none(),
-            },
+                if self.autosave_dirty {
+                    self.write_autosave_sync();
+                    self.autosave_dirty = false;
+                }
+                self.cancel_all_jobs();
+                self.session = None;
+                iced::exit()
+            }
         }
     }
 
     fn open_path_internal(&mut self, path: PathBuf, project: Option<ProjectFile>) -> Task<Message> {
         let Some(tools) = self.tools.clone() else {
-            self.status_message = Some(
-                self.tool_error
-                    .clone()
-                    .unwrap_or_else(|| "FFmpeg/ffprobe not found".into()),
-            );
+            let msg = self
+                .tool_error
+                .clone()
+                .unwrap_or_else(|| "FFmpeg/ffprobe not found".into());
+            self.set_status(msg);
             return Task::none();
         };
 
@@ -3977,44 +5234,15 @@ impl AppState {
         let seq = self.open_seq;
         self.pending_project = project.map(|p| (seq, p));
         self.loading_path = Some(path.clone());
-        self.status_message = Some(format!("Indexing {}...", path.display()));
-        self.export_open = false;
-        self.export_dialog_open = false;
+        self.set_status(format!("Indexing {}...", path.display()));
         self.open_menu = None;
         self.shortcuts_open = false;
-        self.renaming_segment = None;
+        self.clear_inline_editors();
         self.last_segment_click = None;
-        self.editing_cue = None;
 
-        // Pause currently playing audio immediately while probing the new media file.
-        if let Some(ref mut sess) = self.session
-            && sess.playing
-        {
-            sess.playhead = sess.audio.pause();
-            if let Some(ref dec) = sess.decoder {
-                dec.pause();
-            }
-            sess.playing = false;
-        }
-
-        // Cancel any in-flight export, transcription, or embedded subtitle extraction from the old file.
-        self.export_job_id = self.export_job_id.saturating_add(1);
-        if let Some(tx) = self.export_cancel_tx.take() {
-            let _ = tx.send(true);
-        }
-        self.export_progress_rx = None;
-        self.export_phase = ExportPhase::Ready;
-
-        self.transcribe_job_id = self.transcribe_job_id.saturating_add(1);
-        if let Some(tx) = self.transcribe_cancel_tx.take() {
-            let _ = tx.send(true);
-        }
-        self.transcribe_progress_rx = None;
-        self.transcribe_phase = TranscribePhase::Idle;
-
-        self.extract_sub_job_id = self.extract_sub_job_id.saturating_add(1);
-        self.detect_job_id = self.detect_job_id.saturating_add(1);
-        self.detect_busy = false;
+        // Pause currently playing audio while probing; preserve active background jobs until
+        // `MediaProbed(Ok)` succeeds so dropping a non-media/corrupt file never kills work.
+        self.pause_playback();
 
         Task::perform(
             async move { probe_media(&tools, &path).await.map_err(|e| e.to_string()) },
@@ -4022,44 +5250,76 @@ impl AppState {
         )
     }
 
-    fn load_subtitle_file(&mut self, path: PathBuf) {
-        let Some(ref mut sess) = self.session else {
-            return;
-        };
-        match std::fs::read_to_string(&path) {
-            Ok(raw) => match SubtitleTrack::parse_auto(&raw, Some(&path)) {
-                Ok(track) => {
-                    let count = track.len();
-                    let fmt = track.format.extension().to_ascii_uppercase();
-                    sess.subtitles = Some(track);
-                    sess.refresh_subtitle_issues();
-                    self.renaming_segment = None;
-                    self.editing_cue = None;
-                    self.whisper_expanded = false;
-                    self.sidebar_tab = SidebarTab::Subtitles;
-                    if self.subtitle_export == SubtitleExportMode::None {
-                        self.subtitle_export = SubtitleExportMode::SoftMux;
-                    }
-                    self.status_message = Some(format!(
-                        "Loaded {count} {fmt} cue(s) from {}",
-                        path.file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("subtitles")
-                    ));
-                }
-                Err(e) => {
-                    self.status_message = Some(format!("Failed to parse subtitle file: {e}"));
-                }
-            },
-            Err(e) => {
-                self.status_message = Some(format!("Failed to read subtitle file: {e}"));
-            }
+    fn load_subtitle_file(&mut self, path: PathBuf) -> Task<Message> {
+        if self.session.is_none() {
+            return Task::none();
         }
+        let sid = self.session_id;
+        if cfg!(test) {
+            let res = std::fs::read_to_string(&path)
+                .map_err(|e| format!("Failed to read subtitle file: {e}"))
+                .and_then(|raw| {
+                    SubtitleTrack::parse_auto(&raw, Some(&path))
+                        .map_err(|e| format!("Failed to parse subtitle file: {e}"))
+                });
+            return self.update(Message::SubtitleFileLoaded(sid, path, res));
+        }
+        Task::perform(
+            async move {
+                let res = tokio::fs::read_to_string(&path)
+                    .await
+                    .map_err(|e| format!("Failed to read subtitle file: {e}"))
+                    .and_then(|raw| {
+                        SubtitleTrack::parse_auto(&raw, Some(&path))
+                            .map_err(|e| format!("Failed to parse subtitle file: {e}"))
+                    });
+                (path, res)
+            },
+            move |(p, res)| Message::SubtitleFileLoaded(sid, p, res),
+        )
+    }
+
+    fn apply_loaded_subtitles(&mut self, track: SubtitleTrack, status: String) -> Task<Message> {
+        self.clear_inline_editors();
+        self.clear_subtitle_search();
+        let caption_style = self.caption_style;
+        if let Some(ref mut sess) = self.session {
+            sess.subtitles = Some(track);
+            sess.reset_subtitle_undo_history();
+            sess.subtitle_scroll_y = 0.0;
+            sess.refresh_subtitle_metadata(false, "");
+            sess.refresh_subtitle_issues();
+            sess.refresh_live_captions(caption_style);
+            if self.subtitle_export == SubtitleExportMode::None {
+                self.subtitle_export = SubtitleExportMode::SoftMux;
+            }
+            self.sidebar_tab = SidebarTab::Subtitles;
+            self.whisper_expanded = false;
+        }
+        self.set_status(status);
+        self.refresh_ffmpeg_cmd_preview_if_open();
+        self.schedule_autosave()
     }
 
     fn handle_subtitle_action(&mut self, action: SubtitleAction) -> Task<Message> {
         match action {
+            SubtitleAction::ScrollCueList {
+                offset_y,
+                viewport_height,
+            } => {
+                if let Some(ref mut sess) = self.session {
+                    sess.subtitle_scroll_y = offset_y.max(0.0);
+                    if viewport_height > 0.0 {
+                        sess.subtitle_viewport_h = viewport_height;
+                    }
+                }
+                Task::none()
+            }
             SubtitleAction::ImportFileDialog => {
+                if self.file_dialog_open || self.export_dialog_open {
+                    return Task::none();
+                }
+                self.file_dialog_open = true;
                 let sid = self.session_id;
                 Task::perform(
                     async {
@@ -4079,11 +5339,16 @@ impl AppState {
                 };
                 self.extract_sub_job_id = self.extract_sub_job_id.saturating_add(1);
                 let job_id = self.extract_sub_job_id;
+                if let Some(tx) = self.extract_sub_cancel_tx.take() {
+                    let _ = tx.send(true);
+                }
+                let (cancel_tx, cancel_rx) = watch::channel(false);
+                self.extract_sub_cancel_tx = Some(cancel_tx);
                 let input = sess.info.path.clone();
-                self.status_message = Some(format!("Extracting subtitle stream #{stream_idx}..."));
+                self.set_status(format!("Extracting subtitle stream #{stream_idx}..."));
                 Task::perform(
                     async move {
-                        extract_embedded_subtitle(&tools, &input, stream_idx)
+                        extract_embedded_subtitle_cancellable(&tools, &input, stream_idx, cancel_rx)
                             .await
                             .map_err(|e| e.to_string())
                     },
@@ -4091,9 +5356,13 @@ impl AppState {
                 )
             }
             SubtitleAction::ExportSidecarDialog(fmt) => {
+                if self.file_dialog_open || self.export_dialog_open {
+                    return Task::none();
+                }
                 let Some(ref sess) = self.session else {
                     return Task::none();
                 };
+                self.file_dialog_open = true;
                 let sid = self.session_id;
                 let stem = sess
                     .info
@@ -4119,6 +5388,11 @@ impl AppState {
                 )
             }
             SubtitleAction::AddCueAtPlayhead => {
+                let mut added = false;
+                let mut err_msg: Option<String> = None;
+                let search_open = self.subtitle_search_open;
+                let search_query = self.subtitle_search_query.clone();
+                let caption_style = self.caption_style;
                 if let Some(ref mut sess) = self.session {
                     let duration = sess.info.duration.max(TimestampUs::ZERO);
                     let default_len = TimestampUs::from_millis(2_500);
@@ -4135,36 +5409,59 @@ impl AppState {
                         )
                     };
                     if e <= s {
-                        self.status_message =
-                            Some("Cannot add cue: media duration is zero.".into());
-                        return Task::none();
-                    }
-                    let track = sess
-                        .subtitles
-                        .get_or_insert_with(|| SubtitleTrack::new(SubtitleFormat::Srt));
-                    match track.add_cue(s, e, "New subtitle") {
-                        Ok(_) => {
-                            self.editing_cue = None;
-                            self.whisper_expanded = false;
-                            sess.refresh_subtitle_issues();
-                            if self.subtitle_export == SubtitleExportMode::None {
-                                self.subtitle_export = SubtitleExportMode::SoftMux;
+                        err_msg = Some("Cannot add cue: media duration is zero.".into());
+                    } else {
+                        let track = sess
+                            .subtitles
+                            .get_or_insert_with(|| SubtitleTrack::new(SubtitleFormat::Srt));
+                        match track.add_cue(s, e, "New subtitle") {
+                            Ok(_) => {
+                                sess.record_undo(UndoDomain::Subtitles);
+                                sess.refresh_subtitle_metadata(search_open, &search_query);
+                                sess.refresh_subtitle_issues();
+                                sess.refresh_live_captions(caption_style);
+                                added = true;
                             }
+                            Err(err) => err_msg = Some(err.to_string()),
                         }
-                        Err(err) => self.status_message = Some(err.to_string()),
                     }
+                }
+                if let Some(msg) = err_msg {
+                    self.set_status(msg);
+                    return Task::none();
+                }
+                if added {
+                    self.clear_inline_editors();
+                    self.whisper_expanded = false;
+                    if self.subtitle_export == SubtitleExportMode::None {
+                        self.subtitle_export = SubtitleExportMode::SoftMux;
+                    }
+                    self.refresh_ffmpeg_cmd_preview_if_open();
+                    return self.schedule_autosave();
                 }
                 Task::none()
             }
             SubtitleAction::ClearTrack => {
+                let caption_style = self.caption_style;
+                let mut cleared = false;
                 if let Some(ref mut sess) = self.session
                     && let Some(ref mut sub) = sess.subtitles
+                    && !sub.is_empty()
                 {
                     sub.clear();
+                    sess.record_undo(UndoDomain::Subtitles);
+                    sess.refresh_subtitle_metadata(false, "");
                     sess.refresh_subtitle_issues();
-                    self.editing_cue = None;
+                    sess.refresh_live_captions(caption_style);
+                    cleared = true;
+                }
+                if cleared {
+                    self.clear_inline_editors();
+                    self.clear_subtitle_search();
                     self.whisper_expanded = true;
-                    self.status_message = Some("Cleared subtitles (Ctrl+Z to undo)".into());
+                    self.set_status("Cleared subtitles (Ctrl+Z to undo)");
+                    self.refresh_ffmpeg_cmd_preview_if_open();
+                    return self.schedule_autosave();
                 }
                 Task::none()
             }
@@ -4174,8 +5471,8 @@ impl AppState {
                 {
                     sub.set_active_cue(Some(id));
                     sess.invalidate_timeline_cache();
-                    self.editing_cue = None;
                 }
+                self.clear_inline_editors();
                 self.seek_to(t);
                 Task::none()
             }
@@ -4184,6 +5481,7 @@ impl AppState {
                     && let Some(ref sub) = sess.subtitles
                     && let Some(cue) = sub.cues().iter().find(|c| c.id == id)
                 {
+                    self.editing_translation = None;
                     self.editing_cue = Some((id, cue.text.replace('\n', r"\n")));
                 }
                 Task::none()
@@ -4195,15 +5493,40 @@ impl AppState {
                 Task::none()
             }
             SubtitleAction::CommitCueEdit => {
+                let search_open = self.subtitle_search_open;
+                let search_query = self.subtitle_search_query.clone();
+                let caption_style = self.caption_style;
+                let mut changed = false;
+                let mut err_msg: Option<String> = None;
                 if let Some((id, draft)) = self.editing_cue.take()
                     && let Some(ref mut sess) = self.session
                     && let Some(ref mut sub) = sess.subtitles
                 {
                     let unescaped = draft.replace(r"\n", "\n");
-                    if let Err(e) = sub.update_cue_text(id, unescaped) {
-                        self.status_message = Some(e.to_string());
+                    let will_change = sub
+                        .cues()
+                        .iter()
+                        .find(|c| c.id == id)
+                        .is_some_and(|c| c.text != unescaped);
+                    match sub.update_cue_text(id, unescaped) {
+                        Ok(()) => {
+                            if will_change {
+                                sess.record_undo(UndoDomain::Subtitles);
+                                sess.refresh_subtitle_metadata(search_open, &search_query);
+                                sess.refresh_subtitle_issues();
+                                sess.refresh_live_captions(caption_style);
+                                changed = true;
+                            }
+                        }
+                        Err(e) => err_msg = Some(e.to_string()),
                     }
-                    sess.refresh_subtitle_issues();
+                }
+                if let Some(msg) = err_msg {
+                    self.set_status(msg);
+                }
+                if changed {
+                    self.refresh_ffmpeg_cmd_preview_if_open();
+                    return self.schedule_autosave();
                 }
                 Task::none()
             }
@@ -4212,6 +5535,10 @@ impl AppState {
                 Task::none()
             }
             SubtitleAction::NudgeCueStart { id, delta_us } => {
+                let search_open = self.subtitle_search_open;
+                let search_query = self.subtitle_search_query.clone();
+                let caption_style = self.caption_style;
+                let mut changed = false;
                 if let Some(ref mut sess) = self.session
                     && let Some(ref mut sub) = sess.subtitles
                     && let Some(cue) = sub.cues().iter().find(|c| c.id == id).cloned()
@@ -4220,14 +5547,27 @@ impl AppState {
                     let max_start = cue.end.0.saturating_sub(min_gap).max(0);
                     let new_start =
                         TimestampUs(cue.start.0.saturating_add(delta_us).clamp(0, max_start));
-                    if new_start < cue.end {
-                        let _ = sub.set_cue_timing(id, new_start, cue.end);
+                    if new_start < cue.end
+                        && new_start != cue.start
+                        && sub.set_cue_timing(id, new_start, cue.end).is_ok()
+                    {
+                        sess.record_undo(UndoDomain::Subtitles);
+                        sess.refresh_subtitle_metadata(search_open, &search_query);
                         sess.refresh_subtitle_issues();
+                        sess.refresh_live_captions(caption_style);
+                        changed = true;
                     }
+                }
+                if changed {
+                    return self.schedule_autosave();
                 }
                 Task::none()
             }
             SubtitleAction::NudgeCueEnd { id, delta_us } => {
+                let search_open = self.subtitle_search_open;
+                let search_query = self.subtitle_search_query.clone();
+                let caption_style = self.caption_style;
+                let mut changed = false;
                 if let Some(ref mut sess) = self.session {
                     let duration = sess.info.duration.0.max(1);
                     if let Some(ref mut sub) = sess.subtitles
@@ -4237,43 +5577,97 @@ impl AppState {
                         let upper = duration.max(cue.end.0).max(min_end);
                         let new_end =
                             TimestampUs(cue.end.0.saturating_add(delta_us).clamp(min_end, upper));
-                        if new_end > cue.start {
-                            let _ = sub.set_cue_timing(id, cue.start, new_end);
+                        if new_end > cue.start
+                            && new_end != cue.end
+                            && sub.set_cue_timing(id, cue.start, new_end).is_ok()
+                        {
+                            sess.record_undo(UndoDomain::Subtitles);
+                            sess.refresh_subtitle_metadata(search_open, &search_query);
                             sess.refresh_subtitle_issues();
+                            sess.refresh_live_captions(caption_style);
+                            changed = true;
                         }
                     }
+                }
+                if changed {
+                    return self.schedule_autosave();
                 }
                 Task::none()
             }
             SubtitleAction::SetCueStartToPlayhead(id) => {
+                let search_open = self.subtitle_search_open;
+                let search_query = self.subtitle_search_query.clone();
+                let caption_style = self.caption_style;
+                let mut changed = false;
+                let mut err_msg: Option<String> = None;
                 if let Some(ref mut sess) = self.session {
                     let ph = sess.playhead;
                     if let Some(ref mut sub) = sess.subtitles
                         && let Some(cue) = sub.cues().iter().find(|c| c.id == id).cloned()
                     {
-                        if let Err(e) = sub.set_cue_timing(id, ph, cue.end) {
-                            self.status_message = Some(e.to_string());
+                        let will_change = ph.0.max(0) != cue.start.0;
+                        match sub.set_cue_timing(id, ph, cue.end) {
+                            Ok(()) => {
+                                if will_change {
+                                    sess.record_undo(UndoDomain::Subtitles);
+                                    sess.refresh_subtitle_metadata(search_open, &search_query);
+                                    sess.refresh_subtitle_issues();
+                                    sess.refresh_live_captions(caption_style);
+                                    changed = true;
+                                }
+                            }
+                            Err(e) => err_msg = Some(e.to_string()),
                         }
-                        sess.refresh_subtitle_issues();
                     }
+                }
+                if let Some(msg) = err_msg {
+                    self.set_status(msg);
+                }
+                if changed {
+                    return self.schedule_autosave();
                 }
                 Task::none()
             }
             SubtitleAction::SetCueEndToPlayhead(id) => {
+                let search_open = self.subtitle_search_open;
+                let search_query = self.subtitle_search_query.clone();
+                let caption_style = self.caption_style;
+                let mut changed = false;
+                let mut err_msg: Option<String> = None;
                 if let Some(ref mut sess) = self.session {
                     let ph = sess.playhead;
                     if let Some(ref mut sub) = sess.subtitles
                         && let Some(cue) = sub.cues().iter().find(|c| c.id == id).cloned()
                     {
-                        if let Err(e) = sub.set_cue_timing(id, cue.start, ph) {
-                            self.status_message = Some(e.to_string());
+                        let will_change = ph.0.max(0) != cue.end.0;
+                        match sub.set_cue_timing(id, cue.start, ph) {
+                            Ok(()) => {
+                                if will_change {
+                                    sess.record_undo(UndoDomain::Subtitles);
+                                    sess.refresh_subtitle_metadata(search_open, &search_query);
+                                    sess.refresh_subtitle_issues();
+                                    sess.refresh_live_captions(caption_style);
+                                    changed = true;
+                                }
+                            }
+                            Err(e) => err_msg = Some(e.to_string()),
                         }
-                        sess.refresh_subtitle_issues();
                     }
+                }
+                if let Some(msg) = err_msg {
+                    self.set_status(msg);
+                }
+                if changed {
+                    return self.schedule_autosave();
                 }
                 Task::none()
             }
             SubtitleAction::SplitCueAtPlayhead(id) => {
+                let search_open = self.subtitle_search_open;
+                let search_query = self.subtitle_search_query.clone();
+                let caption_style = self.caption_style;
+                let mut changed = false;
+                let mut err_msg: Option<String> = None;
                 if let Some(ref mut sess) = self.session {
                     let ph = sess.playhead;
                     if let Some(ref mut sub) = sess.subtitles
@@ -4282,48 +5676,115 @@ impl AppState {
                         let split_pt = if ph > cue.start && ph < cue.end {
                             ph
                         } else {
-                            TimestampUs((cue.start.0 + cue.end.0) / 2)
+                            TimestampUs(cue.start.0 + (cue.end.0 - cue.start.0) / 2)
                         };
                         match sub.split_cue_at(id, split_pt) {
                             Ok(_) => {
-                                self.editing_cue = None;
+                                sess.record_undo(UndoDomain::Subtitles);
+                                sess.refresh_subtitle_metadata(search_open, &search_query);
                                 sess.refresh_subtitle_issues();
+                                sess.refresh_live_captions(caption_style);
+                                changed = true;
                             }
-                            Err(e) => self.status_message = Some(e.to_string()),
+                            Err(e) => err_msg = Some(e.to_string()),
                         }
                     }
+                }
+                if let Some(msg) = err_msg {
+                    self.set_status(msg);
+                }
+                if changed {
+                    self.clear_inline_editors();
+                    self.refresh_ffmpeg_cmd_preview_if_open();
+                    return self.schedule_autosave();
                 }
                 Task::none()
             }
             SubtitleAction::MergeCueWithNext(id) => {
+                let search_open = self.subtitle_search_open;
+                let search_query = self.subtitle_search_query.clone();
+                let caption_style = self.caption_style;
+                let mut changed = false;
+                let mut err_msg: Option<String> = None;
                 if let Some(ref mut sess) = self.session
                     && let Some(ref mut sub) = sess.subtitles
                 {
                     match sub.merge_with_next(id) {
                         Ok(()) => {
-                            self.editing_cue = None;
+                            sess.record_undo(UndoDomain::Subtitles);
+                            sess.refresh_subtitle_metadata(search_open, &search_query);
                             sess.refresh_subtitle_issues();
+                            sess.refresh_live_captions(caption_style);
+                            changed = true;
                         }
-                        Err(e) => self.status_message = Some(e.to_string()),
+                        Err(e) => err_msg = Some(e.to_string()),
                     }
+                }
+                if let Some(msg) = err_msg {
+                    self.set_status(msg);
+                }
+                if changed {
+                    self.clear_inline_editors();
+                    self.refresh_ffmpeg_cmd_preview_if_open();
+                    return self.schedule_autosave();
                 }
                 Task::none()
             }
             SubtitleAction::DeleteCue(id) => {
+                let search_open = self.subtitle_search_open;
+                let search_query = self.subtitle_search_query.clone();
+                let caption_style = self.caption_style;
+                let mut changed = false;
+                let mut now_empty = false;
+                let mut err_msg: Option<String> = None;
                 if let Some(ref mut sess) = self.session
                     && let Some(ref mut sub) = sess.subtitles
                 {
-                    if let Err(e) = sub.delete_cue(id) {
-                        self.status_message = Some(e.to_string());
+                    match sub.delete_cue(id) {
+                        Ok(()) => {
+                            now_empty = sub.is_empty();
+                            sess.record_undo(UndoDomain::Subtitles);
+                            sess.refresh_subtitle_metadata(
+                                search_open && !now_empty,
+                                &search_query,
+                            );
+                            sess.refresh_subtitle_issues();
+                            sess.refresh_live_captions(caption_style);
+                            changed = true;
+                        }
+                        Err(e) => err_msg = Some(e.to_string()),
                     }
+                }
+                if let Some(msg) = err_msg {
+                    self.set_status(msg);
+                }
+                if changed {
                     if self.editing_cue.as_ref().is_some_and(|(eid, _)| *eid == id) {
                         self.editing_cue = None;
                     }
-                    sess.refresh_subtitle_issues();
+                    if self
+                        .editing_translation
+                        .as_ref()
+                        .is_some_and(|(eid, _)| *eid == id)
+                    {
+                        self.editing_translation = None;
+                    }
+                    if now_empty {
+                        self.clear_subtitle_search();
+                    }
+                    self.refresh_ffmpeg_cmd_preview_if_open();
+                    return self.schedule_autosave();
                 }
                 Task::none()
             }
             SubtitleAction::CutCueFromVideo(id) => {
+                let search_open = self.subtitle_search_open;
+                let search_query = self.subtitle_search_query.clone();
+                let caption_style = self.caption_style;
+                let cut_mode = self.cut_mode;
+                let mut changed = false;
+                let mut now_empty = false;
+                let mut status: Option<String> = None;
                 if let Some(ref mut sess) = self.session
                     && let Some(ref mut sub) = sess.subtitles
                     && let Some(range) = sub
@@ -4334,38 +5795,105 @@ impl AppState {
                 {
                     let carved = sess.cut_list.exclude_ranges(&[range]);
                     if carved > 0 {
-                        let _ = sub.delete_cue(id);
-                        if self.editing_cue.as_ref().is_some_and(|(eid, _)| *eid == id) {
-                            self.editing_cue = None;
-                        }
+                        let deleted = sub.delete_cue(id).is_ok();
+                        now_empty = sub.is_empty();
+                        sess.record_undo(if deleted {
+                            UndoDomain::Both
+                        } else {
+                            UndoDomain::CutList
+                        });
+                        sess.refresh_cut_cache(cut_mode);
+                        sess.refresh_subtitle_metadata(search_open && !now_empty, &search_query);
                         sess.refresh_subtitle_issues();
-                        self.status_message = Some(
+                        sess.refresh_live_captions(caption_style);
+                        changed = true;
+                        status = Some(
                             "Cut spoken cue from lossless video timeline (Ctrl+Z to undo)".into(),
                         );
                     } else {
-                        self.status_message =
+                        status =
                             Some("Cannot cut cue: entire video timeline would become empty".into());
                     }
+                }
+                if let Some(msg) = status {
+                    self.set_status(msg);
+                }
+                if changed {
+                    if self.editing_cue.as_ref().is_some_and(|(eid, _)| *eid == id) {
+                        self.editing_cue = None;
+                    }
+                    if self
+                        .editing_translation
+                        .as_ref()
+                        .is_some_and(|(eid, _)| *eid == id)
+                    {
+                        self.editing_translation = None;
+                    }
+                    if now_empty {
+                        self.clear_subtitle_search();
+                    }
+                    self.refresh_ffmpeg_cmd_preview_if_open();
+                    return self.schedule_autosave();
                 }
                 Task::none()
             }
             SubtitleAction::CutFillerCues => {
+                let search_open = self.subtitle_search_open;
+                let search_query = self.subtitle_search_query.clone();
+                let caption_style = self.caption_style;
+                let cut_mode = self.cut_mode;
+                let mut changed = false;
+                let mut now_empty = false;
+                let mut filler_ids: Vec<u64> = Vec::new();
+                let mut status: Option<String> = None;
                 if let Some(ref mut sess) = self.session
                     && let Some(ref mut sub) = sess.subtitles
                 {
-                    let filler_ids = sub.find_filler_cue_ids();
+                    filler_ids = sub.find_filler_cue_ids();
                     if filler_ids.is_empty() {
-                        self.status_message = Some("No verbal filler cues detected".into());
-                        return Task::none();
+                        status = Some("No verbal filler cues detected".into());
+                    } else {
+                        let ranges: Vec<TimeRange> = sub
+                            .cues()
+                            .iter()
+                            .filter(|c| filler_ids.contains(&c.id))
+                            .filter_map(|c| TimeRange::new(c.start, c.end))
+                            .collect();
+                        let carved = sess.cut_list.exclude_ranges(&ranges);
+                        let removed = sub.delete_cues(&filler_ids);
+                        now_empty = sub.is_empty();
+                        if carved > 0 && removed > 0 {
+                            sess.record_undo(UndoDomain::Both);
+                        } else if carved > 0 {
+                            sess.record_undo(UndoDomain::CutList);
+                        } else if removed > 0 {
+                            sess.record_undo(UndoDomain::Subtitles);
+                        }
+                        if carved > 0 {
+                            sess.refresh_cut_cache(cut_mode);
+                        }
+                        if removed > 0 {
+                            sess.refresh_subtitle_metadata(
+                                search_open && !now_empty,
+                                &search_query,
+                            );
+                            sess.refresh_subtitle_issues();
+                            sess.refresh_live_captions(caption_style);
+                        }
+                        changed = carved > 0 || removed > 0;
+                        status = Some(if carved > 0 {
+                            format!(
+                                "Removed {removed} filler cue(s) and cut them from video ({carved} segment edit(s))"
+                            )
+                        } else {
+                            format!("Removed {removed} filler cue(s)")
+                        });
                     }
-                    let ranges: Vec<TimeRange> = sub
-                        .cues()
-                        .iter()
-                        .filter(|c| filler_ids.contains(&c.id))
-                        .filter_map(|c| TimeRange::new(c.start, c.end))
-                        .collect();
-                    let carved = sess.cut_list.exclude_ranges(&ranges);
-                    let removed = sub.delete_cues(&filler_ids);
+                }
+                if let Some(msg) = status {
+                    self.set_status(msg);
+                }
+                if changed {
                     if self
                         .editing_cue
                         .as_ref()
@@ -4373,82 +5901,108 @@ impl AppState {
                     {
                         self.editing_cue = None;
                     }
-                    sess.refresh_subtitle_issues();
-                    self.status_message = Some(if carved > 0 {
-                        format!(
-                            "Removed {removed} filler cue(s) and cut them from video ({carved} segment edit(s))"
-                        )
-                    } else {
-                        format!("Removed {removed} filler cue(s)")
-                    });
+                    if self
+                        .editing_translation
+                        .as_ref()
+                        .is_some_and(|(eid, _)| filler_ids.contains(eid))
+                    {
+                        self.editing_translation = None;
+                    }
+                    if now_empty {
+                        self.clear_subtitle_search();
+                    }
+                    self.refresh_ffmpeg_cmd_preview_if_open();
+                    return self.schedule_autosave();
                 }
                 Task::none()
             }
             SubtitleAction::KeepSpokenRanges => {
+                let cut_mode = self.cut_mode;
+                let mut changed = false;
+                let mut status: Option<String> = None;
                 if let Some(ref mut sess) = self.session
                     && let Some(ref sub) = sess.subtitles
                 {
                     let ranges =
                         sub.spoken_ranges(TimestampUs::from_millis(150), sess.info.duration);
                     if ranges.is_empty() {
-                        self.status_message =
-                            Some("No spoken dialogue cues available to build clips".into());
-                        return Task::none();
-                    }
-                    let labeled: Vec<(TimeRange, String)> = ranges
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, r)| (r, format!("Spoken {}", i + 1)))
-                        .collect();
-                    let count = labeled.len();
-                    if let Err(e) = sess.cut_list.replace_with_ranges(&labeled) {
-                        self.status_message = Some(e.to_string());
+                        status = Some("No spoken dialogue cues available to build clips".into());
                     } else {
-                        sess.invalidate_timeline_cache();
-                        self.status_message = Some(format!(
-                            "Created {count} lossless clip(s) around spoken dialogue (±150 ms)"
-                        ));
+                        let labeled: Vec<(TimeRange, String)> = ranges
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, r)| (r, format!("Spoken {}", i + 1)))
+                            .collect();
+                        let count = labeled.len();
+                        match sess.cut_list.replace_with_ranges(&labeled) {
+                            Err(e) => status = Some(e.to_string()),
+                            Ok(()) => {
+                                sess.record_undo(UndoDomain::CutList);
+                                sess.refresh_cut_cache(cut_mode);
+                                changed = true;
+                                status = Some(format!(
+                                    "Created {count} lossless clip(s) around spoken dialogue (±150 ms)"
+                                ));
+                            }
+                        }
                     }
+                }
+                if let Some(msg) = status {
+                    self.set_status(msg);
+                }
+                if changed {
+                    self.refresh_ffmpeg_cmd_preview_if_open();
+                    return self.schedule_autosave();
                 }
                 Task::none()
             }
             SubtitleAction::SetCaptionStyle(style) => {
                 self.caption_style = style;
-                self.persist_prefs();
-                self.status_message = Some(format!("Caption style set to {}", style.label()));
-                Task::none()
+                if let Some(ref mut sess) = self.session {
+                    sess.refresh_live_captions(style);
+                }
+                self.set_status(format!("Caption style set to {}", style.label()));
+                self.refresh_ffmpeg_cmd_preview_if_open();
+                self.schedule_prefs_save()
             }
             SubtitleAction::CycleCustomCaptionFont => {
                 self.custom_caption_style.font_name = self.custom_caption_style.next_font();
+                self.refresh_ffmpeg_cmd_preview_if_open();
                 Task::none()
             }
             SubtitleAction::AdjustCustomCaptionSize(delta) => {
                 let next =
                     (self.custom_caption_style.font_size as i16 + delta).clamp(34, 96) as u16;
                 self.custom_caption_style.font_size = next;
+                self.refresh_ffmpeg_cmd_preview_if_open();
                 Task::none()
             }
             SubtitleAction::SetCustomCaptionColor(rgb) => {
                 self.custom_caption_style.primary_rgb = rgb;
+                self.refresh_ffmpeg_cmd_preview_if_open();
                 Task::none()
             }
             SubtitleAction::SetCustomCaptionPosition(pos) => {
                 self.custom_caption_style.position = pos;
+                self.refresh_ffmpeg_cmd_preview_if_open();
                 Task::none()
             }
             SubtitleAction::ToggleCustomCaptionBold => {
                 self.custom_caption_style.bold = !self.custom_caption_style.bold;
+                self.refresh_ffmpeg_cmd_preview_if_open();
                 Task::none()
             }
             SubtitleAction::ToggleCustomCaptionBox => {
                 self.custom_caption_style.background_box =
                     !self.custom_caption_style.background_box;
+                self.refresh_ffmpeg_cmd_preview_if_open();
                 Task::none()
             }
             SubtitleAction::AdjustCustomCaptionOutline(delta) => {
                 let next =
                     (self.custom_caption_style.outline_width as i8 + delta).clamp(0, 8) as u8;
                 self.custom_caption_style.outline_width = next;
+                self.refresh_ffmpeg_cmd_preview_if_open();
                 Task::none()
             }
             SubtitleAction::ToggleSearchBar => {
@@ -4457,10 +6011,24 @@ impl AppState {
                     self.subtitle_search_query.clear();
                     self.subtitle_replace_query.clear();
                 }
+                if let Some(ref mut sess) = self.session {
+                    sess.refresh_subtitle_search_matches(
+                        self.subtitle_search_open,
+                        &self.subtitle_search_query,
+                    );
+                    sess.subtitle_scroll_y = 0.0;
+                }
                 Task::none()
             }
             SubtitleAction::SearchQueryChanged(q) => {
                 self.subtitle_search_query = q;
+                if let Some(ref mut sess) = self.session {
+                    sess.refresh_subtitle_search_matches(
+                        self.subtitle_search_open,
+                        &self.subtitle_search_query,
+                    );
+                    sess.subtitle_scroll_y = 0.0;
+                }
                 Task::none()
             }
             SubtitleAction::ReplaceQueryChanged(r) => {
@@ -4470,19 +6038,30 @@ impl AppState {
             SubtitleAction::ReplaceAllMatches => {
                 let find = self.subtitle_search_query.clone();
                 let repl = self.subtitle_replace_query.clone();
+                let search_open = self.subtitle_search_open;
+                let caption_style = self.caption_style;
+                let mut replaced = 0usize;
+                let mut ran = false;
                 if let Some(ref mut sess) = self.session
                     && let Some(ref mut sub) = sess.subtitles
                 {
-                    let count = sub.find_and_replace_all(&find, &repl, false);
-                    if count > 0 {
+                    ran = true;
+                    replaced = sub.find_and_replace_all(&find, &repl, false);
+                    if replaced > 0 {
+                        sess.record_undo(UndoDomain::Subtitles);
+                        sess.refresh_subtitle_metadata(search_open, &find);
                         sess.refresh_subtitle_issues();
-                        self.write_autosave();
-                        self.status_message = Some(format!(
-                            "Replaced {count} occurrence(s) across transcript (Ctrl+Z to undo)"
-                        ));
-                    } else {
-                        self.status_message = Some(format!("No matches found for \"{find}\""));
+                        sess.refresh_live_captions(caption_style);
                     }
+                }
+                if replaced > 0 {
+                    self.clear_inline_editors();
+                    self.set_status(format!(
+                        "Replaced {replaced} occurrence(s) across transcript (Ctrl+Z to undo)"
+                    ));
+                    return self.schedule_autosave();
+                } else if ran {
+                    self.set_status(format!("No matches found for \"{find}\""));
                 }
                 Task::none()
             }
@@ -4491,17 +6070,21 @@ impl AppState {
                 if !self.bilingual_mode {
                     self.editing_translation = None;
                 }
-                self.status_message = Some(if self.bilingual_mode {
-                    "Bilingual subtitle mode ON — edit or import secondary translations".into()
+                self.set_status(if self.bilingual_mode {
+                    "Bilingual subtitle mode ON — edit or import secondary translations"
                 } else {
-                    "Bilingual subtitle editor collapsed".into()
+                    "Bilingual subtitle editor collapsed"
                 });
                 Task::none()
             }
             SubtitleAction::ImportTranslationDialog => {
+                if self.file_dialog_open || self.export_dialog_open {
+                    return Task::none();
+                }
                 let Some(ref sess) = self.session else {
                     return Task::none();
                 };
+                self.file_dialog_open = true;
                 let sid = self.session_id;
                 let dir = sess.info.path.parent().map(PathBuf::from);
                 Task::perform(
@@ -4535,12 +6118,30 @@ impl AppState {
                 Task::none()
             }
             SubtitleAction::CommitTranslationEdit => {
+                let search_open = self.subtitle_search_open;
+                let search_query = self.subtitle_search_query.clone();
+                let caption_style = self.caption_style;
+                let mut changed = false;
                 if let Some((id, draft)) = self.editing_translation.take()
                     && let Some(ref mut sess) = self.session
                     && let Some(ref mut sub) = sess.subtitles
                 {
-                    let _ = sub.update_cue_translation(id, Some(draft));
-                    self.write_autosave();
+                    let trimmed = draft.trim();
+                    let cleaned = (!trimmed.is_empty()).then(|| trimmed.to_string());
+                    let will_change = sub
+                        .cues()
+                        .iter()
+                        .find(|c| c.id == id)
+                        .is_some_and(|c| c.translation != cleaned);
+                    if sub.update_cue_translation(id, Some(draft)).is_ok() && will_change {
+                        sess.record_undo(UndoDomain::Subtitles);
+                        sess.refresh_subtitle_metadata(search_open, &search_query);
+                        sess.refresh_live_captions(caption_style);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    return self.schedule_autosave();
                 }
                 Task::none()
             }
@@ -4549,36 +6150,66 @@ impl AppState {
                 Task::none()
             }
             SubtitleAction::AutoBalanceLines => {
+                let search_open = self.subtitle_search_open;
+                let search_query = self.subtitle_search_query.clone();
+                let caption_style = self.caption_style;
+                let mut balanced = 0usize;
+                let mut ran = false;
                 if let Some(ref mut sess) = self.session
                     && let Some(ref mut sub) = sess.subtitles
                 {
-                    let n = sub.auto_balance_lines(42);
-                    sess.refresh_subtitle_issues();
-                    if n > 0 {
-                        self.write_autosave();
+                    ran = true;
+                    balanced = sub.auto_balance_lines(42);
+                    if balanced > 0 {
+                        sess.record_undo(UndoDomain::Subtitles);
+                        sess.refresh_subtitle_metadata(search_open, &search_query);
+                        sess.refresh_subtitle_issues();
+                        sess.refresh_live_captions(caption_style);
                     }
-                    self.status_message = Some(if n > 0 {
-                        format!("Auto-balanced {n} subtitle cue(s) to <=42 chars/line")
-                    } else {
-                        "All subtitle lines are already cleanly balanced".into()
-                    });
+                }
+                if balanced > 0 {
+                    self.clear_inline_editors();
+                    self.set_status(format!(
+                        "Auto-balanced {balanced} subtitle cue(s) to <=42 chars/line"
+                    ));
+                    return self.schedule_autosave();
+                } else if ran {
+                    self.set_status("All subtitle lines are already cleanly balanced");
                 }
                 Task::none()
             }
             SubtitleAction::StripHearingImpaired => {
+                let search_open = self.subtitle_search_open;
+                let search_query = self.subtitle_search_query.clone();
+                let caption_style = self.caption_style;
+                let mut stripped = 0usize;
+                let mut now_empty = false;
+                let mut ran = false;
                 if let Some(ref mut sess) = self.session
                     && let Some(ref mut sub) = sess.subtitles
                 {
-                    let n = sub.strip_hearing_impaired();
-                    sess.refresh_subtitle_issues();
-                    if n > 0 {
-                        self.write_autosave();
+                    ran = true;
+                    stripped = sub.strip_hearing_impaired();
+                    if stripped > 0 {
+                        now_empty = sub.is_empty();
+                        sess.record_undo(UndoDomain::Subtitles);
+                        sess.refresh_subtitle_metadata(search_open && !now_empty, &search_query);
+                        sess.refresh_subtitle_issues();
+                        sess.refresh_live_captions(caption_style);
                     }
-                    self.status_message = Some(if n > 0 {
-                        format!("Stripped hearing-impaired tags across {n} cue(s)")
-                    } else {
-                        "No [MUSIC] / (SDH) hearing-impaired annotations found".into()
-                    });
+                }
+                if stripped > 0 {
+                    self.clear_inline_editors();
+                    if now_empty {
+                        self.clear_subtitle_search();
+                    }
+                    self.set_status(format!(
+                        "Stripped hearing-impaired tags across {stripped} cue(s)"
+                    ));
+                    self.refresh_ffmpeg_cmd_preview_if_open();
+                    return self.schedule_autosave();
+                } else if ran {
+                    self.set_status("No [MUSIC] / (SDH) hearing-impaired annotations found");
                 }
                 Task::none()
             }
@@ -4587,65 +6218,93 @@ impl AppState {
                 Task::none()
             }
             SubtitleAction::ConvertFpsDrift(src, dst) => {
+                let search_open = self.subtitle_search_open;
+                let search_query = self.subtitle_search_query.clone();
+                let caption_style = self.caption_style;
+                let mut converted = false;
                 if let Some(ref mut sess) = self.session
                     && let Some(ref mut sub) = sess.subtitles
                     && sub.convert_fps_drift(src, dst)
                 {
+                    sess.record_undo(UndoDomain::Subtitles);
+                    sess.refresh_subtitle_metadata(search_open, &search_query);
                     sess.refresh_subtitle_issues();
-                    self.write_autosave();
-                    self.status_message = Some(format!(
+                    sess.refresh_live_captions(caption_style);
+                    converted = true;
+                }
+                if converted {
+                    self.set_status(format!(
                         "Converted subtitle timing drift ({src:.3} → {dst:.3} fps)"
                     ));
+                    return self.schedule_autosave();
                 }
                 Task::none()
             }
             SubtitleAction::MarkSyncPointA => {
+                let mut status: Option<String> = None;
                 if let Some(ref sess) = self.session
                     && let Some(ref sub) = sess.subtitles
                     && let Some(cue) = sub.active_cue()
                 {
                     self.sync_point_a = Some((cue.start, sess.playhead));
-                    self.status_message = Some(format!(
+                    status = Some(format!(
                         "Marked Sync Point A: cue {} → playhead {}",
                         cue.start.format_hms_ms(),
                         sess.playhead.format_hms_ms()
                     ));
                 }
+                if let Some(msg) = status {
+                    self.set_status(msg);
+                }
                 Task::none()
             }
             SubtitleAction::MarkSyncPointB => {
+                let mut status: Option<String> = None;
                 if let Some(ref sess) = self.session
                     && let Some(ref sub) = sess.subtitles
                     && let Some(cue) = sub.active_cue()
                 {
                     self.sync_point_b = Some((cue.start, sess.playhead));
-                    self.status_message = Some(format!(
+                    status = Some(format!(
                         "Marked Sync Point B: cue {} → playhead {}",
                         cue.start.format_hms_ms(),
                         sess.playhead.format_hms_ms()
                     ));
                 }
+                if let Some(msg) = status {
+                    self.set_status(msg);
+                }
                 Task::none()
             }
             SubtitleAction::ApplyPointSync => {
+                let search_open = self.subtitle_search_open;
+                let search_query = self.subtitle_search_query.clone();
+                let caption_style = self.caption_style;
+                let mut applied = false;
+                let mut attempted = false;
                 if let (Some((orig_a, tgt_a)), Some((orig_b, tgt_b))) =
                     (self.sync_point_a, self.sync_point_b)
                     && let Some(ref mut sess) = self.session
                     && let Some(ref mut sub) = sess.subtitles
                 {
+                    attempted = true;
                     if sub.point_sync(orig_a, tgt_a, orig_b, tgt_b) {
+                        sess.record_undo(UndoDomain::Subtitles);
+                        sess.refresh_subtitle_metadata(search_open, &search_query);
                         sess.refresh_subtitle_issues();
-                        self.sync_point_a = None;
-                        self.sync_point_b = None;
-                        self.write_autosave();
-                        self.status_message =
-                            Some("Applied 2-point linear subtitle sync (Ctrl+Z to undo)".into());
-                    } else {
-                        self.status_message = Some(
-                            "2-Point Sync requires Point B to be strictly later than Point A"
-                                .into(),
-                        );
+                        sess.refresh_live_captions(caption_style);
+                        applied = true;
                     }
+                }
+                if applied {
+                    self.sync_point_a = None;
+                    self.sync_point_b = None;
+                    self.set_status("Applied 2-point linear subtitle sync (Ctrl+Z to undo)");
+                    return self.schedule_autosave();
+                } else if attempted {
+                    self.set_status(
+                        "2-Point Sync requires Point B to be strictly later than Point A",
+                    );
                 }
                 Task::none()
             }
@@ -4655,25 +6314,50 @@ impl AppState {
                 Task::none()
             }
             SubtitleAction::ShiftAll(delta_us) => {
-                if let Some(ref mut sess) = self.session
+                let search_open = self.subtitle_search_open;
+                let search_query = self.subtitle_search_query.clone();
+                let caption_style = self.caption_style;
+                let mut shifted = false;
+                if delta_us != 0
+                    && let Some(ref mut sess) = self.session
                     && let Some(ref mut sub) = sess.subtitles
+                    && !sub.is_empty()
                 {
                     sub.shift_all(delta_us);
+                    sess.record_undo(UndoDomain::Subtitles);
+                    sess.refresh_subtitle_metadata(search_open, &search_query);
                     sess.refresh_subtitle_issues();
+                    sess.refresh_live_captions(caption_style);
+                    shifted = true;
+                }
+                if shifted {
+                    return self.schedule_autosave();
                 }
                 Task::none()
             }
             SubtitleAction::FixOverlaps => {
+                let search_open = self.subtitle_search_open;
+                let search_query = self.subtitle_search_query.clone();
+                let caption_style = self.caption_style;
+                let mut fixed = 0usize;
+                let mut ran = false;
                 if let Some(ref mut sess) = self.session
                     && let Some(ref mut sub) = sess.subtitles
                 {
-                    let fixed = sub.fix_overlaps();
-                    sess.refresh_subtitle_issues();
-                    self.status_message = Some(if fixed == 0 {
-                        "No overlapping subtitle cues found".into()
-                    } else {
-                        format!("Fixed {fixed} overlapping subtitle cue(s)")
-                    });
+                    ran = true;
+                    fixed = sub.fix_overlaps();
+                    if fixed > 0 {
+                        sess.record_undo(UndoDomain::Subtitles);
+                        sess.refresh_subtitle_metadata(search_open, &search_query);
+                        sess.refresh_subtitle_issues();
+                        sess.refresh_live_captions(caption_style);
+                    }
+                }
+                if fixed > 0 {
+                    self.set_status(format!("Fixed {fixed} overlapping subtitle cue(s)"));
+                    return self.schedule_autosave();
+                } else if ran {
+                    self.set_status("No overlapping subtitle cues found");
                 }
                 Task::none()
             }
@@ -4681,15 +6365,13 @@ impl AppState {
                 let target = if let Some(ref mut sess) = self.session
                     && !sess.subtitle_issues.is_empty()
                 {
-                    // Collect unique issue cue IDs in chronological timeline order (not numeric ID order!).
-                    let mut issue_cue_ids: Vec<u64> = Vec::new();
-                    for issue in &sess.subtitle_issues {
-                        if issue_cue_ids.last() != Some(&issue.cue_id)
-                            && !issue_cue_ids.contains(&issue.cue_id)
-                        {
-                            issue_cue_ids.push(issue.cue_id);
-                        }
-                    }
+                    // Collect unique issue cue IDs in chronological timeline order in O(M).
+                    let mut seen: HashSet<u64> = HashSet::with_capacity(sess.subtitle_issues.len());
+                    let issue_cue_ids: Vec<u64> = sess
+                        .subtitle_issues
+                        .iter()
+                        .filter_map(|i| seen.insert(i.cue_id).then_some(i.cue_id))
+                        .collect();
                     let cur_id = sess.subtitles.as_ref().and_then(|s| s.active_cue_id());
                     let next_cue_id = match cur_id
                         .and_then(|cid| issue_cue_ids.iter().position(|&id| id == cid))
@@ -4705,7 +6387,6 @@ impl AppState {
 
                     if let Some(ref mut sub) = sess.subtitles {
                         sub.set_active_cue(Some(next_cue_id));
-                        self.editing_cue = None;
                         let start = sub
                             .cues()
                             .iter()
@@ -4720,20 +6401,29 @@ impl AppState {
                     None
                 };
                 if let Some((t, detail)) = target {
+                    self.clear_inline_editors();
                     self.seek_to(t);
                     if let Some(msg) = detail {
-                        self.status_message = Some(format!("Subtitle issue: {msg}"));
+                        self.set_status(format!("Subtitle issue: {msg}"));
                     }
                 }
                 Task::none()
             }
             SubtitleAction::ToggleWhisperPanel => {
                 self.whisper_expanded = !self.whisper_expanded;
+                if !self.whisper_expanded {
+                    if matches!(self.model_download_phase, ModelDownloadPhase::Error(_)) {
+                        self.model_download_phase = ModelDownloadPhase::Idle;
+                    }
+                    if matches!(self.transcribe_phase, TranscribePhase::Error(_)) {
+                        self.transcribe_phase = TranscribePhase::Idle;
+                    }
+                }
                 Task::none()
             }
             SubtitleAction::SetWhisperPreset(preset) => {
                 self.whisper_preset = preset;
-                self.whisper_model_path = find_local_model_for_preset(preset);
+                self.whisper_model_path = find_model_in_cache(&self.local_whisper_models, preset);
                 if !matches!(
                     self.model_download_phase,
                     ModelDownloadPhase::Downloading(_)
@@ -4749,25 +6439,29 @@ impl AppState {
                     .unwrap_or(0);
                 self.whisper_language =
                     WHISPER_LANGUAGES[(idx + 1) % WHISPER_LANGUAGES.len()].to_string();
-                self.persist_prefs();
-                Task::none()
+                self.schedule_prefs_save()
             }
             SubtitleAction::ToggleWhisperGpu => {
                 self.whisper_use_gpu = !self.whisper_use_gpu;
-                self.persist_prefs();
-                Task::none()
+                self.schedule_prefs_save()
             }
-            SubtitleAction::PickWhisperModelFile => Task::perform(
-                async {
-                    rfd::AsyncFileDialog::new()
-                        .set_title("Select Local Whisper GGML Model (.bin)")
-                        .add_filter("GGML Whisper Model", &["bin"])
-                        .pick_file()
-                        .await
-                        .map(|h| h.path().to_path_buf())
-                },
-                Message::WhisperModelPicked,
-            ),
+            SubtitleAction::PickWhisperModelFile => {
+                if self.file_dialog_open || self.export_dialog_open {
+                    return Task::none();
+                }
+                self.file_dialog_open = true;
+                Task::perform(
+                    async {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Select Local Whisper GGML Model (.bin)")
+                            .add_filter("GGML Whisper Model", &["bin"])
+                            .pick_file()
+                            .await
+                            .map(|h| h.path().to_path_buf())
+                    },
+                    Message::WhisperModelPicked,
+                )
+            }
             SubtitleAction::DownloadWhisperModel => {
                 if matches!(
                     self.model_download_phase,
@@ -4785,6 +6479,7 @@ impl AppState {
                 let (cancel_tx, cancel_rx) = watch::channel(false);
                 self.model_download_progress_rx = Some(prog_rx);
                 self.model_download_cancel_tx = Some(cancel_tx);
+                self.model_download_kind = Some(WhisperDownloadKind::Model(preset));
                 self.model_download_phase =
                     ModelDownloadPhase::Downloading(ModelDownloadProgress {
                         downloaded_bytes: 0,
@@ -4798,7 +6493,7 @@ impl AppState {
                             .await
                             .map_err(|e| e.to_string())
                     },
-                    move |res| Message::WhisperModelDownloadFinished(job_id, res),
+                    move |res| Message::WhisperModelDownloadFinished(job_id, preset, res),
                 )
             }
             SubtitleAction::InstallWhisperCli => {
@@ -4817,6 +6512,7 @@ impl AppState {
                 let (cancel_tx, cancel_rx) = watch::channel(false);
                 self.model_download_progress_rx = Some(prog_rx);
                 self.model_download_cancel_tx = Some(cancel_tx);
+                self.model_download_kind = Some(WhisperDownloadKind::Cli);
                 self.model_download_phase =
                     ModelDownloadPhase::Downloading(ModelDownloadProgress {
                         downloaded_bytes: 0,
@@ -4840,7 +6536,11 @@ impl AppState {
                 }
                 self.model_download_progress_rx = None;
                 self.model_download_phase = ModelDownloadPhase::Idle;
-                self.status_message = Some("Whisper model download cancelled".into());
+                let msg = match self.model_download_kind.take() {
+                    Some(WhisperDownloadKind::Cli) => "whisper-cli install cancelled",
+                    _ => "Whisper model download cancelled",
+                };
+                self.set_status(msg);
                 Task::none()
             }
             SubtitleAction::StartTranscribe => {
@@ -4855,6 +6555,7 @@ impl AppState {
                     .active_audio_stream
                     .or_else(|| sess.info.primary_audio_track().map(|a| a.index))
                 else {
+                    self.whisper_expanded = true;
                     self.transcribe_phase =
                         TranscribePhase::Error("Media file has no audio stream.".into());
                     return Task::none();
@@ -4897,7 +6598,7 @@ impl AppState {
                 }
                 self.transcribe_progress_rx = None;
                 self.transcribe_phase = TranscribePhase::Idle;
-                self.status_message = Some("Transcription cancelled".into());
+                self.set_status("Transcription cancelled");
                 Task::none()
             }
         }
@@ -4908,7 +6609,12 @@ impl AppState {
             || self.renaming_stream.is_some()
             || self.editing_cue.is_some()
             || self.editing_translation.is_some()
-            || (self.sidebar_tab == SidebarTab::Subtitles && self.subtitle_search_open)
+            || (self.sidebar_tab == SidebarTab::Subtitles
+                && self.subtitle_search_open
+                && self
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.subtitles.as_ref().is_some_and(|t| !t.is_empty())))
     }
 
     fn handle_shortcut(&mut self, key: Key, modifiers: Modifiers) -> Task<Message> {
@@ -5008,6 +6714,7 @@ impl AppState {
                 };
                 if let Some(t) = target {
                     self.seek_to(t);
+                    self.ensure_time_visible(t);
                 }
                 Task::none()
             }
@@ -5033,13 +6740,13 @@ impl AppState {
                 "s" if ctrl => self.update(Message::SaveProjectDialog),
                 "e" if ctrl => self.update(Message::OpenExportModal),
                 "f" if ctrl => {
-                    if self
-                        .session
-                        .as_ref()
-                        .is_some_and(|s| s.subtitles.as_ref().is_some_and(|t| !t.is_empty()))
+                    if let Some(ref mut sess) = self.session
+                        && sess.subtitles.as_ref().is_some_and(|t| !t.is_empty())
                     {
                         self.sidebar_tab = SidebarTab::Subtitles;
                         self.subtitle_search_open = true;
+                        sess.refresh_subtitle_search_matches(true, &self.subtitle_search_query);
+                        sess.subtitle_scroll_y = 0.0;
                     }
                     Task::none()
                 }
@@ -5073,7 +6780,165 @@ impl AppState {
         }
     }
 
+    fn clear_inline_editors(&mut self) {
+        self.renaming_segment = None;
+        self.renaming_stream = None;
+        self.editing_cue = None;
+        self.editing_translation = None;
+    }
+
+    fn clear_subtitle_search(&mut self) {
+        self.subtitle_search_open = false;
+        self.subtitle_search_query.clear();
+        self.subtitle_replace_query.clear();
+        if let Some(ref mut sess) = self.session {
+            sess.subtitle_search_matches = None;
+            sess.subtitle_scroll_y = 0.0;
+        }
+    }
+
+    fn cancel_session_jobs(&mut self) {
+        if let Some(tx) = self.export_cancel_tx.take() {
+            let _ = tx.send(true);
+        }
+        self.export_job_id = self.export_job_id.saturating_add(1);
+        self.export_progress_rx = None;
+        self.export_phase = ExportPhase::Ready;
+
+        if let Some(tx) = self.transcribe_cancel_tx.take() {
+            let _ = tx.send(true);
+        }
+        self.transcribe_job_id = self.transcribe_job_id.saturating_add(1);
+        self.transcribe_progress_rx = None;
+        self.transcribe_phase = TranscribePhase::Idle;
+
+        if let Some(tx) = self.extract_sub_cancel_tx.take() {
+            let _ = tx.send(true);
+        }
+        self.extract_sub_job_id = self.extract_sub_job_id.saturating_add(1);
+
+        if let Some(tx) = self.detect_cancel_tx.take() {
+            let _ = tx.send(true);
+        }
+        self.detect_job_id = self.detect_job_id.saturating_add(1);
+        self.detect_busy = false;
+
+        if let Some(tx) = self.demux_cancel_tx.take() {
+            let _ = tx.send(true);
+        }
+        self.demux_job_id = self.demux_job_id.saturating_add(1);
+        self.demux_busy = false;
+    }
+
+    fn cancel_all_jobs(&mut self) {
+        self.cancel_session_jobs();
+        if let Some(tx) = self.join_cancel_tx.take() {
+            let _ = tx.send(true);
+        }
+        self.join_job_id = self.join_job_id.saturating_add(1);
+        self.join_progress_rx = None;
+
+        if let Some(tx) = self.batch_cancel_tx.take() {
+            let _ = tx.send(true);
+        }
+        self.batch_job_id = self.batch_job_id.saturating_add(1);
+        self.batch_progress_rx = None;
+
+        if let Some(tx) = self.model_download_cancel_tx.take() {
+            let _ = tx.send(true);
+        }
+        self.model_download_job_id = self.model_download_job_id.saturating_add(1);
+        self.model_download_progress_rx = None;
+        self.model_download_kind = None;
+    }
+
+    fn reset_session_scoped_state(&mut self, has_video: bool) {
+        self.clear_inline_editors();
+        self.clear_subtitle_search();
+        self.bilingual_mode = false;
+        self.sync_panel_open = false;
+        self.sync_point_a = None;
+        self.sync_point_b = None;
+        self.shorts_crop_x = 0.5;
+        self.video_effects.clear();
+        self.audio_options = AudioProcessingOptions::default();
+        self.transcode_options = TranscodeOptions::default();
+        self.export_preset = ExportPreset::LosslessCopy;
+        self.watermark = None;
+        self.export_metadata = ContainerMetadata::default();
+        self.export_write_chapters = true;
+        self.export_speed_factor = 1.0;
+        self.export_reverse = false;
+        self.export_embed_cover = false;
+        self.subtitle_export = SubtitleExportMode::None;
+        self.export_open = false;
+        self.ffmpeg_cmd_open = false;
+        self.last_segment_click = None;
+        if !has_video || self.overlay_mode != ViewportOverlayMode::Off {
+            self.overlay_mode = ViewportOverlayMode::Off;
+            self.show_vertical_guide = false;
+        }
+    }
+
+    fn has_blocking_modal_job_except_export(&self) -> bool {
+        matches!(
+            self.join_phase,
+            ExportPhase::Running(_) | ExportPhase::Cancelling
+        ) || matches!(
+            self.batch_phase,
+            BatchPhase::Running(_) | BatchPhase::Cancelling
+        )
+    }
+
+    fn has_blocking_modal_job_except_join(&self) -> bool {
+        matches!(
+            self.export_phase,
+            ExportPhase::Running(_) | ExportPhase::Cancelling
+        ) || matches!(
+            self.batch_phase,
+            BatchPhase::Running(_) | BatchPhase::Cancelling
+        )
+    }
+
+    fn has_blocking_modal_job_except_batch(&self) -> bool {
+        matches!(
+            self.export_phase,
+            ExportPhase::Running(_) | ExportPhase::Cancelling
+        ) || matches!(
+            self.join_phase,
+            ExportPhase::Running(_) | ExportPhase::Cancelling
+        )
+    }
+
+    fn play_from_current_playhead(&mut self) {
+        let Some(ref sess) = self.session else {
+            return;
+        };
+        let duration = sess.info.duration;
+        let mut start = if sess.playhead >= duration && duration > TimestampUs::ZERO {
+            TimestampUs::ZERO
+        } else {
+            sess.playhead
+        };
+        if self.preview_cuts_only {
+            match sess.cut_list.preview_kept_target(start) {
+                PreviewCutsAction::KeepPlaying => {}
+                PreviewCutsAction::JumpTo(t) => start = t,
+                PreviewCutsAction::StopAtEnd(_) => {
+                    if let Some(first) = sess.cut_list.first_kept_start() {
+                        start = first;
+                    } else {
+                        self.set_status("No kept clips enabled to preview.");
+                        return;
+                    }
+                }
+            }
+        }
+        self.start_playback_from(start);
+    }
+
     fn pause_playback(&mut self) {
+        let caption_style = self.caption_style;
         if let Some(ref mut sess) = self.session
             && sess.playing
         {
@@ -5083,6 +6948,7 @@ impl AppState {
             }
             sess.playing = false;
             sess.awaiting_scrub_frame = false;
+            sess.refresh_live_captions(caption_style);
         }
     }
 
@@ -5090,6 +6956,7 @@ impl AppState {
         let Some(tools) = self.tools.clone() else {
             return;
         };
+        let caption_style = self.caption_style;
         if let Some(ref mut sess) = self.session {
             let clamped = start.clamp(TimestampUs::ZERO, sess.info.duration.max(TimestampUs::ZERO));
             sess.clock.set_rate(self.playback_rate);
@@ -5106,8 +6973,10 @@ impl AppState {
             if let Some(ref dec) = sess.decoder {
                 dec.start_playback_epoch(clamped, epoch);
             }
+            sess.playhead = clamped;
             sess.playing = true;
             sess.awaiting_scrub_frame = false;
+            sess.refresh_live_captions(caption_style);
         }
     }
 
@@ -5155,12 +7024,15 @@ impl AppState {
         if was_playing && let Some(pos) = self.session.as_ref().map(|s| s.playhead) {
             self.start_playback_from(pos);
         }
-        self.status_message = Some(format!(
+        self.set_status(format!(
             "Monitoring audio stream #{idx} (waveform & loudness updated)"
         ));
     }
 
     fn apply_playback_rate(&mut self, rate: f64) {
+        if !rate.is_finite() {
+            return;
+        }
         let clamped = rate.clamp(0.25, 4.0);
         self.playback_rate = clamped;
         let was_playing = self.session.as_ref().is_some_and(|s| s.playing);
@@ -5175,6 +7047,7 @@ impl AppState {
     }
 
     fn seek_to(&mut self, target: TimestampUs) {
+        let caption_style = self.caption_style;
         if let Some(ref mut sess) = self.session {
             let clamped =
                 target.clamp(TimestampUs::ZERO, sess.info.duration.max(TimestampUs::ZERO));
@@ -5188,10 +7061,14 @@ impl AppState {
                 dec.request_scrub_frame(clamped);
                 sess.awaiting_scrub_frame = true;
             }
+            sess.refresh_live_captions(caption_style);
         }
     }
 
     fn zoom_around(&mut self, factor: f64, anchor: TimestampUs) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
         if let Some(ref mut sess) = self.session {
             let total = sess.info.duration.0.max(1);
             let cur_span = (sess.view_end.0 - sess.view_start.0).max(1) as f64;
@@ -5281,11 +7158,8 @@ impl AppState {
         }
     }
 
-    fn persist_prefs(&self) {
-        if cfg!(test) {
-            return;
-        }
-        let prefs = AppPreferences {
+    fn build_prefs(&self) -> AppPreferences {
+        AppPreferences {
             volume: self.volume,
             muted: self.muted,
             cut_mode: self.cut_mode,
@@ -5299,13 +7173,48 @@ impl AppState {
             whisper_use_gpu: self.whisper_use_gpu,
             filename_template: self.filename_template.clone(),
             recent_files: self.recent_files.clone(),
-        };
-        let _ = prefs.save_default();
+        }
     }
 
-    fn record_recent_file(&mut self, path: PathBuf) {
-        if path.as_os_str().is_empty() {
+    fn write_prefs_sync(&self) {
+        if cfg!(test) {
             return;
+        }
+        let _ = self.build_prefs().save_default();
+    }
+
+    fn schedule_prefs_save(&mut self) -> Task<Message> {
+        if cfg!(test) {
+            return Task::none();
+        }
+        self.prefs_dirty = true;
+        self.prefs_gen = self.prefs_gen.saturating_add(1);
+        let rev = self.prefs_gen;
+        Task::perform(
+            async move {
+                tokio::time::sleep(PREFS_DEBOUNCE).await;
+                rev
+            },
+            Message::FlushPrefs,
+        )
+    }
+
+    fn spawn_prefs_save_task(&self) -> Task<Message> {
+        if cfg!(test) {
+            return Task::none();
+        }
+        let prefs = self.build_prefs();
+        Task::perform(
+            async move {
+                let _ = tokio::task::spawn_blocking(move || prefs.save_default()).await;
+            },
+            |()| Message::Noop,
+        )
+    }
+
+    fn record_recent_file(&mut self, path: PathBuf) -> Task<Message> {
+        if path.as_os_str().is_empty() {
+            return Task::none();
         }
         self.recent_files.retain(|existing| {
             #[cfg(windows)]
@@ -5321,17 +7230,12 @@ impl AppState {
         });
         self.recent_files.insert(0, path);
         self.recent_files.truncate(MAX_RECENT_FILES);
-        self.persist_prefs();
+        self.schedule_prefs_save()
     }
 
-    fn write_autosave(&self) {
-        if cfg!(test) {
-            return;
-        }
-        let Some(ref sess) = self.session else {
-            return;
-        };
-        let project = ProjectFile {
+    fn build_project_snapshot(&self) -> Option<ProjectFile> {
+        let sess = self.session.as_ref()?;
+        Some(ProjectFile {
             version: ProjectFile::CURRENT_VERSION,
             media_path: sess.info.path.clone(),
             snap_mode: self.effective_snap_mode(),
@@ -5339,46 +7243,200 @@ impl AppState {
             export_container: Some(self.export_container.clone()),
             selected_streams: sess.selected_streams.iter().copied().collect(),
             cut_list: sess.cut_list.clone(),
-            subtitles: sess.subtitles.clone(),
+            subtitles: sess
+                .subtitles
+                .as_ref()
+                .map(SubtitleTrack::clone_without_history),
             metadata: self.export_metadata.clone(),
             chapters: sess.chapters.clone(),
             external_tracks: sess.external_tracks.clone(),
             stream_overrides: sess.stream_overrides.clone(),
-        };
-        if let Ok(json) = project.to_json_pretty() {
-            let path = default_autosave_path();
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let tmp = path.with_extension("json.tmp");
-            if std::fs::write(&tmp, json.as_bytes()).is_ok()
-                && std::fs::rename(&tmp, &path).is_err()
-            {
-                let _ = std::fs::remove_file(&path);
-                let _ = std::fs::rename(&tmp, &path);
-            }
+        })
+    }
+
+    fn write_autosave_sync(&self) {
+        if cfg!(test) {
+            return;
         }
+        let Some(project) = self.build_project_snapshot() else {
+            return;
+        };
+        write_project_atomic(&default_autosave_path(), &project);
+    }
+
+    fn schedule_autosave(&mut self) -> Task<Message> {
+        if cfg!(test) || self.session.is_none() {
+            return Task::none();
+        }
+        self.autosave_dirty = true;
+        self.autosave_gen = self.autosave_gen.saturating_add(1);
+        let rev = self.autosave_gen;
+        Task::perform(
+            async move {
+                tokio::time::sleep(AUTOSAVE_DEBOUNCE).await;
+                rev
+            },
+            Message::FlushAutosave,
+        )
+    }
+
+    fn spawn_autosave_task(&self) -> Task<Message> {
+        if cfg!(test) {
+            return Task::none();
+        }
+        let Some(project) = self.build_project_snapshot() else {
+            return Task::none();
+        };
+        Task::perform(
+            async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    write_project_atomic(&default_autosave_path(), &project);
+                })
+                .await;
+            },
+            |()| Message::Noop,
+        )
     }
 
     fn clear_autosave_file(&mut self) {
         self.recoverable_autosave = None;
+        self.autosave_dirty = false;
+        self.autosave_gen = self.autosave_gen.saturating_add(1);
         if cfg!(test) {
             return;
         }
         let _ = std::fs::remove_file(default_autosave_path());
     }
 
-    fn undo_redo_labels(&self) -> (Option<&'static str>, Option<&'static str>) {
-        let is_sub_undo = self.sidebar_tab == SidebarTab::Subtitles
-            && self.session.as_ref().is_some_and(|s| s.subtitles.is_some());
-        match self.session.as_ref() {
-            Some(s) if is_sub_undo => {
-                let sub = s.subtitles.as_ref().expect("checked is_some");
-                (sub.undo_label(), sub.redo_label())
-            }
-            Some(s) => (s.cut_list.undo_label(), s.cut_list.redo_label()),
-            None => (None, None),
+    fn refresh_ffmpeg_cmd_preview_if_open(&mut self) {
+        if !self.export_open || !self.ffmpeg_cmd_open {
+            return;
         }
+        let Some(ref mut sess) = self.session else {
+            return;
+        };
+        let has_subtitles = sess.subtitles.as_ref().is_some_and(|t| !t.is_empty());
+        let source_stem = sess
+            .info
+            .path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("clip");
+        let ext = self
+            .export_preset
+            .fixed_extension()
+            .unwrap_or(self.export_container.as_str());
+        let preview_out = sess
+            .info
+            .path
+            .with_file_name(format!("{source_stem}_snipmux.{ext}"));
+        let preview_smart = (self.cut_mode == CutMode::SmartCut)
+            .then(|| sess.cut_list.smart_cut_plans(&sess.info.keyframes));
+        // `build_ffmpeg_command_preview` only inspects whether subtitles are non-empty,
+        // so pass a 1-cue placeholder instead of cloning thousands of cues or undo history.
+        let placeholder_sub = has_subtitles.then(|| {
+            let mut t = SubtitleTrack::new(
+                sess.subtitles
+                    .as_ref()
+                    .map_or(SubtitleFormat::Srt, |s| s.format),
+            );
+            let _ = t.add_cue(
+                TimestampUs::ZERO,
+                TimestampUs::from_millis(1_000),
+                "preview",
+            );
+            t
+        });
+        let preview_req = ExportRequest {
+            input: sess.info.path.clone(),
+            output: preview_out,
+            segments: sess.cached_effective_segments.clone(),
+            smart_cut_plans: preview_smart,
+            smart_cut_hints: SmartCutCodecHints::from_media_info(&sess.info),
+            selected_streams: sess.selected_streams.iter().copied().collect(),
+            mode: self.export_mode,
+            subtitles: placeholder_sub,
+            subtitle_export: if has_subtitles {
+                self.subtitle_export
+            } else {
+                SubtitleExportMode::None
+            },
+            caption_style: self.caption_style,
+            export_preset: self.export_preset,
+            metadata: self.export_metadata.clone(),
+            chapters: if self.export_write_chapters {
+                sess.chapters.clone()
+            } else {
+                Vec::new()
+            },
+            filename_template: self.filename_template.clone(),
+            shorts_crop_x: self.shorts_crop_x,
+            video_effects: self.video_effects.clone(),
+            audio_options: self.audio_options.clone(),
+            use_hw_encode: self.hw_encode,
+            speed_factor: self.export_speed_factor,
+            reverse: self.export_reverse,
+            cover_frame_pts: self.export_embed_cover.then_some(sess.playhead),
+            external_tracks: sess.external_tracks.clone(),
+            stream_overrides: sess.stream_overrides.clone(),
+            transcode: self.transcode_options.clone(),
+            custom_caption_style: (self.caption_style == CaptionStylePreset::Custom)
+                .then(|| self.custom_caption_style.clone()),
+            watermark: self.watermark.clone(),
+        };
+        sess.cached_ffmpeg_cmd =
+            build_ffmpeg_command_preview(&preview_req, self.detected_hw_encoders);
+    }
+
+    fn undo_redo_labels(&self) -> (Option<&'static str>, Option<&'static str>) {
+        let Some(sess) = self.session.as_ref() else {
+            return (None, None);
+        };
+        let undo_label = match sess.undo_history.back().copied() {
+            Some(UndoDomain::CutList) => sess.cut_list.undo_label(),
+            Some(UndoDomain::Subtitles) => sess.subtitles.as_ref().and_then(|s| s.undo_label()),
+            Some(UndoDomain::Both) => sess
+                .cut_list
+                .undo_label()
+                .or_else(|| sess.subtitles.as_ref().and_then(|s| s.undo_label())),
+            None => {
+                let is_sub_tab =
+                    self.sidebar_tab == SidebarTab::Subtitles && sess.subtitles.is_some();
+                if is_sub_tab {
+                    sess.subtitles
+                        .as_ref()
+                        .and_then(|s| s.undo_label())
+                        .or_else(|| sess.cut_list.undo_label())
+                } else {
+                    sess.cut_list
+                        .undo_label()
+                        .or_else(|| sess.subtitles.as_ref().and_then(|s| s.undo_label()))
+                }
+            }
+        };
+        let redo_label = match sess.redo_history.back().copied() {
+            Some(UndoDomain::CutList) => sess.cut_list.redo_label(),
+            Some(UndoDomain::Subtitles) => sess.subtitles.as_ref().and_then(|s| s.redo_label()),
+            Some(UndoDomain::Both) => sess
+                .cut_list
+                .redo_label()
+                .or_else(|| sess.subtitles.as_ref().and_then(|s| s.redo_label())),
+            None => {
+                let is_sub_tab =
+                    self.sidebar_tab == SidebarTab::Subtitles && sess.subtitles.is_some();
+                if is_sub_tab {
+                    sess.subtitles
+                        .as_ref()
+                        .and_then(|s| s.redo_label())
+                        .or_else(|| sess.cut_list.redo_label())
+                } else {
+                    sess.cut_list
+                        .redo_label()
+                        .or_else(|| sess.subtitles.as_ref().and_then(|s| s.redo_label()))
+                }
+            }
+        };
+        (undo_label, redo_label)
     }
 
     pub fn view(&self) -> Element<'_, Message> {
@@ -5445,6 +7503,8 @@ impl AppState {
                 sidebar_tab: self.sidebar_tab,
                 show_thumbnails: self.show_timeline_thumbnails,
                 show_vertical_guide: self.show_vertical_guide,
+                detect_busy: self.detect_busy,
+                demux_busy: self.demux_busy,
                 recent_files: &self.recent_files,
                 open_menu: self.open_menu,
             };
@@ -5462,6 +7522,7 @@ impl AppState {
         if self.join_open {
             layers.push(join_modal::view(
                 &self.join_items,
+                &self.join_compat,
                 &self.join_container,
                 self.join_reencode,
                 self.join_probing_count,
@@ -5484,18 +7545,8 @@ impl AppState {
         if self.export_open
             && let Some(ref sess) = self.session
         {
-            let eff = sess
-                .cut_list
-                .effective_cut_ranges(&sess.info.keyframes, self.effective_snap_mode());
-            let smart_edges = if self.cut_mode == CutMode::SmartCut {
-                sess.cut_list
-                    .smart_cut_plans(&sess.info.keyframes)
-                    .iter()
-                    .filter(|p| p.leading_reencode.is_some())
-                    .count()
-            } else {
-                0
-            };
+            let eff = &sess.cached_effective_segments;
+            let smart_edges = sess.cached_smart_edges;
             let has_subtitles = sess.subtitles.as_ref().is_some_and(|t| !t.is_empty());
             let kept_us: i64 = eff.iter().map(|s| s.effective_duration().0).sum();
             let estimated_bytes = estimate_export_bytes(
@@ -5516,62 +7567,15 @@ impl AppState {
                 .iter()
                 .filter(|t| t.kind == TrackKind::Audio && sess.selected_streams.contains(&t.index))
                 .count();
-            let ffmpeg_preview = self.ffmpeg_cmd_open.then(|| {
-                let ext = self
-                    .export_preset
-                    .fixed_extension()
-                    .unwrap_or(self.export_container.as_str());
-                let preview_out = sess
-                    .info
-                    .path
-                    .with_file_name(format!("{source_stem}_snipmux.{ext}"));
-                let preview_smart = (self.cut_mode == CutMode::SmartCut)
-                    .then(|| sess.cut_list.smart_cut_plans(&sess.info.keyframes));
-                let preview_req = ExportRequest {
-                    input: sess.info.path.clone(),
-                    output: preview_out,
-                    segments: eff.clone(),
-                    smart_cut_plans: preview_smart,
-                    smart_cut_hints: SmartCutCodecHints::from_media_info(&sess.info),
-                    selected_streams: sess.selected_streams.iter().copied().collect(),
-                    mode: self.export_mode,
-                    subtitles: has_subtitles.then(|| sess.subtitles.clone()).flatten(),
-                    subtitle_export: if has_subtitles {
-                        self.subtitle_export
-                    } else {
-                        SubtitleExportMode::None
-                    },
-                    caption_style: self.caption_style,
-                    export_preset: self.export_preset,
-                    metadata: self.export_metadata.clone(),
-                    chapters: if self.export_write_chapters {
-                        sess.chapters.clone()
-                    } else {
-                        Vec::new()
-                    },
-                    filename_template: self.filename_template.clone(),
-                    shorts_crop_x: self.shorts_crop_x,
-                    video_effects: self.video_effects.clone(),
-                    audio_options: self.audio_options.clone(),
-                    use_hw_encode: self.hw_encode,
-                    speed_factor: self.export_speed_factor,
-                    reverse: self.export_reverse,
-                    cover_frame_pts: self.export_embed_cover.then_some(sess.playhead),
-                    external_tracks: sess.external_tracks.clone(),
-                    stream_overrides: sess.stream_overrides.clone(),
-                    transcode: self.transcode_options.clone(),
-                    custom_caption_style: (self.caption_style == CaptionStylePreset::Custom)
-                        .then(|| self.custom_caption_style.clone()),
-                    watermark: self.watermark.clone(),
-                };
-                build_ffmpeg_command_preview(&preview_req, self.detected_hw_encoders)
-            });
+            let ffmpeg_preview = self
+                .ffmpeg_cmd_open
+                .then_some(sess.cached_ffmpeg_cmd.as_str());
 
             let modal = export_modal::view(
-                &eff,
+                eff,
                 self.cut_mode,
                 smart_edges,
-                sess.selected_streams.len(),
+                sess.selected_streams.len() + sess.external_tracks.len(),
                 selected_audio_count,
                 sess.has_selected_video(),
                 self.export_mode,
@@ -5611,19 +7615,18 @@ impl AppState {
     }
 
     fn view_status_bar(&self) -> Element<'_, Message> {
-        let raw_status = self
-            .status_message
-            .as_deref()
-            .or(self.tool_error.as_deref())
-            .unwrap_or("Ready — drop MP4, MKV, MOV, WebM, TS, .snipmux.json, or .srt/.vtt/.ass");
-        let single_line = raw_status.replace(['\r', '\n'], " ");
-        let display_status = if single_line.chars().count() > 110 {
-            let mut s: String = single_line.chars().take(108).collect();
-            s.push('…');
-            s
-        } else {
-            single_line
-        };
+        const DEFAULT_STATUS: &str =
+            "Ready — drop MP4, MKV, MOV, WebM, TS, .snipmux.json, or .srt/.vtt/.ass";
+        let display_status: &str =
+            if self.status_message.is_some() && !self.sanitized_status.is_empty() {
+                &self.sanitized_status
+            } else if let Some(ref raw) = self.status_message {
+                raw.as_str()
+            } else if let Some(ref err) = self.tool_error {
+                err.as_str()
+            } else {
+                DEFAULT_STATUS
+            };
 
         let status_dot = container(text(""))
             .width(Length::Fixed(6.0))
@@ -5653,29 +7656,6 @@ impl AppState {
         .align_y(Alignment::Center);
 
         if let Some(ref sess) = self.session {
-            let mut specs = Vec::new();
-            if let Some(v) = sess.info.primary_video_track() {
-                specs.push(v.codec_name.to_ascii_uppercase());
-                if let (Some(w), Some(h)) = (v.width, v.height) {
-                    specs.push(format!("{w}×{h}"));
-                }
-                let fps = sess.info.fps();
-                if fps > 0.0 {
-                    specs.push(format!("{fps:.2} fps"));
-                }
-            } else if let Some(a) = sess.info.primary_audio_track() {
-                specs.push(a.codec_name.to_ascii_uppercase());
-                if let Some(sr) = a.sample_rate {
-                    specs.push(format!("{:.1} kHz", sr as f64 / 1000.0));
-                }
-            }
-            let src_tag = match sess.info.probe_source {
-                ProbeSource::PureRustMp4 => "MP4 Native",
-                ProbeSource::PureRustMkv => "MKV Native",
-                ProbeSource::Ffprobe => "ffprobe",
-            };
-            specs.push(src_tag.to_string());
-
             if let Some(stats) = sess
                 .latest_waveform
                 .as_ref()
@@ -5715,7 +7695,7 @@ impl AppState {
             }
 
             bar = bar.push(
-                text(specs.join(" · "))
+                text(&sess.specs_summary)
                     .size(10.5)
                     .font(Font::MONOSPACE)
                     .color(theme::TEXT_MUTED),
@@ -6176,50 +8156,23 @@ impl AppState {
             .into()
         };
 
-        let active_cues: Vec<LiveCaptionCue> = sess
-            .subtitles
-            .as_ref()
-            .map(|sub| {
-                sub.active_cues_at(sess.playhead)
-                    .into_iter()
-                    .filter_map(|c| {
-                        let cleaned = strip_markup_tags(&c.text);
-                        if cleaned.trim().is_empty() {
-                            return None;
-                        }
-                        let words: Vec<String> = if !c.words.is_empty() {
-                            c.words.iter().map(|w| w.text.clone()).collect()
-                        } else {
-                            cleaned.split_whitespace().map(str::to_string).collect()
-                        };
-                        let active_word_idx = c.active_word_index_at(sess.playhead);
-                        let translation = c
-                            .translation
-                            .as_deref()
-                            .map(strip_markup_tags)
-                            .filter(|s| !s.trim().is_empty());
-                        Some(LiveCaptionCue {
-                            text: cleaned,
-                            translation,
-                            words,
-                            active_word_idx,
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
         // Layer interactive crop/blur/9:16 overlay and live WYSIWYG captions cleanly over video.
         let mut vp_layers: Vec<Element<'a, Message>> = vec![video];
         let show_overlay =
             self.overlay_mode != ViewportOverlayMode::Off || !self.video_effects.is_empty();
         if has_video && show_overlay {
             let vid_aspect = sess
-                .info
-                .primary_video_track()
-                .and_then(|v| v.width.zip(v.height))
-                .filter(|&(w, h)| w > 0 && h > 0)
-                .map(|(w, h)| w as f32 / h as f32)
+                .latest_frame
+                .as_ref()
+                .filter(|f| f.width > 0 && f.height > 0)
+                .map(|f| f.width as f32 / f.height as f32)
+                .or_else(|| {
+                    sess.info
+                        .primary_video_track()
+                        .and_then(|v| v.width.zip(v.height))
+                        .filter(|&(w, h)| w > 0 && h > 0)
+                        .map(|(w, h)| w as f32 / h as f32)
+                })
                 .unwrap_or(16.0 / 9.0);
             vp_layers.push(crop_guide::view(
                 self.overlay_mode,
@@ -6229,9 +8182,9 @@ impl AppState {
                 Message::CropGuide,
             ));
         }
-        if !active_cues.is_empty() {
+        if !sess.live_caption_cache.cues.is_empty() {
             let caption_box: Element<'a, Message> = render_wysiwyg_caption(
-                &active_cues,
+                &sess.live_caption_cache,
                 self.caption_style,
                 &self.custom_caption_style,
             );
@@ -6297,22 +8250,12 @@ impl AppState {
             .style(theme::video_well);
 
         // --- NLE Transport Deck (3 balanced zones: Timecode | Playback & Cut | Zoom) ---
-        let show_hours = sess.info.duration.0 >= 3_600_000_000;
-        let fmt_tc = |t: TimestampUs| {
-            let full = t.format_hms_ms();
-            if show_hours {
-                full
-            } else {
-                full.strip_prefix("00:").unwrap_or(&full).to_string()
-            }
-        };
-
         let mut tc_zone = row![
-            text(fmt_tc(sess.playhead))
+            text(format_tc_short(sess.playhead, sess.show_hours))
                 .size(12)
                 .font(theme::FONT_MONO_SEMIBOLD)
                 .color(theme::TEXT_PRIMARY),
-            text(format!("/ {}", fmt_tc(sess.info.duration)))
+            text(&sess.duration_label)
                 .size(11)
                 .font(Font::MONOSPACE)
                 .color(theme::TEXT_MUTED),
@@ -6810,6 +8753,7 @@ impl AppState {
             SidebarTab::Segments => segment_list::view(
                 &sess.cut_list,
                 &sess.info.keyframes,
+                &sess.cached_effective_segments,
                 self.cut_mode,
                 sess.chapters.len(),
                 has_video,
@@ -6817,12 +8761,22 @@ impl AppState {
                 self.detect_busy,
                 self.silence_cfg,
                 renaming_ref,
+                sess.segment_scroll_y,
+                sess.segment_viewport_h,
                 Message::Segment,
             ),
             SidebarTab::Subtitles => subtitle_panel::view(
                 sess.subtitles.as_ref(),
                 &sess.subtitle_issues,
                 &sess.subtitle_issue_ids,
+                SubtitlePanelCache {
+                    filler_count: sess.subtitle_filler_count,
+                    has_word_timings: sess.subtitle_has_word_timings,
+                    has_translations: sess.subtitle_has_translations,
+                    matching_ids: sess.subtitle_search_matches.as_ref(),
+                    scroll_offset_y: sess.subtitle_scroll_y,
+                    viewport_height: sess.subtitle_viewport_h,
+                },
                 embedded_sub_stream,
                 sess.info.primary_audio_track().is_some(),
                 editing_cue_ref,
@@ -6892,30 +8846,18 @@ impl AppState {
 }
 
 struct LiveCaptionCue {
-    text: String,
-    translation: Option<String>,
     words: Vec<String>,
     active_word_idx: Option<usize>,
 }
 
 fn render_wysiwyg_caption<'a, Message: 'a>(
-    cues: &[LiveCaptionCue],
+    cache: &'a LiveCaptionCache,
     style: CaptionStylePreset,
     custom: &CustomCaptionStyle,
 ) -> Element<'a, Message> {
-    let combined = cues
-        .iter()
-        .map(|c| c.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let combined_translation = cues
-        .iter()
-        .filter_map(|c| c.translation.as_deref())
-        .collect::<Vec<_>>()
-        .join("\n");
     let primary: Element<'a, Message> = match style {
         CaptionStylePreset::BroadcastClean => container(
-            text(combined)
+            text(&cache.combined_text)
                 .size(15.5)
                 .font(theme::FONT_UI_MEDIUM)
                 .color(Color::WHITE)
@@ -6927,7 +8869,7 @@ fn render_wysiwyg_caption<'a, Message: 'a>(
         CaptionStylePreset::ShortsBoldYellow => {
             let gold = Color::from_rgb(1.0, 0.90, 0.14);
             container(
-                text(combined.to_uppercase())
+                text(&cache.combined_upper)
                     .size(18.0)
                     .font(theme::FONT_UI_SEMIBOLD)
                     .color(gold)
@@ -6951,17 +8893,12 @@ fn render_wysiwyg_caption<'a, Message: 'a>(
             let gold = Color::from_rgb(1.0, 0.90, 0.14);
             let upcoming = Color::from_rgba(0.92, 0.95, 0.98, 0.58);
             let mut spans_vec: Vec<iced::widget::text::Span<'a, ()>> = Vec::new();
-            for (ci, cue) in cues.iter().enumerate() {
+            for (ci, cue) in cache.cues.iter().enumerate() {
                 if ci > 0 {
                     spans_vec.push(span("\n"));
                 }
                 let active_idx = cue.active_word_idx.unwrap_or(0);
                 for (wi, word) in cue.words.iter().enumerate() {
-                    let piece = if wi + 1 < cue.words.len() {
-                        format!("{word} ")
-                    } else {
-                        word.clone()
-                    };
                     let color = if wi == active_idx {
                         gold
                     } else if wi < active_idx {
@@ -6969,11 +8906,15 @@ fn render_wysiwyg_caption<'a, Message: 'a>(
                     } else {
                         upcoming
                     };
-                    spans_vec.push(span(piece).color(color).font(if wi == active_idx {
+                    let font = if wi == active_idx {
                         theme::FONT_UI_SEMIBOLD
                     } else {
                         theme::FONT_UI_MEDIUM
-                    }));
+                    };
+                    spans_vec.push(span(word.as_str()).color(color).font(font));
+                    if wi + 1 < cue.words.len() {
+                        spans_vec.push(span(" ").color(color).font(font));
+                    }
                 }
             }
             container(rich_text(spans_vec).size(17.5).align_x(Alignment::Center))
@@ -6992,7 +8933,7 @@ fn render_wysiwyg_caption<'a, Message: 'a>(
                 .into()
         }
         CaptionStylePreset::MinimalMono => container(
-            text(combined)
+            text(&cache.combined_text)
                 .size(13.5)
                 .font(theme::FONT_MONO_MEDIUM)
                 .color(Color::from_rgb(0.91, 0.96, 0.99))
@@ -7029,7 +8970,7 @@ fn render_wysiwyg_caption<'a, Message: 'a>(
             let has_box = custom.background_box;
             let outline_w = (custom.outline_width as f32 * 0.35).clamp(0.0, 2.5);
             container(
-                text(combined)
+                text(&cache.combined_text)
                     .size(preview_size)
                     .font(font)
                     .color(text_color)
@@ -7058,11 +8999,11 @@ fn render_wysiwyg_caption<'a, Message: 'a>(
             .into()
         }
     };
-    if combined_translation.is_empty() {
+    if cache.combined_translation.is_empty() {
         return primary;
     }
     let secondary = container(
-        text(combined_translation)
+        text(&cache.combined_translation)
             .size(13.0)
             .font(theme::FONT_UI_MEDIUM)
             .color(theme::ACCENT_ICE)
@@ -7076,6 +9017,30 @@ fn render_wysiwyg_caption<'a, Message: 'a>(
         .into()
 }
 
+fn write_project_atomic(path: &std::path::Path, project: &ProjectFile) {
+    let Ok(json) = project.to_json_pretty() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let pid = std::process::id();
+    let tmp = path.with_extension(format!("json.{pid}.tmp"));
+    if std::fs::write(&tmp, json.as_bytes()).is_ok() && std::fs::rename(&tmp, path).is_err() {
+        let bak = path.with_extension(format!("json.{pid}.bak"));
+        let _ = std::fs::remove_file(&bak);
+        let moved_old = std::fs::rename(path, &bak).is_ok();
+        if std::fs::rename(&tmp, path).is_ok() {
+            if moved_old {
+                let _ = std::fs::remove_file(&bak);
+            }
+        } else if moved_old {
+            let _ = std::fs::rename(&bak, path);
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 fn open_folder_in_os(dir: &std::path::Path) {
     #[cfg(windows)]
     {
@@ -7083,11 +9048,19 @@ fn open_folder_in_os(dir: &std::path::Path) {
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+        if let Ok(mut child) = std::process::Command::new("xdg-open").arg(dir).spawn() {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("open").arg(dir).spawn();
+        if let Ok(mut child) = std::process::Command::new("open").arg(dir).spawn() {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
     }
 }
 
@@ -8242,5 +10215,375 @@ mod tests {
             ExportModalAction::ToggleFfmpegCommandDrawer,
         ));
         assert!(app.ffmpeg_cmd_open);
+    }
+
+    #[tokio::test]
+    async fn test_unified_chronological_undo_redo_across_domains() {
+        let mut app = AppState::boot(None).0;
+        let seq = app.open_seq;
+        let _ = app.update(Message::MediaProbed(seq, Ok(sample_media_info())));
+
+        let mut sub = SubtitleTrack::new(SubtitleFormat::Srt);
+        let id1 = sub
+            .add_cue(
+                TimestampUs::from_millis(1_000),
+                TimestampUs::from_millis(2_500),
+                "Hello world",
+            )
+            .unwrap();
+        let _id2 = sub
+            .add_cue(
+                TimestampUs::from_millis(4_000),
+                TimestampUs::from_millis(5_000),
+                "um",
+            )
+            .unwrap();
+        let _id3 = sub
+            .add_cue(
+                TimestampUs::from_millis(6_000),
+                TimestampUs::from_millis(8_000),
+                "Goodbye world",
+            )
+            .unwrap();
+        {
+            let sess = app.session.as_mut().unwrap();
+            sess.subtitles = Some(sub);
+            sess.refresh_subtitle_metadata(false, "");
+            sess.refresh_subtitle_issues();
+        }
+        let _ = app.update(Message::SelectSidebarTab(SidebarTab::Subtitles));
+
+        // 1) CutCueFromVideo modifies BOTH cut_list and subtitles; single Undo reverts BOTH.
+        assert_eq!(app.session.as_ref().unwrap().cut_list.segments().len(), 1);
+        assert_eq!(
+            app.session
+                .as_ref()
+                .unwrap()
+                .subtitles
+                .as_ref()
+                .unwrap()
+                .len(),
+            3
+        );
+        let _ = app.update(Message::Subtitle(SubtitleAction::CutCueFromVideo(id1)));
+        assert_eq!(app.session.as_ref().unwrap().cut_list.segments().len(), 2);
+        assert_eq!(
+            app.session
+                .as_ref()
+                .unwrap()
+                .subtitles
+                .as_ref()
+                .unwrap()
+                .len(),
+            2
+        );
+        let _ = app.update(Message::Undo);
+        assert_eq!(app.session.as_ref().unwrap().cut_list.segments().len(), 1);
+        assert_eq!(
+            app.session
+                .as_ref()
+                .unwrap()
+                .subtitles
+                .as_ref()
+                .unwrap()
+                .len(),
+            3
+        );
+        let _ = app.update(Message::Redo);
+        assert_eq!(app.session.as_ref().unwrap().cut_list.segments().len(), 2);
+        assert_eq!(
+            app.session
+                .as_ref()
+                .unwrap()
+                .subtitles
+                .as_ref()
+                .unwrap()
+                .len(),
+            2
+        );
+        let _ = app.update(Message::Undo);
+        assert_eq!(app.session.as_ref().unwrap().cut_list.segments().len(), 1);
+        assert_eq!(
+            app.session
+                .as_ref()
+                .unwrap()
+                .subtitles
+                .as_ref()
+                .unwrap()
+                .len(),
+            3
+        );
+
+        // 2) CutFillerCues modifies BOTH cut_list and subtitles; single Undo reverts BOTH.
+        let _ = app.update(Message::Subtitle(SubtitleAction::CutFillerCues));
+        assert_eq!(app.session.as_ref().unwrap().cut_list.segments().len(), 2);
+        assert_eq!(
+            app.session
+                .as_ref()
+                .unwrap()
+                .subtitles
+                .as_ref()
+                .unwrap()
+                .len(),
+            2
+        );
+        let _ = app.update(Message::Undo);
+        assert_eq!(app.session.as_ref().unwrap().cut_list.segments().len(), 1);
+        assert_eq!(
+            app.session
+                .as_ref()
+                .unwrap()
+                .subtitles
+                .as_ref()
+                .unwrap()
+                .len(),
+            3
+        );
+
+        // 3) KeepSpokenRanges while on Subtitles tab modifies CutList; Undo reverts CutList.
+        let _ = app.update(Message::Subtitle(SubtitleAction::KeepSpokenRanges));
+        assert!(app.session.as_ref().unwrap().cut_list.segments().len() > 1);
+        let _ = app.update(Message::Undo);
+        assert_eq!(app.session.as_ref().unwrap().cut_list.segments().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_inline_editor_and_search_shortcut_deadlock_regressions() {
+        let mut app = AppState::boot(None).0;
+        let seq = app.open_seq;
+        let _ = app.update(Message::MediaProbed(seq, Ok(sample_media_info())));
+
+        let mut sub = SubtitleTrack::new(SubtitleFormat::Srt);
+        let cue_id = sub
+            .add_cue(
+                TimestampUs::from_millis(1_000),
+                TimestampUs::from_millis(3_000),
+                "Only cue",
+            )
+            .unwrap();
+        {
+            let sess = app.session.as_mut().unwrap();
+            sess.subtitles = Some(sub);
+            sess.refresh_subtitle_metadata(false, "");
+        }
+
+        // Open search bar on Subtitles tab -> typing mode active.
+        let _ = app.update(Message::SelectSidebarTab(SidebarTab::Subtitles));
+        let _ = app.update(Message::Subtitle(SubtitleAction::ToggleSearchBar));
+        assert!(app.is_typing_in_input());
+
+        // Clearing track closes search bar so shortcuts are never deadlocked.
+        let _ = app.update(Message::Subtitle(SubtitleAction::ClearTrack));
+        assert!(!app.subtitle_search_open);
+        assert!(!app.is_typing_in_input());
+
+        // Undo brings cue back; opening search and deleting the last cue also clears search.
+        let _ = app.update(Message::Undo);
+        let _ = app.update(Message::Subtitle(SubtitleAction::ToggleSearchBar));
+        assert!(app.is_typing_in_input());
+        let _ = app.update(Message::Subtitle(SubtitleAction::DeleteCue(cue_id)));
+        assert!(!app.subtitle_search_open);
+        assert!(!app.is_typing_in_input());
+
+        // Translation inline edit is cleared on JumpToCue and SelectSidebarTab.
+        let _ = app.update(Message::Undo);
+        let _ = app.update(Message::Subtitle(SubtitleAction::StartEditTranslation(
+            cue_id,
+        )));
+        assert!(app.editing_translation.is_some());
+        assert!(app.is_typing_in_input());
+        let _ = app.update(Message::Subtitle(SubtitleAction::JumpToCue(
+            cue_id,
+            TimestampUs::from_millis(1_000),
+        )));
+        assert!(app.editing_translation.is_none());
+        assert!(!app.is_typing_in_input());
+
+        let _ = app.update(Message::Subtitle(SubtitleAction::StartEditTranslation(
+            cue_id,
+        )));
+        let _ = app.update(Message::SelectSidebarTab(SidebarTab::Segments));
+        assert!(app.editing_translation.is_none());
+        assert!(!app.is_typing_in_input());
+    }
+
+    #[tokio::test]
+    async fn test_session_scoped_state_reset_on_new_file_and_close_media() {
+        let mut app = AppState::boot(None).0;
+        let seq = app.open_seq;
+        let _ = app.update(Message::MediaProbed(seq, Ok(sample_media_info())));
+
+        // Dirty every session-scoped field.
+        let _ = app.update(Message::ExportModal(ExportModalAction::SetPreset(
+            ExportPreset::Discord10MB,
+        )));
+        let _ = app.update(Message::WatermarkImagePicked(Some(PathBuf::from(
+            "watermark.png",
+        ))));
+        let _ = app.update(Message::ExportModal(
+            ExportModalAction::ToggleMixAudioTracks(true),
+        ));
+        let _ = app.update(Message::ExportModal(ExportModalAction::ToggleVoiceDenoise(
+            true,
+        )));
+        let _ = app.update(Message::ExportModal(
+            ExportModalAction::ToggleNormalizeLufs(true),
+        ));
+        let _ = app.update(Message::ExportModal(ExportModalAction::SetMetadataTitle(
+            "Old Video".into(),
+        )));
+        let _ = app.update(Message::ExportModal(ExportModalAction::SetSpeedFactor(2.0)));
+        let _ = app.update(Message::ExportModal(ExportModalAction::ToggleReverse(true)));
+        let _ = app.update(Message::ExportModal(
+            ExportModalAction::ToggleEmbedCoverFrame(true),
+        ));
+        let _ = app.update(Message::Subtitle(SubtitleAction::ToggleBilingualMode));
+        let _ = app.update(Message::Subtitle(SubtitleAction::ToggleSyncPanel));
+        let _ = app.update(Message::ToggleVerticalGuide);
+        assert!(app.show_vertical_guide);
+        assert_eq!(app.overlay_mode, ViewportOverlayMode::Guide9x16);
+
+        // Open an audio-only file -> all session-scoped state must reset cleanly.
+        let mut audio_only = sample_media_info();
+        audio_only.path = PathBuf::from("podcast.wav");
+        audio_only.tracks.retain(|t| t.kind == TrackKind::Audio);
+        let seq2 = app.open_seq;
+        let _ = app.update(Message::MediaProbed(seq2, Ok(audio_only)));
+
+        assert_eq!(app.export_preset, ExportPreset::LosslessCopy);
+        assert!(app.watermark.is_none());
+        assert!(!app.audio_options.mix_audio_tracks);
+        assert!(!app.audio_options.voice_denoise);
+        assert!(!app.audio_options.normalize_lufs);
+        assert!(app.export_metadata.title.is_empty());
+        assert!((app.export_speed_factor - 1.0).abs() < 1e-6);
+        assert!(!app.export_reverse);
+        assert!(!app.export_embed_cover);
+        assert!(!app.bilingual_mode);
+        assert!(!app.sync_panel_open);
+        assert!(!app.show_vertical_guide);
+        assert_eq!(app.overlay_mode, ViewportOverlayMode::Off);
+
+        // Dirty again and verify CloseMedia also resets everything.
+        let _ = app.update(Message::WatermarkImagePicked(Some(PathBuf::from(
+            "logo.png",
+        ))));
+        let _ = app.update(Message::CloseMedia);
+        assert!(app.session.is_none());
+        assert!(app.watermark.is_none());
+        assert_eq!(app.export_preset, ExportPreset::LosslessCopy);
+    }
+
+    #[tokio::test]
+    async fn test_stale_async_guards_edge_cases_and_idle_tick() {
+        let mut app = AppState::boot(None).0;
+        let seq = app.open_seq;
+        let _ = app.update(Message::MediaProbed(seq, Ok(sample_media_info())));
+
+        // 1) Stale DemuxFinished from an older session_id or job_id must not clear demux_busy.
+        let active_sid = app.session_id;
+        app.demux_busy = true;
+        app.demux_job_id = 5;
+        let _ = app.update(Message::DemuxFinished(
+            active_sid.saturating_sub(1),
+            5,
+            Ok(vec![]),
+        ));
+        assert!(app.demux_busy);
+        let _ = app.update(Message::DemuxFinished(active_sid, 4, Ok(vec![])));
+        assert!(app.demux_busy);
+        let _ = app.update(Message::DemuxFinished(active_sid, 5, Ok(vec![])));
+        assert!(!app.demux_busy);
+
+        // 2) WhisperModelDownloadFinished for old preset does not overwrite active preset's model path.
+        app.whisper_preset = WhisperModelPreset::Small;
+        app.whisper_model_path = None;
+        let job_id = app.model_download_job_id;
+        let _ = app.update(Message::WhisperModelDownloadFinished(
+            job_id,
+            WhisperModelPreset::TinyEn,
+            Ok(PathBuf::from("ggml-tiny.en.bin")),
+        ));
+        assert!(app.whisper_model_path.is_none());
+        // Switching to TinyEn picks up the cached path without disk scanning.
+        let _ = app.update(Message::Subtitle(SubtitleAction::SetWhisperPreset(
+            WhisperModelPreset::TinyEn,
+        )));
+        assert_eq!(
+            app.whisper_model_path,
+            Some(PathBuf::from("ggml-tiny.en.bin"))
+        );
+
+        // 3) Collapsing Whisper panel clears sticky error states.
+        app.whisper_expanded = true;
+        app.model_download_phase = ModelDownloadPhase::Error("network error".into());
+        app.transcribe_phase = TranscribePhase::Error("no audio".into());
+        let _ = app.update(Message::Subtitle(SubtitleAction::ToggleWhisperPanel));
+        assert!(!app.whisper_expanded);
+        assert!(matches!(app.model_download_phase, ModelDownloadPhase::Idle));
+        assert!(matches!(app.transcribe_phase, TranscribePhase::Idle));
+
+        // 4) BatchOutputDirPicked with empty batch_files is ignored; JoinModal StartJoin blocked while probing.
+        app.batch_files.clear();
+        let bjob = app.batch_job_id;
+        let _ = app.update(Message::BatchOutputDirPicked(
+            bjob,
+            Some(PathBuf::from("out")),
+        ));
+        assert!(matches!(app.batch_phase, BatchPhase::Ready));
+
+        app.join_probing_count = 1;
+        let _ = app.update(Message::JoinModal(JoinModalAction::StartJoin));
+        assert!(!app.file_dialog_open);
+        app.join_probing_count = 0;
+
+        // 5) Modal mutual exclusion while export is running.
+        app.export_open = true;
+        app.export_phase = ExportPhase::Running(ExportProgress {
+            current_segment: 1,
+            total_segments: 1,
+            fraction: 0.5,
+            status: "exporting".into(),
+        });
+        let _ = app.update(Message::OpenJoinModal);
+        assert!(!app.join_open);
+        let _ = app.update(Message::OpenBatchModal);
+        assert!(!app.batch_open);
+
+        // 6) Cancelling phase does not spin a 20 Hz polling timer (once scrub/bg channels settle).
+        if let Some(ref mut sess) = app.session {
+            sess.awaiting_scrub_frame = false;
+            sess.decoder = None;
+            sess.waveform_rx = None;
+            sess.thumb_rx = None;
+        }
+        assert_eq!(app.tick_interval(), Some(Duration::from_millis(50)));
+        app.export_phase = ExportPhase::Cancelling;
+        assert_eq!(app.tick_interval(), None);
+        app.export_phase = ExportPhase::Ready;
+
+        // 7) Non-finite floats never poison AppState.
+        let prev_vol = app.volume;
+        let _ = app.update(Message::SetVolume(f32::NAN));
+        assert_eq!(app.volume, prev_vol);
+        let prev_rate = app.playback_rate;
+        let _ = app.update(Message::SetPlaybackRate(f64::NAN));
+        assert_eq!(app.playback_rate, prev_rate);
+        let prev_speed = app.export_speed_factor;
+        let _ = app.update(Message::ExportModal(ExportModalAction::SetSpeedFactor(
+            f64::INFINITY,
+        )));
+        assert_eq!(app.export_speed_factor, prev_speed);
+
+        // 8) Zero/negative duration AddAtPlayhead does not panic.
+        let mut zero_info = sample_media_info();
+        zero_info.duration = TimestampUs::from_micros(-500);
+        let seq3 = app.open_seq;
+        let _ = app.update(Message::MediaProbed(seq3, Ok(zero_info)));
+        assert_eq!(
+            app.session.as_ref().unwrap().info.duration,
+            TimestampUs::ZERO
+        );
+        let _ = app.update(Message::Segment(SegmentAction::AddAtPlayhead));
     }
 }

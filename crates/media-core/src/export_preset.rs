@@ -192,7 +192,7 @@ pub fn estimate_export_bytes(
             let target = 9_500_000u64;
             let v_kbps = compute_target_video_bitrate_kbps(target, kept_duration, 96) as f64;
             let est = (((v_kbps + 96.0) * 1000.0 / 8.0) * kept_secs).round() as u64;
-            Some(est.min(target))
+            Some(est.max(4096))
         }
         ExportPreset::AnimatedGif => Some((kept_secs * 480_000.0).round().max(4096.0) as u64),
         ExportPreset::AnimatedWebp => Some((kept_secs * 220_000.0).round().max(2048.0) as u64),
@@ -294,7 +294,7 @@ impl ResolutionScale {
 
     pub fn filter_expr(self) -> Option<String> {
         self.max_height()
-            .map(|h| format!("scale=-2:'min({h},ih)':flags=lanczos"))
+            .map(|h| format!("scale=-2:'max(2,trunc(min({h},ih)/2)*2)':flags=lanczos"))
     }
 }
 
@@ -363,15 +363,21 @@ pub fn build_video_transcode_filter(
     if include_scale && let Some(sc) = opts.resolution.filter_expr() {
         parts.push(sc);
     }
-    let dur_s = clip_duration.as_secs_f64().max(0.1);
-    if opts.fade_in_ms > 0 {
-        let d = ((opts.fade_in_ms as f64) / 1000.0).min(dur_s * 0.49);
-        parts.push(format!("fade=t=in:st=0:d={d:.3}"));
-    }
-    if opts.fade_out_ms > 0 {
-        let d = ((opts.fade_out_ms as f64) / 1000.0).min(dur_s * 0.49);
-        let st = (dur_s - d).max(0.0);
-        parts.push(format!("fade=t=out:st={st:.3}:d={d:.3}"));
+    let dur_s = clip_duration.as_secs_f64();
+    if dur_s > 0.002 {
+        if opts.fade_in_ms > 0 {
+            let d = ((opts.fade_in_ms as f64) / 1000.0)
+                .min(dur_s * 0.49)
+                .max(0.001);
+            parts.push(format!("fade=t=in:st=0:d={d:.3}"));
+        }
+        if opts.fade_out_ms > 0 {
+            let d = ((opts.fade_out_ms as f64) / 1000.0)
+                .min(dur_s * 0.49)
+                .max(0.001);
+            let st = (dur_s - d).max(0.0);
+            parts.push(format!("fade=t=out:st={st:.3}:d={d:.3}"));
+        }
     }
     if parts.is_empty() {
         None
@@ -386,14 +392,17 @@ pub fn build_audio_fade_filter(
     fade_out_ms: u32,
     clip_duration: TimestampUs,
 ) -> Option<String> {
-    let dur_s = clip_duration.as_secs_f64().max(0.1);
+    let dur_s = clip_duration.as_secs_f64();
+    if dur_s <= 0.002 {
+        return None;
+    }
     let mut parts = Vec::new();
     if fade_in_ms > 0 {
-        let d = ((fade_in_ms as f64) / 1000.0).min(dur_s * 0.49);
+        let d = ((fade_in_ms as f64) / 1000.0).min(dur_s * 0.49).max(0.001);
         parts.push(format!("afade=t=in:st=0:d={d:.3}"));
     }
     if fade_out_ms > 0 {
-        let d = ((fade_out_ms as f64) / 1000.0).min(dur_s * 0.49);
+        let d = ((fade_out_ms as f64) / 1000.0).min(dur_s * 0.49).max(0.001);
         let st = (dur_s - d).max(0.0);
         parts.push(format!("afade=t=out:st={st:.3}:d={d:.3}"));
     }
@@ -456,8 +465,9 @@ pub struct AudioFilterPlan {
     pub output_pads: Vec<String>,
 }
 
-/// Builds an FFmpeg `-filter_complex` audio graph over the positional audio tracks `0:a:0..N`
-/// corresponding to `selected_audio_source_indices`.
+/// Builds an FFmpeg `-filter_complex` audio graph over positional audio tracks `0:a:0..N`
+/// (expecting input `0` to contain only the selected audio streams in order matching
+/// `selected_audio_source_indices`, used to look up per-stream gains).
 pub fn build_audio_filter_plan(
     selected_audio_source_indices: &[usize],
     opts: &AudioProcessingOptions,
@@ -643,6 +653,16 @@ mod tests {
         .unwrap();
         assert!(discord <= 9_500_000);
 
+        // Long 30-minute clip hits the 120 kbps video floor and must honestly report > 10 MB.
+        let discord_long = estimate_export_bytes(
+            Some(500 * 1024 * 1024),
+            TimestampUs::from_millis(1_800_000),
+            TimestampUs::from_millis(1_800_000),
+            ExportPreset::Discord10MB,
+        )
+        .unwrap();
+        assert!(discord_long > 10_000_000);
+
         assert_eq!(format_bytes_human(512), "512 B");
         assert_eq!(format_bytes_human(512 * 1024), "512 KB");
         assert_eq!(format_bytes_human(10 * 1024 * 1024), "10.0 MB");
@@ -714,9 +734,26 @@ mod tests {
         let vf =
             build_video_transcode_filter(&opts, true, TimestampUs::from_millis(4_000)).unwrap();
         assert!(vf.contains("tonemap=hable"));
-        assert!(vf.contains("scale=-2:'min(720,ih)'"));
+        assert!(vf.contains("scale=-2:'max(2,trunc(min(720,ih)/2)*2)'"));
         assert!(vf.contains("fade=t=in:st=0:d=0.500"));
         assert!(vf.contains("fade=t=out:st=3.500:d=0.500"));
+
+        // Short 50ms clip keeps fade-out start strictly inside (0, 0.050s).
+        let short_vf =
+            build_video_transcode_filter(&opts, false, TimestampUs::from_millis(50)).unwrap();
+        let out_st: f64 = short_vf
+            .split("fade=t=out:st=")
+            .nth(1)
+            .unwrap()
+            .split(':')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            out_st > 0.0 && out_st < 0.050,
+            "got out_st={out_st} in {short_vf}"
+        );
 
         let af = build_audio_fade_filter(500, 500, TimestampUs::from_millis(4_000)).unwrap();
         assert!(af.contains("afade=t=in:st=0:d=0.500"));

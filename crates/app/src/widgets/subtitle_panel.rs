@@ -74,7 +74,23 @@ pub enum SubtitleAction {
     CancelWhisperDownload,
     StartTranscribe,
     CancelTranscribe,
+    ScrollCueList { offset_y: f32, viewport_height: f32 },
 }
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SubtitlePanelCache<'a> {
+    pub filler_count: usize,
+    pub has_word_timings: bool,
+    pub has_translations: bool,
+    pub matching_ids: Option<&'a HashSet<u64>>,
+    pub scroll_offset_y: f32,
+    pub viewport_height: f32,
+}
+
+const CUE_ROW_HEIGHT: f32 = 52.0;
+const CUE_ROW_HEIGHT_BILINGUAL: f32 = 68.0;
+const CUE_ROW_GAP: f32 = 4.0;
+const CUE_VIRTUAL_THRESHOLD: usize = 50;
 
 #[derive(Debug, Clone, Default)]
 pub enum ModelDownloadPhase {
@@ -115,6 +131,7 @@ pub fn view<'a, Message: Clone + 'a>(
     track: Option<&'a SubtitleTrack>,
     issues: &'a [SubtitleIssue],
     issue_ids: &'a HashSet<u64>,
+    cache: SubtitlePanelCache<'a>,
     embedded_sub_stream: Option<usize>,
     has_audio_stream: bool,
     editing_cue: Option<(u64, &'a str)>,
@@ -143,10 +160,7 @@ pub fn view<'a, Message: Clone + 'a>(
     let is_transcribing = matches!(transcribe_phase, TranscribePhase::Running(_));
     let is_downloading = matches!(model_download_phase, ModelDownloadPhase::Downloading(_));
     let whisper_busy = is_transcribing || is_downloading;
-    let show_whisper_body = whisper_expanded
-        || whisper_busy
-        || matches!(transcribe_phase, TranscribePhase::Error(_))
-        || matches!(model_download_phase, ModelDownloadPhase::Error(_));
+    let show_whisper_body = whisper_expanded || whisper_busy;
 
     let issue_badge = if issue_count == 0 {
         container(text("Clean").size(9.5).font(theme::FONT_MONO_MEDIUM))
@@ -271,7 +285,7 @@ pub fn view<'a, Message: Clone + 'a>(
             )
             .padding([2, 7])
             .style(theme::ghost_button)
-            .on_press(on_action(SubtitleAction::ToggleWhisperPanel)),
+            .on_press_maybe((!whisper_busy).then(|| on_action(SubtitleAction::ToggleWhisperPanel))),
             "Offline Whisper AI",
             "Show or hide local on-device speech-to-text transcription controls (no cloud upload).",
             None,
@@ -316,15 +330,6 @@ pub fn view<'a, Message: Clone + 'a>(
             .padding(2)
             .width(Length::Fill)
             .style(theme::segmented_track);
-
-        let model_label = match whisper_model_path {
-            Some(p) => p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("model.bin")
-                .to_string(),
-            None => format!("Select {} (.bin)", whisper_preset.filename()),
-        };
 
         let whisper_controls = row![
             hint::tip_bottom(
@@ -377,9 +382,14 @@ pub fn view<'a, Message: Clone + 'a>(
 
         match model_download_phase {
             ModelDownloadPhase::Downloading(dl) => {
+                let frac = if dl.fraction.is_finite() {
+                    dl.fraction.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
                 whisper_col = whisper_col
                     .push(
-                        progress_bar(0.0..=1.0, dl.fraction)
+                        progress_bar(0.0..=1.0, frac)
                             .girth(6)
                             .style(theme::studio_progress_bar),
                     )
@@ -420,14 +430,21 @@ pub fn view<'a, Message: Clone + 'a>(
                         .padding([5, 8])
                         .width(Length::Fill)
                         .style(theme::secondary_button)
-                        .on_press(on_action(SubtitleAction::DownloadWhisperModel)),
+                        .on_press_maybe(
+                            (!whisper_busy)
+                                .then(|| on_action(SubtitleAction::DownloadWhisperModel)),
+                        ),
                         "Download Verified Whisper Model",
                         "Downloads the official GGML model from Hugging Face with SHA-256 checksum verification.",
                         None,
                     ));
             }
             ModelDownloadPhase::Idle => {
-                if whisper_model_path.is_some() {
+                if let Some(p) = whisper_model_path {
+                    let model_label = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("model.bin");
                     whisper_col = whisper_col.push(
                         text(model_label)
                             .size(10)
@@ -477,7 +494,10 @@ pub fn view<'a, Message: Clone + 'a>(
                             button(text("Install").size(10.5).font(theme::FONT_UI_SEMIBOLD))
                                 .padding([4, 9])
                                 .style(theme::secondary_button)
-                                .on_press(on_action(SubtitleAction::InstallWhisperCli)),
+                                .on_press_maybe(
+                                    (!whisper_busy)
+                                        .then(|| on_action(SubtitleAction::InstallWhisperCli)),
+                                ),
                             "Install whisper-cli Engine",
                             "Downloads official prebuilt whisper.cpp binaries into SnipMux's local bin folder.",
                             None,
@@ -494,9 +514,14 @@ pub fn view<'a, Message: Clone + 'a>(
 
         match transcribe_phase {
             TranscribePhase::Running(prog) => {
+                let frac = if prog.fraction.is_finite() {
+                    prog.fraction.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
                 whisper_col = whisper_col
                     .push(
-                        progress_bar(0.0..=1.0, prog.fraction)
+                        progress_bar(0.0..=1.0, frac)
                             .girth(6)
                             .style(theme::studio_progress_bar),
                     )
@@ -537,7 +562,7 @@ pub fn view<'a, Message: Clone + 'a>(
                         .width(Length::Fill)
                         .style(theme::primary_button)
                         .on_press_maybe(
-                            (has_audio_stream && whisper_model_path.is_some())
+                            (has_audio_stream && whisper_model_path.is_some() && !is_downloading)
                                 .then(|| on_action(SubtitleAction::StartTranscribe)),
                         ),
                         "Run Local Whisper AI",
@@ -558,7 +583,7 @@ pub fn view<'a, Message: Clone + 'a>(
                     .width(Length::Fill)
                     .style(theme::primary_button)
                     .on_press_maybe(
-                        (has_audio_stream && whisper_model_path.is_some())
+                        (has_audio_stream && whisper_model_path.is_some() && !is_downloading)
                             .then(|| on_action(SubtitleAction::StartTranscribe)),
                     ),
                     "Run Local Whisper AI",
@@ -749,8 +774,8 @@ pub fn view<'a, Message: Clone + 'a>(
             content = content.push(custom_card);
         }
 
-        // Descript-style transcript video editing toolbar
-        let filler_count = sub_track.find_filler_cue_ids().len();
+        // Descript-style transcript video editing toolbar (O(1) cached filler count)
+        let filler_count = cache.filler_count;
         let text_edit_bar = row![
             hint::tip_bottom(
                 button(
@@ -795,15 +820,14 @@ pub fn view<'a, Message: Clone + 'a>(
         .align_y(Alignment::Center);
         content = content.push(text_edit_bar);
 
-        // Pro subtitle cleanup, bilingual translation, and FPS/2-point sync toolbar
-        let has_word_timings = sub_track.cues().iter().any(|c| !c.words.is_empty());
+        // Pro subtitle cleanup, bilingual translation, and FPS/2-point sync toolbar (O(1) cached flags)
+        let has_word_timings = cache.has_word_timings;
+        let has_translations = cache.has_translations;
         let pro_tools_bar = row![
             hint::tip_bottom(
                 button(text("Bilingual").size(10).font(theme::FONT_UI_MEDIUM))
                     .padding([3, 6])
-                    .style(theme::tonal_toggle(
-                        bilingual_mode || sub_track.has_translations()
-                    ))
+                    .style(theme::tonal_toggle(bilingual_mode || has_translations))
                     .on_press(on_action(SubtitleAction::ToggleBilingualMode)),
                 "Bilingual Translation Mode",
                 "Show & edit secondary language lines per cue, preview dual captions live, and export bilingual SRT/VTT/ASS.",
@@ -871,7 +895,8 @@ pub fn view<'a, Message: Clone + 'a>(
             let pt_b_label = sync_point_b
                 .map(|(orig, tgt)| format!("B: {}→{}", compact_ts(orig), compact_ts(tgt)))
                 .unwrap_or_else(|| "Pt B: unset".to_string());
-            let can_apply_pts = sync_point_a.is_some() && sync_point_b.is_some();
+            let can_apply_pts =
+                matches!((sync_point_a, sync_point_b), (Some((oa, _)), Some((ob, _))) if ob > oa);
 
             let sync_card = container(
                 column![
@@ -947,17 +972,17 @@ pub fn view<'a, Message: Clone + 'a>(
             content = content.push(sync_card);
         }
 
-        let matching_ids: Option<HashSet<u64>> = if search_open && !search_query.trim().is_empty() {
-            Some(sub_track.search_cue_ids(search_query).into_iter().collect())
+        let matching_ids = if search_open && !search_query.trim().is_empty() {
+            cache.matching_ids
         } else {
             None
         };
 
         if search_open {
             let match_count = matching_ids
-                .as_ref()
-                .map(|m| m.len())
+                .map(HashSet::len)
                 .unwrap_or_else(|| sub_track.len());
+            let can_replace = !search_query.trim().is_empty() && match_count > 0;
             let search_card = container(
                 column![
                     row![
@@ -985,13 +1010,14 @@ pub fn view<'a, Message: Clone + 'a>(
                             .width(Length::Fill)
                             .style(theme::studio_text_input)
                             .on_input(move |s| on_action(SubtitleAction::ReplaceQueryChanged(s)))
-                            .on_submit(on_action(SubtitleAction::ReplaceAllMatches)),
+                            .on_submit_maybe(
+                                can_replace.then(|| on_action(SubtitleAction::ReplaceAllMatches)),
+                            ),
                         button(text("Replace All").size(10.5).font(theme::FONT_UI_SEMIBOLD))
                             .padding([4, 8])
                             .style(theme::secondary_button)
                             .on_press_maybe(
-                                (!search_query.trim().is_empty() && match_count > 0)
-                                    .then(|| on_action(SubtitleAction::ReplaceAllMatches)),
+                                can_replace.then(|| on_action(SubtitleAction::ReplaceAllMatches)),
                             ),
                     ]
                     .spacing(5)
@@ -1304,100 +1330,38 @@ pub fn view<'a, Message: Clone + 'a>(
             content = content.push(inspector);
         }
 
-        // Scrollable cue list (O(1) issue lookup, filtered when search is active)
+        // Virtualized scrollable cue list (O(1) issue lookup, only visible window built for >50 cues)
         let active_id = sub_track.active_cue_id();
-        let mut cue_list = column![].spacing(4);
-        let mut shown_count = 0usize;
-        for (idx, cue) in sub_track.cues().iter().enumerate() {
-            if let Some(ref allowed) = matching_ids
-                && !allowed.contains(&cue.id)
-            {
-                continue;
-            }
-            shown_count += 1;
-            let cid = cue.id;
-            let cstart = cue.start;
-            let is_active = Some(cid) == active_id;
-            let has_issue = issue_ids.contains(&cid);
-            let single_line = cue.text.replace('\n', " / ");
-            let preview = if single_line.chars().count() > 38 {
-                let mut s: String = single_line.chars().take(36).collect();
-                s.push('…');
-                s
-            } else if single_line.is_empty() {
-                "(empty cue)".to_string()
-            } else {
-                single_line
-            };
+        let all_cues = sub_track.cues();
+        let filtered_indices: Option<Vec<usize>> = matching_ids.map(|allowed| {
+            all_cues
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| allowed.contains(&c.id))
+                .map(|(i, _)| i)
+                .collect()
+        });
+        let total_shown = filtered_indices.as_ref().map_or(all_cues.len(), Vec::len);
+        let virtualize = total_shown > CUE_VIRTUAL_THRESHOLD;
+        let row_h = if bilingual_mode || has_translations {
+            CUE_ROW_HEIGHT_BILINGUAL
+        } else {
+            CUE_ROW_HEIGHT
+        };
+        let row_stride = row_h + CUE_ROW_GAP;
+        let (win_start, win_end) = if virtualize {
+            let vp_h = cache.viewport_height.max(360.0);
+            let start = ((cache.scroll_offset_y.max(0.0) / row_stride).floor() as usize)
+                .saturating_sub(6)
+                .min(total_shown.saturating_sub(1));
+            let count = ((vp_h / row_stride).ceil() as usize + 14).max(24);
+            (start, (start + count).min(total_shown))
+        } else {
+            (0, total_shown)
+        };
 
-            let mut top = row![
-                text(format!("#{}", idx + 1))
-                    .size(10)
-                    .font(theme::FONT_MONO_SEMIBOLD)
-                    .color(if is_active {
-                        theme::ACCENT_TEAL
-                    } else {
-                        theme::TEXT_MUTED
-                    }),
-                text(format!(
-                    "{} – {}",
-                    compact_ts(cue.start),
-                    compact_ts(cue.end)
-                ))
-                .size(10)
-                .font(Font::MONOSPACE)
-                .color(theme::TEXT_MUTED),
-                container(text("")).width(Length::Fill),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center);
-
-            if has_issue {
-                top = top.push(
-                    container(text("CPS/Lint").size(8.5).font(theme::FONT_MONO_SEMIBOLD))
-                        .padding([1, 4])
-                        .style(theme::micro_badge(theme::ACCENT_AMBER)),
-                );
-            }
-
-            let mut cue_col = column![
-                top,
-                text(preview)
-                    .size(11.5)
-                    .font(if is_active {
-                        theme::FONT_UI_MEDIUM
-                    } else {
-                        Font::DEFAULT
-                    })
-                    .color(if is_active {
-                        theme::TEXT_PRIMARY
-                    } else {
-                        theme::TEXT_SECONDARY
-                    }),
-            ]
-            .spacing(3);
-            if let Some(ref tr) = cue.translation
-                && !tr.trim().is_empty()
-            {
-                let tr_one = tr.replace('\n', " / ");
-                let tr_preview = if tr_one.chars().count() > 38 {
-                    let mut s: String = tr_one.chars().take(36).collect();
-                    s.push('…');
-                    s
-                } else {
-                    tr_one
-                };
-                cue_col = cue_col.push(text(tr_preview).size(10.5).color(theme::ACCENT_ICE));
-            }
-            let cue_btn = button(cue_col)
-                .padding([6, 8])
-                .width(Length::Fill)
-                .style(theme::list_item_button(is_active))
-                .on_press(on_action(SubtitleAction::JumpToCue(cid, cstart)));
-
-            cue_list = cue_list.push(cue_btn);
-        }
-        if shown_count == 0 {
+        let mut cue_list = column![].spacing(CUE_ROW_GAP);
+        if total_shown == 0 {
             cue_list = cue_list.push(
                 container(
                     text("No cues match your search query.")
@@ -1408,11 +1372,120 @@ pub fn view<'a, Message: Clone + 'a>(
                 .width(Length::Fill)
                 .center_x(Length::Fill),
             );
+        } else {
+            if virtualize && win_start > 0 {
+                let top_h = (win_start as f32 * row_stride - CUE_ROW_GAP).max(0.0);
+                if top_h > 0.0 {
+                    cue_list = cue_list.push(container(text("")).height(Length::Fixed(top_h)));
+                }
+            }
+
+            for vis_pos in win_start..win_end {
+                let idx = filtered_indices.as_ref().map_or(vis_pos, |v| v[vis_pos]);
+                let cue = &all_cues[idx];
+                let cid = cue.id;
+                let cstart = cue.start;
+                let is_active = Some(cid) == active_id;
+                let has_issue = issue_ids.contains(&cid);
+                let single_line = cue.text.replace('\n', " / ");
+                let preview = if single_line.trim().is_empty() {
+                    "(empty cue)".to_string()
+                } else if single_line.chars().count() > 38 {
+                    let mut s: String = single_line.chars().take(36).collect();
+                    s.push('…');
+                    s
+                } else {
+                    single_line
+                };
+
+                let mut top = row![
+                    text(format!("#{}", idx + 1))
+                        .size(10)
+                        .font(theme::FONT_MONO_SEMIBOLD)
+                        .color(if is_active {
+                            theme::ACCENT_TEAL
+                        } else {
+                            theme::TEXT_MUTED
+                        }),
+                    text(format!(
+                        "{} – {}",
+                        compact_ts(cue.start),
+                        compact_ts(cue.end)
+                    ))
+                    .size(10)
+                    .font(Font::MONOSPACE)
+                    .color(theme::TEXT_MUTED),
+                    container(text("")).width(Length::Fill),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center);
+
+                if has_issue {
+                    top = top.push(
+                        container(text("CPS/Lint").size(8.5).font(theme::FONT_MONO_SEMIBOLD))
+                            .padding([1, 4])
+                            .style(theme::micro_badge(theme::ACCENT_AMBER)),
+                    );
+                }
+
+                let mut cue_col = column![
+                    top,
+                    text(preview)
+                        .size(11.5)
+                        .font(if is_active {
+                            theme::FONT_UI_MEDIUM
+                        } else {
+                            Font::DEFAULT
+                        })
+                        .color(if is_active {
+                            theme::TEXT_PRIMARY
+                        } else {
+                            theme::TEXT_SECONDARY
+                        }),
+                ]
+                .spacing(3);
+                if let Some(ref tr) = cue.translation
+                    && !tr.trim().is_empty()
+                {
+                    let tr_one = tr.replace('\n', " / ");
+                    let tr_preview = if tr_one.chars().count() > 38 {
+                        let mut s: String = tr_one.chars().take(36).collect();
+                        s.push('…');
+                        s
+                    } else {
+                        tr_one
+                    };
+                    cue_col = cue_col.push(text(tr_preview).size(10.5).color(theme::ACCENT_ICE));
+                }
+                let mut cue_btn = button(cue_col)
+                    .padding([6, 8])
+                    .width(Length::Fill)
+                    .style(theme::list_item_button(is_active))
+                    .on_press(on_action(SubtitleAction::JumpToCue(cid, cstart)));
+                if virtualize {
+                    cue_btn = cue_btn.height(Length::Fixed(row_h));
+                }
+
+                cue_list = cue_list.push(cue_btn);
+            }
+
+            if virtualize && win_end < total_shown {
+                let bot_h = ((total_shown - win_end) as f32 * row_stride - CUE_ROW_GAP).max(0.0);
+                if bot_h > 0.0 {
+                    cue_list = cue_list.push(container(text("")).height(Length::Fixed(bot_h)));
+                }
+            }
         }
 
         content = content.push(
             scrollable(cue_list)
                 .height(Length::Fill)
+                .on_scroll(move |vp| {
+                    on_action(SubtitleAction::ScrollCueList {
+                        offset_y: vp.absolute_offset().y,
+                        viewport_height: vp.bounds().height,
+                    })
+                })
                 .style(theme::studio_scrollable),
         );
     } else {

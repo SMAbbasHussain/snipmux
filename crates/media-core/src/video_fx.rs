@@ -37,7 +37,13 @@ impl NormalizedRect {
     /// Converts normalized coordinates into even-aligned `(x, y, w, h)` pixel bounds
     /// strictly inside `(src_w, src_h)` for safe `yuv420p` H.264/HEVC encoding.
     pub fn to_even_pixels(&self, src_w: u32, src_h: u32) -> Option<(u32, u32, u32, u32)> {
-        if src_w < 4 || src_h < 4 {
+        if src_w < 4
+            || src_h < 4
+            || !self.x.is_finite()
+            || !self.y.is_finite()
+            || !self.w.is_finite()
+            || !self.h.is_finite()
+        {
             return None;
         }
         let max_w = src_w & !1;
@@ -156,8 +162,9 @@ pub fn build_video_fx_filter_complex(src_w: u32, src_h: u32, fx: &VideoEffects) 
         current_pad = next_pad;
     }
 
-    if let Some(crop) = fx.crop {
-        let (cx, cy, cw, ch) = crop.to_even_pixels(src_w, src_h)?;
+    if let Some(crop) = fx.crop
+        && let Some((cx, cy, cw, ch)) = crop.to_even_pixels(src_w, src_h)
+    {
         stages.push(format!("[{current_pad}]crop={cw}:{ch}:{cx}:{cy}[vfx]"));
     } else if stages.is_empty() {
         return None;
@@ -266,7 +273,7 @@ pub fn build_watermark_filter_complex(cfg: &WatermarkConfig) -> String {
         WatermarkCorner::Center => ("(W-w)/2".to_string(), "(H-h)/2".to_string()),
     };
     format!(
-        "[1:v]format=rgba,colorchannelmixer=aa={op:.2}[wm_a];[wm_a][0:v]scale2ref=w='max(16,trunc(main_w*{frac:.3}/2)*2)':h='ow/mdar'[wm_s][base];[base][wm_s]overlay={ox}:{oy}:format=auto[vout]"
+        "[1:v]format=rgba,colorchannelmixer=aa={op:.2}[wm_a];[wm_a][0:v]scale2ref=w='max(16,trunc(main_w*{frac:.3}/2)*2)':h='max(2,trunc(ow/dar/2)*2)'[wm_s][base];[base][wm_s]overlay={ox}:{oy}:format=auto[vout]"
     )
 }
 
@@ -340,6 +347,8 @@ mod tests {
         let wm_graph = build_watermark_filter_complex(&wm);
         assert!(wm_graph.contains("colorchannelmixer=aa=0.75"));
         assert!(wm_graph.contains("main_w*0.200"));
+        assert!(wm_graph.contains("ow/dar"));
+        assert!(!wm_graph.contains("ow/mdar"));
         assert!(wm_graph.contains("overlay=W-w-18:18:format=auto[vout]"));
     }
 }

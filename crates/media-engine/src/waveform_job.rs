@@ -59,44 +59,50 @@ pub fn spawn_waveform_extraction(
         };
 
         let mut raw = vec![0u8; 32_768];
-        let mut combined = Vec::<u8>::with_capacity(32_772);
-        let mut leftover = Vec::<u8>::with_capacity(4);
+        let mut leftover_len: usize = 0;
         let mut samples = Vec::<f32>::with_capacity(8_192);
         let mut last_publish = Instant::now();
+        let mut read_err = false;
 
         loop {
             tokio::select! {
                 biased;
                 changed = cancel_rx.changed() => {
                     if changed.is_err() || *cancel_rx.borrow() {
+                        drop(stdout);
                         let _ = child.kill().await;
                         let _ = child.wait().await;
                         return;
                     }
                 }
                 _ = tx.closed() => {
+                    drop(stdout);
                     let _ = child.kill().await;
                     let _ = child.wait().await;
                     return;
                 }
-                read_res = stdout.read(&mut raw) => {
+                read_res = stdout.read(&mut raw[leftover_len..]) => {
                     match read_res {
-                        Ok(0) | Err(_) => break,
+                        Ok(0) => break,
+                        Err(_) => {
+                            read_err = true;
+                            break;
+                        }
                         Ok(n) => {
-                            combined.clear();
-                            combined.extend_from_slice(&leftover);
-                            combined.extend_from_slice(&raw[..n]);
-                            leftover.clear();
-
-                            let usable = (combined.len() / 4) * 4;
-                            if usable < combined.len() {
-                                leftover.extend_from_slice(&combined[usable..]);
-                            }
+                            let total = leftover_len + n;
+                            let usable = (total / 4) * 4;
 
                             samples.clear();
-                            for chunk in combined[..usable].chunks_exact(4) {
-                                samples.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                            for &chunk in raw[..usable].as_chunks::<4>().0 {
+                                samples.push(f32::from_le_bytes(chunk));
                             }
+
+                            let rem = total - usable;
+                            if rem > 0 {
+                                raw.copy_within(usable..total, 0);
+                            }
+                            leftover_len = rem;
+
                             pyramid.push_pcm_chunk(&samples);
 
                             let buckets = pyramid.level_len(0);
@@ -104,8 +110,10 @@ pub fn spawn_waveform_extraction(
                                 Duration::from_millis(80)
                             } else if buckets < 10_000 {
                                 Duration::from_millis(160)
+                            } else if buckets < 100_000 {
+                                Duration::from_millis(350)
                             } else {
-                                Duration::from_millis(300)
+                                Duration::from_millis(600)
                             };
                             if last_publish.elapsed() >= publish_interval && !tx.is_closed() {
                                 let _ = tx.send(Arc::new(pyramid.clone()));
@@ -117,6 +125,10 @@ pub fn spawn_waveform_extraction(
             }
         }
 
+        drop(stdout);
+        if read_err {
+            let _ = child.kill().await;
+        }
         let _ = child.wait().await;
         pyramid.finish();
         let _ = tx.send(Arc::new(pyramid));

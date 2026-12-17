@@ -1,9 +1,14 @@
 use crate::MediaEngineError;
 use crate::discovery::{ToolPaths, configure_command};
-use media_core::{CaptionStylePreset, CustomCaptionStyle, SubtitleFormat, SubtitleTrack};
+use crate::ffprobe::probe_streams_only_ffprobe;
+use crate::hw_encode::{HwEncodeBackend, build_h264_encode_args};
+use media_core::{
+    CaptionStylePreset, CustomCaptionStyle, SubtitleFormat, SubtitleTrack, TrackKind,
+};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::io::AsyncReadExt;
 use tokio::sync::watch;
 
 static SUB_TEMP_ID: AtomicU64 = AtomicU64::new(1);
@@ -20,26 +25,29 @@ pub enum SubtitleExportMode {
     BurnIn,
 }
 
-struct TempFileGuard(Option<PathBuf>);
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
 
 impl TempFileGuard {
     fn new(path: PathBuf) -> Self {
-        Self(Some(path))
+        Self { path, armed: true }
     }
 
     fn path(&self) -> &Path {
-        self.0.as_deref().expect("temp path present")
+        &self.path
     }
 
     fn disarm(&mut self) {
-        self.0 = None;
+        self.armed = false;
     }
 }
 
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
-        if let Some(p) = self.0.take() {
-            let _ = std::fs::remove_file(p);
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
         }
     }
 }
@@ -51,23 +59,80 @@ pub async fn extract_embedded_subtitle(
     input: &Path,
     stream_idx: usize,
 ) -> Result<SubtitleTrack, MediaEngineError> {
-    let out = configure_command(&tools.ffmpeg)
-        .args(["-hide_banner", "-loglevel", "error", "-i"])
+    let (_tx, rx) = watch::channel(false);
+    extract_embedded_subtitle_cancellable(tools, input, stream_idx, rx).await
+}
+
+/// Cancellable variant of [`extract_embedded_subtitle`] draining stdout and stderr concurrently.
+pub async fn extract_embedded_subtitle_cancellable(
+    tools: &ToolPaths,
+    input: &Path,
+    stream_idx: usize,
+    mut cancel_rx: watch::Receiver<bool>,
+) -> Result<SubtitleTrack, MediaEngineError> {
+    if *cancel_rx.borrow() {
+        return Err(MediaEngineError::Cancelled);
+    }
+
+    let mut cmd = configure_command(&tools.ffmpeg);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-i"])
         .arg(input)
         .args(["-map", &format!("0:{stream_idx}"), "-f", "srt", "pipe:1"])
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await?;
+        .stderr(Stdio::piped());
 
-    if !out.status.success() {
+    let mut child = cmd.spawn()?;
+    let stdout_task = child.stdout.take().map(|mut out_pipe| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = out_pipe.read_to_end(&mut buf).await;
+            buf
+        })
+    });
+    let stderr_task = child.stderr.take().map(|mut err_pipe| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = err_pipe.read_to_end(&mut buf).await;
+            String::from_utf8_lossy(&buf).trim().to_string()
+        })
+    });
+
+    let mut cancel_open = true;
+    let status = loop {
+        tokio::select! {
+            biased;
+            changed = cancel_rx.changed(), if cancel_open => {
+                match changed {
+                    Ok(()) if *cancel_rx.borrow() => {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        return Err(MediaEngineError::Cancelled);
+                    }
+                    Ok(()) => {}
+                    Err(_) => cancel_open = false,
+                }
+            }
+            st = child.wait() => break st?,
+        }
+    };
+
+    let stdout_bytes = match stdout_task {
+        Some(h) => h.await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let stderr_msg = match stderr_task {
+        Some(h) => h.await.unwrap_or_default(),
+        None => String::new(),
+    };
+
+    if !status.success() {
         return Err(MediaEngineError::ProcessFailed {
             tool: "ffmpeg",
-            message: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            message: stderr_msg,
         });
     }
 
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = String::from_utf8_lossy(&stdout_bytes);
     SubtitleTrack::parse_srt(&text).map_err(|e| MediaEngineError::Parse(e.to_string()))
 }
 
@@ -116,6 +181,7 @@ pub async fn apply_subtitle_to_clip(
         mode,
         CaptionStylePreset::BroadcastClean,
         None,
+        HwEncodeBackend::Cpu,
         true,
         cancel_rx,
     )
@@ -130,6 +196,7 @@ pub(crate) async fn apply_subtitle_to_clip_with_video_flag(
     mode: SubtitleExportMode,
     caption_style: CaptionStylePreset,
     custom_style: Option<&CustomCaptionStyle>,
+    hw_h264: HwEncodeBackend,
     has_video: bool,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<Option<PathBuf>, MediaEngineError> {
@@ -164,6 +231,7 @@ pub(crate) async fn apply_subtitle_to_clip_with_video_flag(
                 track,
                 caption_style,
                 custom_style,
+                hw_h264,
                 cancel_rx,
             )
             .await?;
@@ -206,6 +274,18 @@ async fn soft_mux_subtitle(
         }
     };
 
+    // Count existing subtitle streams so the newly muxed stream gets its own codec & metadata index
+    // without re-encoding pre-existing (possibly bitmap PGS/VobSub) subtitles or clobbering sub #0 tags.
+    let existing_subs = probe_streams_only_ffprobe(tools, video_path)
+        .await
+        .map(|info| {
+            info.tracks
+                .iter()
+                .filter(|t| t.kind == TrackKind::Subtitle)
+                .count()
+        })
+        .unwrap_or(0);
+
     let tmp_sub_guard = TempFileGuard::new(parent.join(format!(
         ".snipmux_sub_{}_{uid}.{}",
         std::process::id(),
@@ -222,18 +302,38 @@ async fn soft_mux_subtitle(
         .arg("-i")
         .arg(tmp_sub_guard.path())
         .args([
-            "-map", "0:v?", "-map", "0:a?", "-map", "0:s?", "-map", "1:0", "-c:v", "copy", "-c:a",
-            "copy", "-c:s", sub_codec,
+            "-map",
+            "0:v?",
+            "-map",
+            "0:a?",
+            "-map",
+            "0:s?",
+            "-map",
+            "1:0",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "copy",
+            "-c:s",
+            "copy",
+            &format!("-c:s:{existing_subs}"),
+            sub_codec,
         ]);
     if let Some(ref lang) = track.language
         && !lang.trim().is_empty()
     {
-        cmd.args(["-metadata:s:s:0", &format!("language={}", lang.trim())]);
+        cmd.args([
+            &format!("-metadata:s:s:{existing_subs}"),
+            &format!("language={}", lang.trim()),
+        ]);
     }
     if let Some(ref title) = track.title
         && !title.trim().is_empty()
     {
-        cmd.args(["-metadata:s:s:0", &format!("title={}", title.trim())]);
+        cmd.args([
+            &format!("-metadata:s:s:{existing_subs}"),
+            &format!("title={}", title.trim()),
+        ]);
     }
     if matches!(ext.as_str(), "mp4" | "mov" | "m4v") {
         cmd.args(["-movflags", "+faststart"]);
@@ -248,12 +348,53 @@ async fn soft_mux_subtitle(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn burn_in_subtitle(
     tools: &ToolPaths,
     video_path: &Path,
     track: &SubtitleTrack,
     caption_style: CaptionStylePreset,
     custom_style: Option<&CustomCaptionStyle>,
+    hw_h264: HwEncodeBackend,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<(), MediaEngineError> {
+    let res = run_burn_in_subtitle_once(
+        tools,
+        video_path,
+        track,
+        caption_style,
+        custom_style,
+        hw_h264,
+        cancel_rx,
+    )
+    .await;
+    if hw_h264.is_gpu() && matches!(res, Err(MediaEngineError::ProcessFailed { .. })) {
+        tracing::warn!(
+            gpu = hw_h264.label(),
+            "GPU subtitle burn-in failed; transparently retrying on CPU libx264"
+        );
+        return run_burn_in_subtitle_once(
+            tools,
+            video_path,
+            track,
+            caption_style,
+            custom_style,
+            HwEncodeBackend::Cpu,
+            cancel_rx,
+        )
+        .await;
+    }
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_burn_in_subtitle_once(
+    tools: &ToolPaths,
+    video_path: &Path,
+    track: &SubtitleTrack,
+    caption_style: CaptionStylePreset,
+    custom_style: Option<&CustomCaptionStyle>,
+    hw_h264: HwEncodeBackend,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), MediaEngineError> {
     let uid = SUB_TEMP_ID.fetch_add(1, Ordering::Relaxed);
@@ -307,10 +448,8 @@ async fn burn_in_subtitle(
             "copy",
         ]);
     } else {
-        cmd.args([
-            "-c:v", "libx264", "-crf", "18", "-preset", "fast", "-pix_fmt", "yuv420p", "-c:a",
-            "copy",
-        ]);
+        let enc_args = build_h264_encode_args(hw_h264, 18, None);
+        cmd.args(&enc_args).args(["-c:a", "copy"]);
     }
 
     if matches!(ext.as_str(), "mp4" | "mov" | "m4v") {
@@ -338,7 +477,6 @@ async fn run_cancellable(
     let stderr_task = tokio::spawn(async move {
         let mut s = String::new();
         if let Some(ref mut err) = stderr {
-            use tokio::io::AsyncReadExt;
             let _ = err.read_to_string(&mut s).await;
         }
         s

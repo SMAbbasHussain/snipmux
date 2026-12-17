@@ -91,6 +91,13 @@ impl TimestampUs {
 
     /// Formats as `HH:MM:SS.mmm` (or `-HH:MM:SS.mmm` if negative).
     pub fn format_hms_ms(self) -> String {
+        let mut s = String::with_capacity(13);
+        let _ = self.write_hms_ms(&mut s, '.');
+        s
+    }
+
+    /// Writes `HH:MM:SS<decimal>mmm` (or `-HH:MM:SS<decimal>mmm`) directly without intermediate allocation.
+    pub fn write_hms_ms(self, f: &mut impl fmt::Write, decimal: char) -> fmt::Result {
         let negative = self.0 < 0;
         let abs_us = self.0.unsigned_abs();
         let total_ms = abs_us / 1_000;
@@ -101,9 +108,9 @@ impl TimestampUs {
         let mins = total_mins % 60;
         let hours = total_mins / 60;
         if negative {
-            format!("-{hours:02}:{mins:02}:{secs:02}.{ms:03}")
+            write!(f, "-{hours:02}:{mins:02}:{secs:02}{decimal}{ms:03}")
         } else {
-            format!("{hours:02}:{mins:02}:{secs:02}.{ms:03}")
+            write!(f, "{hours:02}:{mins:02}:{secs:02}{decimal}{ms:03}")
         }
     }
 
@@ -131,20 +138,25 @@ impl TimestampUs {
             None => (false, trimmed),
         };
 
-        let parts: Vec<&str> = body.split(':').collect();
-        if parts.is_empty() || parts.len() > 3 {
+        let mut split = body.split(':');
+        let p0 = split
+            .next()
+            .ok_or_else(|| TimeParseError::InvalidFormat(trimmed.to_string()))?;
+        let p1 = split.next();
+        let p2 = split.next();
+        if split.next().is_some() {
             return Err(TimeParseError::InvalidFormat(trimmed.to_string()));
         }
 
-        let (hours, mins, sec_part) = match parts.as_slice() {
-            [s] => (0i64, 0i64, *s),
-            [m, s] => (0i64, parse_i64_component(m, trimmed)?, *s),
-            [h, m, s] => (
-                parse_i64_component(h, trimmed)?,
+        let (hours, mins, sec_part) = match (p1, p2) {
+            (None, None) => (0i64, 0i64, p0),
+            (Some(s), None) => (0i64, parse_i64_component(p0, trimmed)?, s),
+            (Some(m), Some(s)) => (
+                parse_i64_component(p0, trimmed)?,
                 parse_i64_component(m, trimmed)?,
-                *s,
+                s,
             ),
-            _ => unreachable!(),
+            (None, Some(_)) => return Err(TimeParseError::InvalidFormat(trimmed.to_string())),
         };
 
         let (whole_sec_str, frac_str) = match sec_part.split_once(['.', ',']) {
@@ -192,7 +204,7 @@ fn parse_i64_component(part: &str, full: &str) -> Result<i64, TimeParseError> {
 
 impl fmt::Display for TimestampUs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.format_hms_ms())
+        self.write_hms_ms(f, '.')
     }
 }
 

@@ -6,7 +6,10 @@ use iced::{Color, Element, Event, Font, Length, Point, Rectangle, Renderer, Size
 use media_core::{
     Chapter, CutList, KeyframeIndex, PeakPyramid, SnapMode, SubtitleTrack, TimeRange, TimestampUs,
 };
-use std::collections::HashSet;
+use std::cell::Cell;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -60,11 +63,14 @@ pub enum TimelineEvent {
     },
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct TimelineInteractionState {
     drag: Option<DragKind>,
     last_pan_x: Option<f32>,
     last_click: Option<(Instant, Point, Option<u64>)>,
+    was_hovered: bool,
+    filmstrip_cache: canvas::Cache,
+    filmstrip_key: Cell<Option<u64>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -194,12 +200,18 @@ impl<'a> TimelineCanvas<'a> {
         if pos.y < sub_top + SUBTITLE_HEADER_HEIGHT {
             return None;
         }
-        for cue in track.cues_in_window(self.view_start, self.view_end) {
+        let active_id = track.active_cue_id();
+        let visible = track.cues_in_window(self.view_start, self.view_end);
+        let ordered = visible
+            .iter()
+            .filter(|c| Some(c.id) == active_id)
+            .chain(visible.iter().filter(|c| Some(c.id) != active_id));
+        for cue in ordered {
             if cue.end < self.view_start || cue.start > self.view_end {
                 continue;
             }
             let x0 = self.time_to_x(cue.start, width);
-            let x1 = self.time_to_x(cue.end, width);
+            let x1 = self.time_to_x(cue.end, width).max(x0 + 2.0);
             if pos.x >= x0 && pos.x <= x1 {
                 return Some((cue.id, cue.start));
             }
@@ -211,19 +223,24 @@ impl<'a> TimelineCanvas<'a> {
         if pos.y < RULER_HEIGHT || pos.y >= self.subtitle_lane_top(height) {
             return None;
         }
-        // Prefer active enabled segment handles first; ignore hidden handles on disabled segments.
+        // Prefer active enabled segment handles first; skip off-screen and disabled segments.
         let active_id = self.cut_list.active_segment_id();
         let ordered = self
             .cut_list
             .segments()
             .iter()
-            .filter(|s| s.enabled && Some(s.id) == active_id)
-            .chain(
-                self.cut_list
-                    .segments()
-                    .iter()
-                    .filter(|s| s.enabled && Some(s.id) != active_id),
-            );
+            .filter(|s| {
+                s.enabled
+                    && Some(s.id) == active_id
+                    && s.end >= self.view_start
+                    && s.start <= self.view_end
+            })
+            .chain(self.cut_list.segments().iter().filter(|s| {
+                s.enabled
+                    && Some(s.id) != active_id
+                    && s.end >= self.view_start
+                    && s.start <= self.view_end
+            }));
         for seg in ordered {
             let x_in = self.time_to_x(seg.start, width);
             let x_out = self.time_to_x(seg.end, width);
@@ -246,6 +263,26 @@ impl<'a> TimelineCanvas<'a> {
             }
         }
         None
+    }
+
+    fn filmstrip_cache_key(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.view_start.0.hash(&mut h);
+        self.view_end.0.hash(&mut h);
+        self.show_thumbnails.hash(&mut h);
+        self.has_subtitle_lane().hash(&mut h);
+        self.thumbnails.len().hash(&mut h);
+        if let Some(first) = self.thumbnails.first() {
+            first.pts.0.hash(&mut h);
+            first.width.hash(&mut h);
+            first.height.hash(&mut h);
+            first.handle.id().hash(&mut h);
+        }
+        if let Some(last) = self.thumbnails.last() {
+            last.pts.0.hash(&mut h);
+            last.handle.id().hash(&mut h);
+        }
+        h.finish()
     }
 
     fn hit_test_segment(&self, t: TimestampUs) -> Option<u64> {
@@ -290,10 +327,12 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
         cursor: mouse::Cursor,
     ) -> Option<Action<Message>> {
         if let Event::Window(iced::window::Event::Unfocused) = event {
+            let had_state = state.drag.is_some() || state.was_hovered;
             state.drag = None;
             state.last_pan_x = None;
             state.last_click = None;
-            return None;
+            state.was_hovered = false;
+            return had_state.then(Action::request_redraw);
         }
         let Event::Mouse(mouse_event) = event else {
             return None;
@@ -301,6 +340,9 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
 
         match mouse_event {
             mouse::Event::ButtonPressed(mouse::Button::Left) => {
+                if state.drag.is_some() {
+                    return None;
+                }
                 let pos = cursor.position_in(bounds)?;
                 if let Some(cue_drag) =
                     self.data
@@ -390,21 +432,52 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
                 Some(Action::publish((self.on_event)(TimelineEvent::Scrub(t))).and_capture())
             }
             mouse::Event::ButtonPressed(mouse::Button::Middle) => {
+                if state.drag.is_some() {
+                    return None;
+                }
                 let pos = cursor.position_in(bounds)?;
                 state.drag = Some(DragKind::Pan);
                 state.last_pan_x = Some(pos.x);
                 Some(Action::capture())
             }
-            mouse::Event::ButtonReleased(mouse::Button::Left | mouse::Button::Middle) => {
-                if state.drag.is_some() {
+            mouse::Event::ButtonReleased(btn) => {
+                let matches_drag = matches!(
+                    (btn, state.drag),
+                    (mouse::Button::Middle, Some(DragKind::Pan))
+                        | (
+                            mouse::Button::Left,
+                            Some(
+                                DragKind::Playhead
+                                    | DragKind::SegmentIn(_)
+                                    | DragKind::SegmentOut(_)
+                                    | DragKind::CueStart(_)
+                                    | DragKind::CueEnd(_),
+                            ),
+                        )
+                );
+                if matches_drag {
                     state.drag = None;
                     state.last_pan_x = None;
-                    return Some(Action::capture());
+                    return Some(Action::request_redraw().and_capture());
+                }
+                None
+            }
+            mouse::Event::CursorLeft => {
+                if state.was_hovered {
+                    state.was_hovered = false;
+                    return Some(Action::request_redraw());
                 }
                 None
             }
             mouse::Event::CursorMoved { .. } => {
-                let drag = state.drag?;
+                let Some(drag) = state.drag else {
+                    let hovered = cursor.position_in(bounds).is_some();
+                    if hovered || state.was_hovered {
+                        state.was_hovered = hovered;
+                        return Some(Action::request_redraw());
+                    }
+                    return None;
+                };
                 let pos = cursor.position()?;
                 let local_x = (pos.x - bounds.x).clamp(0.0, bounds.width);
                 match drag {
@@ -490,7 +563,7 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
                     );
                 }
                 if dy.abs() > 0.01 {
-                    let factor = if dy > 0.0 { 0.78 } else { 1.28 };
+                    let factor = 0.78_f64.powf(dy.clamp(-3.0, 3.0) as f64);
                     let anchor = self.data.x_to_time(pos.x, bounds.width);
                     return Some(
                         Action::publish((self.on_event)(TimelineEvent::Zoom { factor, anchor }))
@@ -505,7 +578,7 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
 
     fn draw(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         renderer: &Renderer,
         _theme: &Theme,
         bounds: Rectangle,
@@ -517,14 +590,50 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
         let sub_top = self.data.subtitle_lane_top(h);
         let track_h = (sub_top - track_top).max(1.0);
 
-        // Layer 1 (Cached): background, ruler, dual-tone 1,600-bar waveform, segments, keyframes,
-        // chapters, and subtitle cue lane. Reused directly across 60fps playback and playhead scrubbing.
+        // Layer 0 (Cached): Recessed darkroom bed + subtle background filmstrip strip rendered
+        // strictly UNDERNEATH waveform/segments/cut-out veil (iced_wgpu draws meshes before images
+        // inside a single Geometry, so keeping filmstrip in Layer 0 guarantees true background z-order).
+        let filmstrip_key = self.data.filmstrip_cache_key();
+        if state.filmstrip_key.get() != Some(filmstrip_key) {
+            state.filmstrip_cache.clear();
+            state.filmstrip_key.set(Some(filmstrip_key));
+        }
+        let bg_geo = state
+            .filmstrip_cache
+            .draw(renderer, bounds.size(), |frame| {
+                frame.fill_rectangle(Point::ORIGIN, bounds.size(), theme::SURFACE_VOID);
+                if self.data.show_thumbnails && !self.data.thumbnails.is_empty() && track_h > 24.0 {
+                    let first = &self.data.thumbnails[0];
+                    let aspect =
+                        (first.width.max(1) as f32 / first.height.max(1) as f32).clamp(0.5, 3.0);
+                    let tile_h = (track_h - 2.0).max(16.0);
+                    let tile_w = (tile_h * aspect).clamp(48.0, 220.0);
+                    let mut tx = 0.0f32;
+                    while tx < w {
+                        let center_t = self.data.x_to_time((tx + tile_w * 0.5).min(w), w);
+                        if let Some(thumb) = nearest_thumbnail(self.data.thumbnails, center_t) {
+                            // Draw at native tile_w so the canvas clip_bounds trims the right edge
+                            // cleanly without squashing the final tile's aspect ratio.
+                            frame.draw_image(
+                                Rectangle::new(
+                                    Point::new(tx, track_top + 1.0),
+                                    Size::new(tile_w, tile_h),
+                                ),
+                                Image::new(&thumb.handle).opacity(0.20_f32),
+                            );
+                        }
+                        tx += tile_w;
+                    }
+                }
+            });
+
+        // Layer 1 (Cached): raised ruler, dual-tone waveform, segments, keyframes, chapters,
+        // and subtitle cue lane. Reused directly across 60fps playback and playhead scrubbing.
         let static_geo = self
             .data
             .static_cache
             .draw(renderer, bounds.size(), |frame| {
-                // Recessed darkroom track bed & raised ruler header
-                frame.fill_rectangle(Point::ORIGIN, bounds.size(), theme::SURFACE_VOID);
+                // Raised ruler header
                 frame.fill_rectangle(
                     Point::ORIGIN,
                     Size::new(w, RULER_HEIGHT),
@@ -544,37 +653,15 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
                 // 1. Adaptive Time Ruler (major + minor sub-ticks)
                 draw_ruler(frame, &self.data, w, span_us);
 
-                // 1b. Subtle background filmstrip strip (cached in static_cache, zero playback cost)
-                if self.data.show_thumbnails && !self.data.thumbnails.is_empty() && track_h > 24.0 {
-                    let first = &self.data.thumbnails[0];
-                    let aspect =
-                        (first.width.max(1) as f32 / first.height.max(1) as f32).clamp(0.5, 3.0);
-                    let tile_h = (track_h - 2.0).max(16.0);
-                    let tile_w = (tile_h * aspect).clamp(48.0, 220.0);
-                    let mut tx = 0.0f32;
-                    while tx < w {
-                        let draw_w = (w - tx).min(tile_w);
-                        let center_t = self.data.x_to_time(tx + draw_w * 0.5, w);
-                        if let Some(thumb) = nearest_thumbnail(self.data.thumbnails, center_t) {
-                            frame.draw_image(
-                                Rectangle::new(
-                                    Point::new(tx, track_top + 1.0),
-                                    Size::new(draw_w, tile_h),
-                                ),
-                                Image::new(&thumb.handle).opacity(0.20_f32),
-                            );
-                        }
-                        tx += tile_w;
-                    }
-                }
-
-                // Precompute enabled segment pixel spans for dual-tone kept vs cut-out waveform coloring.
-                let enabled_spans: Vec<(f32, f32)> = self
+                // Precompute sorted, merged enabled segment pixel spans for O(cols + S) dual-tone waveform coloring.
+                let mut raw_spans: Vec<(f32, f32)> = self
                     .data
                     .cut_list
                     .segments()
                     .iter()
-                    .filter(|s| s.enabled)
+                    .filter(|s| {
+                        s.enabled && s.end >= self.data.view_start && s.start <= self.data.view_end
+                    })
                     .map(|s| {
                         (
                             self.data.time_to_x(s.start, w).clamp(0.0, w),
@@ -583,6 +670,17 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
                     })
                     .filter(|(a, b)| b > a)
                     .collect();
+                raw_spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                let mut enabled_spans: Vec<(f32, f32)> = Vec::with_capacity(raw_spans.len());
+                for (a, b) in raw_spans {
+                    if let Some(last) = enabled_spans.last_mut()
+                        && a <= last.1
+                    {
+                        last.1 = last.1.max(b);
+                    } else {
+                        enabled_spans.push((a, b));
+                    }
+                }
 
                 // 2. Dual-Tone Audio Waveform (Multi-LOD PeakPyramid: vibrant inside kept ranges, muted in cut-outs)
                 if let Some(pyramid) = self.data.waveform
@@ -606,11 +704,17 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
                     let kept_core = Color::from_rgba(0.450, 0.910, 0.860, 0.32);
                     let cut_bar = Color::from_rgba(0.478, 0.502, 0.553, 0.24);
                     let bar_w = (col_w - 0.35).max(1.0);
+                    let mut span_idx = 0usize;
 
                     for (i, b) in peaks.iter().enumerate() {
                         let x = i as f32 * col_w;
                         let cx = x + col_w * 0.5;
-                        let is_kept = enabled_spans.iter().any(|&(a, e)| cx >= a && cx <= e);
+                        while span_idx < enabled_spans.len() && enabled_spans[span_idx].1 < cx {
+                            span_idx += 1;
+                        }
+                        let is_kept = span_idx < enabled_spans.len()
+                            && cx >= enabled_spans[span_idx].0
+                            && cx <= enabled_spans[span_idx].1;
                         let top = mid_y - b.max_f32() * max_amp;
                         let bot = mid_y - b.min_f32() * max_amp;
                         let bar_h = (bot - top).max(1.0);
@@ -637,16 +741,28 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
                     .data
                     .cut_list
                     .effective_cut_ranges(self.data.keyframes, self.data.snap_mode);
+                let snapped_starts: HashMap<u64, TimestampUs> = effective
+                    .iter()
+                    .filter(|e| e.snapped_delta_us != 0)
+                    .map(|e| (e.source_id, e.effective_start))
+                    .collect();
                 let active_id = self.data.cut_list.active_segment_id();
 
                 for seg in self.data.cut_list.segments() {
-                    let x0 = self.data.time_to_x(seg.start, w).clamp(0.0, w);
-                    let x1 = self.data.time_to_x(seg.end, w).clamp(0.0, w);
+                    let raw_x0 = self.data.time_to_x(seg.start, w);
+                    let raw_x1 = self.data.time_to_x(seg.end, w);
+                    if raw_x1 <= 0.0 || raw_x0 >= w {
+                        continue;
+                    }
+                    let x0 = raw_x0.clamp(0.0, w);
+                    let x1 = raw_x1.clamp(0.0, w);
                     if x1 <= x0 {
                         continue;
                     }
                     let seg_w = x1 - x0;
                     let is_active = Some(seg.id) == active_id;
+                    let left_in_view = (0.0..=w).contains(&raw_x0);
+                    let right_in_view = (0.0..=w).contains(&raw_x1);
 
                     if seg.enabled {
                         let fill = if is_active {
@@ -672,33 +788,41 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
                             edge_color,
                         );
 
-                        // Left / right trim grab rails
+                        // Left / right trim grab rails (drawn only when actual handle lies in viewport)
                         let handle_w: f32 = if is_active { 4.0 } else { 2.0 };
-                        frame.fill_rectangle(
-                            Point::new(x0, track_top + 1.0),
-                            Size::new(handle_w.min(seg_w), track_h - 2.0),
-                            edge_color,
-                        );
-                        frame.fill_rectangle(
-                            Point::new((x1 - handle_w).max(x0), track_top + 1.0),
-                            Size::new(handle_w.min(seg_w), track_h - 2.0),
-                            edge_color,
-                        );
+                        if left_in_view {
+                            frame.fill_rectangle(
+                                Point::new(x0, track_top + 1.0),
+                                Size::new(handle_w.min(seg_w), track_h - 2.0),
+                                edge_color,
+                            );
+                        }
+                        if right_in_view {
+                            frame.fill_rectangle(
+                                Point::new((x1 - handle_w).max(x0), track_top + 1.0),
+                                Size::new(handle_w.min(seg_w), track_h - 2.0),
+                                edge_color,
+                            );
+                        }
 
-                        // Subtle grip pips on active segment handles
+                        // Subtle grip pips on active segment handles that are actually in view
                         if is_active && seg_w > 18.0 {
                             let mid = track_top + track_h * 0.5;
                             for dy in [-6.0f32, 0.0, 6.0] {
-                                frame.fill_rectangle(
-                                    Point::new(x0 + 1.2, mid + dy - 1.0),
-                                    Size::new(1.6, 2.0),
-                                    theme::TEXT_ON_ACCENT,
-                                );
-                                frame.fill_rectangle(
-                                    Point::new((x1 - handle_w).max(x0) + 1.2, mid + dy - 1.0),
-                                    Size::new(1.6, 2.0),
-                                    theme::TEXT_ON_ACCENT,
-                                );
+                                if left_in_view {
+                                    frame.fill_rectangle(
+                                        Point::new(x0 + 1.2, mid + dy - 1.0),
+                                        Size::new(1.6, 2.0),
+                                        theme::TEXT_ON_ACCENT,
+                                    );
+                                }
+                                if right_in_view {
+                                    frame.fill_rectangle(
+                                        Point::new((x1 - handle_w).max(x0) + 1.2, mid + dy - 1.0),
+                                        Size::new(1.6, 2.0),
+                                        theme::TEXT_ON_ACCENT,
+                                    );
+                                }
                             }
                         }
 
@@ -733,44 +857,48 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
                         }
 
                         // Amber snapped-keyframe guide when Previous/NearestKeyframe shifted the in-point
-                        if let Some(eff) = effective.iter().find(|e| e.source_id == seg.id)
-                            && eff.snapped_delta_us != 0
-                        {
-                            let snap_x = self.data.time_to_x(eff.effective_start, w).clamp(0.0, w);
-                            frame.stroke(
-                                &Path::line(
-                                    Point::new(snap_x, track_top),
-                                    Point::new(snap_x, sub_top),
-                                ),
-                                Stroke::default()
-                                    .with_color(Color::from_rgba(0.922, 0.659, 0.137, 0.72))
-                                    .with_width(1.5),
-                            );
+                        if let Some(&eff_start) = snapped_starts.get(&seg.id) {
+                            let snap_raw = self.data.time_to_x(eff_start, w);
+                            if (0.0..=w).contains(&snap_raw) {
+                                frame.stroke(
+                                    &Path::line(
+                                        Point::new(snap_raw, track_top),
+                                        Point::new(snap_raw, sub_top),
+                                    ),
+                                    Stroke::default()
+                                        .with_color(Color::from_rgba(0.922, 0.659, 0.137, 0.72))
+                                        .with_width(1.5),
+                                );
+                            }
                         }
                     } else {
-                        // Cut-out / disabled region: recessed dark veil + subtle diagonal hatch lines
+                        // Cut-out / disabled region: recessed dark veil + single batched diagonal hatch Path
                         frame.fill_rectangle(
                             Point::new(x0, track_top + 1.0),
                             Size::new(seg_w, track_h - 2.0),
                             Color::from_rgba(0.024, 0.026, 0.031, 0.62),
                         );
                         let hatch_step = 18.0;
-                        let mut hx = x0 - track_h;
-                        while hx < x1 {
-                            let ax = hx.max(x0);
-                            let ay = track_top + 1.0 + (ax - hx);
-                            let bx = (hx + track_h - 2.0).min(x1);
-                            let by = track_top + 1.0 + (bx - hx);
-                            if bx > ax && by > ay {
-                                frame.stroke(
-                                    &Path::line(Point::new(ax, ay), Point::new(bx, by)),
-                                    Stroke::default()
-                                        .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.028))
-                                        .with_width(1.0),
-                                );
+                        let hatch_path = Path::new(|b| {
+                            let mut hx = x0 - track_h;
+                            while hx < x1 {
+                                let ax = hx.max(x0);
+                                let ay = track_top + 1.0 + (ax - hx);
+                                let bx = (hx + track_h - 2.0).min(x1);
+                                let by = track_top + 1.0 + (bx - hx);
+                                if bx > ax && by > ay {
+                                    b.move_to(Point::new(ax, ay));
+                                    b.line_to(Point::new(bx, by));
+                                }
+                                hx += hatch_step;
                             }
-                            hx += hatch_step;
-                        }
+                        });
+                        frame.stroke(
+                            &hatch_path,
+                            Stroke::default()
+                                .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.028))
+                                .with_width(1.0),
+                        );
                     }
                 }
 
@@ -784,18 +912,48 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
                 }
             });
 
-        // Layer 2 (Dynamic overlay): hover crosshair + razor signal-vermilion playhead (~6 primitives).
-        let mut overlay = Frame::new(renderer, bounds.size());
-
-        // 5. Hover Cursor Hairline, Timecode Pill & Optional Floating Thumbnail Preview
-        if let Some(pos) = cursor.position_in(bounds) {
-            let hover_t = self.data.x_to_time(pos.x, w);
-            overlay.stroke(
+        // Layer 2 (Dynamic): hover vertical hairline + signal-vermilion razor playhead.
+        let mut playhead_layer = Frame::new(renderer, bounds.size());
+        let hover_pos = cursor.position_in(bounds);
+        if let Some(pos) = hover_pos {
+            playhead_layer.stroke(
                 &Path::line(Point::new(pos.x, track_top), Point::new(pos.x, h)),
                 Stroke::default()
                     .with_color(Color::from_rgba(0.937, 0.945, 0.961, 0.24))
                     .with_width(1.0),
             );
+        }
+
+        // 6. Signal-Vermilion Razor Playhead
+        let ph_x = self.data.time_to_x(self.data.playhead, w);
+        if ph_x >= -2.0 && ph_x <= w + 2.0 {
+            playhead_layer.stroke(
+                &Path::line(Point::new(ph_x, RULER_HEIGHT), Point::new(ph_x, h)),
+                Stroke::default()
+                    .with_color(Color::from_rgba(0.918, 0.298, 0.345, 0.22))
+                    .with_width(5.0),
+            );
+            playhead_layer.stroke(
+                &Path::line(Point::new(ph_x, 0.0), Point::new(ph_x, h)),
+                Stroke::default()
+                    .with_color(theme::ACCENT_RAZOR)
+                    .with_width(1.5),
+            );
+            let cap = Path::new(|b| {
+                b.move_to(Point::new(ph_x - 5.5, 0.0));
+                b.line_to(Point::new(ph_x + 5.5, 0.0));
+                b.line_to(Point::new(ph_x + 5.5, 8.0));
+                b.line_to(Point::new(ph_x, 14.0));
+                b.line_to(Point::new(ph_x - 5.5, 8.0));
+                b.close();
+            });
+            playhead_layer.fill(&cap, theme::ACCENT_RAZOR);
+        }
+
+        // Layer 3 (Dynamic hover tooltip/thumbnail card): rendered ABOVE playhead so razor line never slices through it.
+        if let Some(pos) = hover_pos {
+            let mut card_layer = Frame::new(renderer, bounds.size());
+            let hover_t = self.data.x_to_time(pos.x, w);
             let label = hover_t.format_hms_ms();
             if self.data.show_thumbnails
                 && let Some(thumb) = nearest_thumbnail(self.data.thumbnails, hover_t)
@@ -810,30 +968,31 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
                     img_w = 124.0;
                     img_h = (img_w / aspect).max(32.0);
                 }
-                let card_w = img_w + 8.0;
+                let card_w = (img_w + 8.0).max(88.0);
                 let card_h = img_h + 22.0;
                 let card_x = (pos.x - card_w * 0.5).clamp(4.0, (w - card_w - 4.0).max(4.0));
                 let card_y = (track_top + (track_h - card_h) * 0.5).max(track_top + 4.0);
-                let card_rect =
-                    Path::rectangle(Point::new(card_x, card_y), Size::new(card_w, card_h));
-                overlay.fill(&card_rect, Color::from_rgb(0.055, 0.062, 0.075));
-                overlay.stroke(
-                    &card_rect,
+                card_layer.fill_rectangle(
+                    Point::new(card_x, card_y),
+                    Size::new(card_w, card_h),
+                    Color::from_rgb(0.055, 0.062, 0.075),
+                );
+                card_layer.stroke_rectangle(
+                    Point::new(card_x, card_y),
+                    Size::new(card_w, card_h),
                     Stroke::default()
                         .with_color(theme::BORDER_FOCUS)
                         .with_width(1.0),
                 );
-                overlay.draw_image(
-                    Rectangle::new(
-                        Point::new(card_x + 4.0, card_y + 4.0),
-                        Size::new(img_w, img_h),
-                    ),
+                let img_x = card_x + (card_w - img_w) * 0.5;
+                card_layer.draw_image(
+                    Rectangle::new(Point::new(img_x, card_y + 4.0), Size::new(img_w, img_h)),
                     Image::new(&thumb.handle),
                 );
-                overlay.fill_text(Text {
+                card_layer.fill_text(Text {
                     content: label,
                     position: Point::new(
-                        card_x + (card_w - 78.0).max(6.0) * 0.5,
+                        card_x + (card_w - 78.0).max(5.0) * 0.5,
                         card_y + img_h + 6.0,
                     ),
                     color: theme::TEXT_PRIMARY,
@@ -849,18 +1008,19 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
                 } else {
                     pos.x + 7.0
                 };
-                let pill_rect = Path::rectangle(
+                card_layer.fill_rectangle(
                     Point::new(text_x - 4.0, tooltip_y),
                     Size::new(tooltip_w, 18.0),
+                    Color::from_rgba(0.086, 0.094, 0.110, 0.94),
                 );
-                overlay.fill(&pill_rect, Color::from_rgba(0.086, 0.094, 0.110, 0.94));
-                overlay.stroke(
-                    &pill_rect,
+                card_layer.stroke_rectangle(
+                    Point::new(text_x - 4.0, tooltip_y),
+                    Size::new(tooltip_w, 18.0),
                     Stroke::default()
                         .with_color(theme::BORDER_FOCUS)
                         .with_width(1.0),
                 );
-                overlay.fill_text(Text {
+                card_layer.fill_text(Text {
                     content: label,
                     position: Point::new(text_x + 1.0, tooltip_y + 3.0),
                     color: theme::TEXT_PRIMARY,
@@ -869,37 +1029,15 @@ impl<Message> canvas::Program<Message> for TimelineProgram<'_, Message> {
                     ..Text::default()
                 });
             }
+            return vec![
+                bg_geo,
+                static_geo,
+                playhead_layer.into_geometry(),
+                card_layer.into_geometry(),
+            ];
         }
 
-        // 6. Signal-Vermilion Razor Playhead
-        let ph_x = self.data.time_to_x(self.data.playhead, w);
-        if ph_x >= -2.0 && ph_x <= w + 2.0 {
-            // Subtle soft playhead halo for effortless tracking over busy waveforms
-            overlay.stroke(
-                &Path::line(Point::new(ph_x, RULER_HEIGHT), Point::new(ph_x, h)),
-                Stroke::default()
-                    .with_color(Color::from_rgba(0.918, 0.298, 0.345, 0.22))
-                    .with_width(5.0),
-            );
-            overlay.stroke(
-                &Path::line(Point::new(ph_x, 0.0), Point::new(ph_x, h)),
-                Stroke::default()
-                    .with_color(theme::ACCENT_RAZOR)
-                    .with_width(1.5),
-            );
-            // Precision pentagon ruler scrub handle
-            let cap = Path::new(|b| {
-                b.move_to(Point::new(ph_x - 5.5, 0.0));
-                b.line_to(Point::new(ph_x + 5.5, 0.0));
-                b.line_to(Point::new(ph_x + 5.5, 8.0));
-                b.line_to(Point::new(ph_x, 14.0));
-                b.line_to(Point::new(ph_x - 5.5, 8.0));
-                b.close();
-            });
-            overlay.fill(&cap, theme::ACCENT_RAZOR);
-        }
-
-        vec![static_geo, overlay.into_geometry()]
+        vec![bg_geo, static_geo, playhead_layer.into_geometry()]
     }
 
     fn mouse_interaction(
@@ -976,30 +1114,70 @@ fn draw_ruler(frame: &mut Frame, data: &TimelineCanvas<'_>, w: f32, span_us: i64
         1_800_000_000,
         3_600_000_000,
     ];
-    let step = nice_steps_us
+    let mut step = nice_steps_us
         .iter()
         .copied()
         .find(|&s| s as f64 >= raw_step)
         .unwrap_or(3_600_000_000);
+    while (step as f64) < raw_step {
+        match step.checked_mul(2) {
+            Some(next) => step = next,
+            None => break,
+        }
+    }
 
-    let first_tick = ((data.view_start.0 + step - 1) / step) * step;
+    let first_tick = if data.view_start.0 <= 0 {
+        0
+    } else {
+        data.view_start
+            .0
+            .saturating_add(step - 1)
+            .checked_div(step)
+            .unwrap_or(0)
+            .saturating_mul(step)
+    };
     let minor_step = (step / 4).max(1);
+    let mut major_xs: Vec<(f32, i64)> = Vec::new();
+    let mut minor_xs: Vec<f32> = Vec::new();
     let mut t = first_tick.saturating_sub(step).max(0);
     while t <= data.view_end.0 {
         if t >= data.view_start.0 {
             let x = data.time_to_x(TimestampUs(t), w);
-            frame.stroke(
-                &Path::line(
-                    Point::new(x, RULER_HEIGHT - 9.0),
-                    Point::new(x, RULER_HEIGHT),
-                ),
-                Stroke::default()
-                    .with_color(theme::BORDER_FOCUS)
-                    .with_width(1.0),
-            );
+            major_xs.push((x, t));
+        }
+        if minor_step < step {
+            for k in 1..4 {
+                if let Some(mt) = t.checked_add(minor_step.saturating_mul(k))
+                    && mt > data.view_start.0
+                    && mt <= data.view_end.0
+                {
+                    minor_xs.push(data.time_to_x(TimestampUs(mt), w));
+                }
+            }
+        }
+        let Some(next_t) = t.checked_add(step) else {
+            break;
+        };
+        t = next_t;
+    }
+
+    if !major_xs.is_empty() {
+        let major_path = Path::new(|b| {
+            for &(x, _) in &major_xs {
+                b.move_to(Point::new(x, RULER_HEIGHT - 9.0));
+                b.line_to(Point::new(x, RULER_HEIGHT));
+            }
+        });
+        frame.stroke(
+            &major_path,
+            Stroke::default()
+                .with_color(theme::BORDER_FOCUS)
+                .with_width(1.0),
+        );
+        for &(x, ts) in &major_xs {
             if x + 38.0 < w {
                 frame.fill_text(Text {
-                    content: format_ruler_label(TimestampUs(t), step < 1_000_000),
+                    content: format_ruler_label(TimestampUs(ts), step < 1_000_000),
                     position: Point::new(x + 5.0, 6.0),
                     color: theme::TEXT_MUTED,
                     size: 10.0.into(),
@@ -1008,25 +1186,21 @@ fn draw_ruler(frame: &mut Frame, data: &TimelineCanvas<'_>, w: f32, span_us: i64
                 });
             }
         }
-        // Subtle quarter sub-ticks for precise visual cadence
-        if minor_step < step {
-            for k in 1..4 {
-                let mt = t.saturating_add(minor_step * k);
-                if mt > data.view_start.0 && mt <= data.view_end.0 {
-                    let mx = data.time_to_x(TimestampUs(mt), w);
-                    frame.stroke(
-                        &Path::line(
-                            Point::new(mx, RULER_HEIGHT - 4.0),
-                            Point::new(mx, RULER_HEIGHT),
-                        ),
-                        Stroke::default()
-                            .with_color(theme::BORDER_HAIRLINE)
-                            .with_width(1.0),
-                    );
-                }
+    }
+
+    if !minor_xs.is_empty() {
+        let minor_path = Path::new(|b| {
+            for &mx in &minor_xs {
+                b.move_to(Point::new(mx, RULER_HEIGHT - 4.0));
+                b.line_to(Point::new(mx, RULER_HEIGHT));
             }
-        }
-        t = t.saturating_add(step);
+        });
+        frame.stroke(
+            &minor_path,
+            Stroke::default()
+                .with_color(theme::BORDER_HAIRLINE)
+                .with_width(1.0),
+        );
     }
 }
 
@@ -1043,21 +1217,21 @@ fn draw_keyframes(frame: &mut Frame, data: &TimelineCanvas<'_>, w: f32, track_to
     }
     let stride = (visible_count / 240).max(1);
     let color = Color::from_rgba(0.922, 0.659, 0.137, 0.88);
+    let cy = track_top + 1.0;
+    let r = 3.2;
 
-    // Crisp amber diamonds seated cleanly on the ruler-track seam
-    for &kf in kfs[start_idx..end_idx].iter().step_by(stride) {
-        let x = data.time_to_x(kf, w);
-        let cy = track_top + 1.0;
-        let r = 3.2;
-        let diamond = Path::new(|b| {
+    // Single batched path for all visible amber keyframe diamonds on the ruler-track seam
+    let diamonds = Path::new(|b| {
+        for &kf in kfs[start_idx..end_idx].iter().step_by(stride) {
+            let x = data.time_to_x(kf, w);
             b.move_to(Point::new(x, cy - r));
             b.line_to(Point::new(x + r, cy));
             b.line_to(Point::new(x, cy + r));
             b.line_to(Point::new(x - r, cy));
             b.close();
-        });
-        frame.fill(&diamond, color);
-    }
+        }
+    });
+    frame.fill(&diamonds, color);
 }
 
 fn draw_chapters(frame: &mut Frame, data: &TimelineCanvas<'_>, w: f32, track_top: f32, h: f32) {
@@ -1143,15 +1317,37 @@ fn draw_subtitle_lane(
         ..Text::default()
     });
 
-    for cue in track.cues_in_window(data.view_start, data.view_end) {
+    let visible = track.cues_in_window(data.view_start, data.view_end);
+    let dense_mode = visible.len() > 200;
+    let mut last_bucket: i32 = i32::MIN;
+
+    for cue in visible {
         if cue.end < data.view_start || cue.start > data.view_end {
             continue;
         }
-        let x0 = data.time_to_x(cue.start, w).clamp(0.0, w);
-        let x1 = data.time_to_x(cue.end, w).clamp(0.0, w);
-        let pill_w = (x1 - x0).max(2.0);
+        let raw_x0 = data.time_to_x(cue.start, w);
+        let raw_x1 = data.time_to_x(cue.end, w);
+        if raw_x1 <= 0.0 || raw_x0 >= w {
+            continue;
+        }
+        let x0 = raw_x0.clamp(0.0, w);
+        let x1 = raw_x1.clamp(0.0, w);
+        let pill_w = (x1 - x0).max(2.0).min((w - x0).max(0.0));
+        if pill_w <= 0.0 {
+            continue;
+        }
         let is_active = Some(cue.id) == active_id;
         let has_issue = data.subtitle_issue_ids.contains(&cue.id);
+
+        // LOD culling when hundreds/thousands of cues are visible in a zoomed-out timeline:
+        // skip overlapping sub-2px cues in the same pixel bucket unless active or flagged with an issue.
+        if dense_mode && !is_active && !has_issue && pill_w < 3.0 {
+            let bucket = (x0 * 0.5).floor() as i32;
+            if bucket == last_bucket {
+                continue;
+            }
+            last_bucket = bucket;
+        }
 
         let fill = if is_active {
             Color::from_rgba(0.125, 0.780, 0.710, 0.17)
@@ -1173,20 +1369,27 @@ fn draw_subtitle_lane(
         };
 
         frame.fill_rectangle(Point::new(x0, cue_top), Size::new(pill_w, pill_h), fill);
-        frame.stroke(
-            &Path::rectangle(Point::new(x0, cue_top), Size::new(pill_w, pill_h)),
-            Stroke::default().with_color(border).with_width(1.0),
-        );
+        if pill_w >= 3.0 || is_active {
+            frame.stroke_rectangle(
+                Point::new(x0, cue_top),
+                Size::new(pill_w, pill_h),
+                Stroke::default().with_color(border).with_width(1.0),
+            );
+        }
 
+        let left_in_view = (0.0..=w).contains(&raw_x0);
+        let right_in_view = (0.0..=w).contains(&raw_x1);
         let handle_w: f32 = if is_active { 3.5 } else { 2.5 };
-        frame.fill_rectangle(
-            Point::new(x0, cue_top),
-            Size::new(handle_w.min(pill_w), pill_h),
-            status_bar,
-        );
-        if is_active && pill_w > handle_w * 2.5 {
+        if left_in_view || has_issue {
             frame.fill_rectangle(
-                Point::new(x1 - handle_w, cue_top),
+                Point::new(x0, cue_top),
+                Size::new(handle_w.min(pill_w), pill_h),
+                status_bar,
+            );
+        }
+        if is_active && right_in_view && pill_w > handle_w * 2.5 {
+            frame.fill_rectangle(
+                Point::new((x1 - handle_w).max(x0), cue_top),
                 Size::new(handle_w, pill_h),
                 theme::ACCENT_TEAL,
             );

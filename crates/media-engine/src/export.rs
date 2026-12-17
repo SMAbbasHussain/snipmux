@@ -1,10 +1,15 @@
 use crate::MediaEngineError;
 use crate::discovery::{ToolPaths, configure_command};
+use crate::ffprobe::probe_streams_only_ffprobe;
 use crate::hw_encode::{
-    DetectedHwEncoders, HwEncodeBackend, build_av1_encode_args, build_h264_encode_args,
-    build_hevc_encode_args, build_prores_encode_args, detect_hw_encoders,
+    CpuAv1Encoder, DetectedHwEncoders, HwEncodeBackend, build_av1_encode_args,
+    build_h264_encode_args, build_hevc_encode_args_with_bitrate, build_prores_encode_args,
+    detect_hw_encoders,
 };
-use crate::subtitles::{SubtitleExportMode, apply_subtitle_to_clip_with_video_flag, replace_file};
+use crate::subtitles::{
+    SubtitleExportMode, apply_subtitle_to_clip_with_video_flag, escape_ffmpeg_filter_path,
+    replace_file,
+};
 use media_core::{
     AudioExportFormat, AudioFilterPlan, AudioProcessingOptions, CaptionStylePreset, Chapter,
     ContainerMetadata, CustomCaptionStyle, DEFAULT_FILENAME_TEMPLATE, EffectiveSegment,
@@ -15,12 +20,13 @@ use media_core::{
     build_watermark_filter_complex, compute_target_video_bitrate_kbps, demux_extension_for_track,
     format_segment_filename, remap_chapters_for_merged_ranges, serialize_ffmetadata,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use std::time::Instant;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
 
@@ -34,43 +40,51 @@ impl Drop for TempDirGuard {
     }
 }
 
-struct TempFileGuard(Option<PathBuf>);
+pub(crate) struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
 
 impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self(Some(path))
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
     }
 
-    fn path(&self) -> &Path {
-        self.0.as_deref().expect("temp file path present")
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
     }
 
-    fn disarm(&mut self) {
-        self.0 = None;
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
     }
 }
 
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
-        if let Some(p) = self.0.take() {
-            let _ = std::fs::remove_file(p);
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
         }
     }
 }
 
 /// Computes bounded worker concurrency so multi-segment exports saturate CPU/NVMe
 /// without thrashing disk I/O or exhausting memory.
-fn export_parallelism(total_jobs: usize) -> usize {
+fn export_parallelism(total_jobs: usize, cap_override: Option<usize>) -> usize {
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(2);
-    (cpus / 2).clamp(2, 4).min(total_jobs.max(1))
+    let default_max = (cpus / 2).clamp(2, 4);
+    let cap = cap_override.unwrap_or(default_max).max(1);
+    cap.min(total_jobs.max(1))
 }
 
-/// Aggregates concurrent per-segment progress into a single smooth, monotonic `ExportProgress` stream.
+/// Aggregates concurrent per-segment progress into a smooth, monotonic, throttled `ExportProgress` stream.
 struct ParallelProgress {
     slots: Vec<AtomicU32>,
     completed: AtomicUsize,
+    started: Instant,
+    last_emit_ms: AtomicU64,
+    last_permille: AtomicU32,
     base_frac: f32,
     span_frac: f32,
     total: usize,
@@ -93,6 +107,9 @@ impl ParallelProgress {
         Arc::new(Self {
             slots,
             completed: AtomicUsize::new(0),
+            started: Instant::now(),
+            last_emit_ms: AtomicU64::new(0),
+            last_permille: AtomicU32::new(0),
             base_frac,
             span_frac,
             total: total.max(1),
@@ -106,7 +123,7 @@ impl ParallelProgress {
             let permille = (local_frac.clamp(0.0, 1.0) * 10_000.0).round() as u32;
             slot.fetch_max(permille, Ordering::Relaxed);
         }
-        self.emit();
+        self.emit(false);
     }
 
     fn mark_done(&self, idx: usize) {
@@ -114,15 +131,27 @@ impl ParallelProgress {
             slot.store(10_000, Ordering::Relaxed);
         }
         self.completed.fetch_add(1, Ordering::Relaxed);
-        self.emit();
+        self.emit(true);
     }
 
-    fn emit(&self) {
+    fn emit(&self, force: bool) {
         let sum: u64 = self
             .slots
             .iter()
             .map(|s| s.load(Ordering::Relaxed) as u64)
             .sum();
+        let avg_permille = (sum / self.total as u64) as u32;
+        let now_ms = self.started.elapsed().as_millis() as u64;
+        if !force {
+            let prev_ms = self.last_emit_ms.load(Ordering::Relaxed);
+            let prev_p = self.last_permille.load(Ordering::Relaxed);
+            if now_ms.saturating_sub(prev_ms) < 50 && avg_permille.abs_diff(prev_p) < 50 {
+                return;
+            }
+        }
+        self.last_emit_ms.store(now_ms, Ordering::Relaxed);
+        self.last_permille.store(avg_permille, Ordering::Relaxed);
+
         let avg = sum as f32 / (self.total as f32 * 10_000.0);
         let done = self.completed.load(Ordering::Relaxed);
         let cur = (done + 1).min(self.total);
@@ -164,6 +193,63 @@ fn spawn_cancel_bridge(
         });
     }
     (tx, rx)
+}
+
+/// Shared cancellable FFmpeg execution helper draining stderr concurrently.
+/// Handles sender drops and spurious `false` notifications cleanly without falsely aborting
+/// or losing cancellation capability.
+pub(crate) async fn run_ffmpeg_cancellable(
+    mut cmd: tokio::process::Command,
+    default_err: &str,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<(), MediaEngineError> {
+    if *cancel_rx.borrow() {
+        return Err(MediaEngineError::Cancelled);
+    }
+
+    let mut child = cmd.spawn()?;
+    let stderr_handle = child.stderr.take().map(|mut err_pipe| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = err_pipe.read_to_end(&mut buf).await;
+            String::from_utf8_lossy(&buf).trim().to_string()
+        })
+    });
+
+    let mut cancel_open = true;
+    let status = loop {
+        tokio::select! {
+            biased;
+            changed = cancel_rx.changed(), if cancel_open => {
+                match changed {
+                    Ok(()) if *cancel_rx.borrow() => {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        return Err(MediaEngineError::Cancelled);
+                    }
+                    Ok(()) => {}
+                    Err(_) => cancel_open = false,
+                }
+            }
+            res = child.wait() => break res?,
+        }
+    };
+
+    let stderr = match stderr_handle {
+        Some(h) => h.await.unwrap_or_default(),
+        None => String::new(),
+    };
+    if !status.success() {
+        return Err(MediaEngineError::ProcessFailed {
+            tool: "ffmpeg",
+            message: if stderr.is_empty() {
+                default_err.to_string()
+            } else {
+                stderr
+            },
+        });
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -364,26 +450,37 @@ pub fn format_concat_manifest(paths: &[PathBuf]) -> String {
     out
 }
 
-fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+pub(crate) fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
     if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         return ca == cb;
     }
-    if let (Some(fa), Some(fb)) = (a.file_name(), b.file_name())
-        && fa == fb
-    {
-        let pa = a
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let pb = b
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        if let (Ok(cpa), Ok(cpb)) = (std::fs::canonicalize(pa), std::fs::canonicalize(pb)) {
-            return cpa == cpb;
+    if let (Some(fa), Some(fb)) = (a.file_name(), b.file_name()) {
+        let names_match = {
+            #[cfg(windows)]
+            {
+                fa.to_string_lossy()
+                    .eq_ignore_ascii_case(&fb.to_string_lossy())
+            }
+            #[cfg(not(windows))]
+            {
+                fa == fb
+            }
+        };
+        if names_match {
+            let pa = a
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let pb = b
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            if let (Ok(cpa), Ok(cpb)) = (std::fs::canonicalize(pa), std::fs::canonicalize(pb)) {
+                return cpa == cpb;
+            }
         }
     }
     false
@@ -395,7 +492,17 @@ pub async fn run_lossless_export(
     tools: &ToolPaths,
     req: ExportRequest,
     progress_tx: mpsc::UnboundedSender<ExportProgress>,
+    cancel_rx: watch::Receiver<bool>,
+) -> Result<Vec<PathBuf>, MediaEngineError> {
+    run_lossless_export_with_parallelism(tools, req, progress_tx, cancel_rx, None).await
+}
+
+pub(crate) async fn run_lossless_export_with_parallelism(
+    tools: &ToolPaths,
+    req: ExportRequest,
+    progress_tx: mpsc::UnboundedSender<ExportProgress>,
     mut cancel_rx: watch::Receiver<bool>,
+    max_parallelism: Option<usize>,
 ) -> Result<Vec<PathBuf>, MediaEngineError> {
     if req.selected_streams.is_empty() {
         return Err(MediaEngineError::InvalidExport(
@@ -415,6 +522,27 @@ pub async fn run_lossless_export(
         tokio::fs::create_dir_all(parent).await?;
     }
 
+    // Populate stream hints via fast header-only ffprobe if caller passed default empty stream_kinds.
+    let effective_hints = if req.smart_cut_hints.stream_kinds.is_empty() {
+        if let Ok(probed) = probe_streams_only_ffprobe(tools, &req.input).await {
+            let mut merged = SmartCutCodecHints::from_media_info(&probed);
+            if req.smart_cut_hints.video_codec.is_some() {
+                merged.video_codec = req.smart_cut_hints.video_codec.clone();
+            }
+            if req.smart_cut_hints.video_width.is_some() {
+                merged.video_width = req.smart_cut_hints.video_width;
+            }
+            if req.smart_cut_hints.video_height.is_some() {
+                merged.video_height = req.smart_cut_hints.video_height;
+            }
+            merged
+        } else {
+            req.smart_cut_hints.clone()
+        }
+    } else {
+        req.smart_cut_hints.clone()
+    };
+
     let has_sub_step = req.subtitles.as_ref().is_some_and(|t| !t.is_empty())
         && req.subtitle_export != SubtitleExportMode::None;
     let has_preset_step = req.export_preset != ExportPreset::LosslessCopy;
@@ -426,12 +554,31 @@ pub async fn run_lossless_export(
         1.0f32
     };
 
+    let hw_enc = if req.use_hw_encode {
+        detect_hw_encoders(tools).await
+    } else if (req.export_preset == ExportPreset::CustomTranscode
+        && req.transcode.codec == VideoCodecChoice::Av1)
+        || (req.smart_cut_plans.is_some()
+            && effective_hints
+                .video_codec
+                .as_deref()
+                .is_some_and(|c| matches!(c.to_ascii_lowercase().as_str(), "av1" | "av01")))
+    {
+        let probed = detect_hw_encoders(tools).await;
+        DetectedHwEncoders {
+            cpu_av1: probed.cpu_av1,
+            ..DetectedHwEncoders::default()
+        }
+    } else {
+        DetectedHwEncoders::default()
+    };
+
     // Animated image presets (GIF/WebP) and Audio-Only formats (MP3/WAV/FLAC/M4A) cannot mux raw
     // source streams directly with `-c copy`, so assemble losslessly into temporary `.mkv` clips first.
     let needs_mkv_stage =
         req.export_preset.is_image_animation() || req.export_preset.is_audio_only();
     let mut anim_stage_guard: Option<TempDirGuard> = None;
-    let assembly_req = if needs_mkv_stage {
+    let mut assembly_req = if needs_mkv_stage {
         let stage_dir = create_temp_work_dir(&req.output, "stage").await?;
         let stem = req
             .output
@@ -446,14 +593,17 @@ pub async fn run_lossless_export(
     } else {
         req.clone()
     };
+    assembly_req.smart_cut_hints = effective_hints.clone();
 
     let mut produced_clips = if let Some(plans) = assembly_req.smart_cut_plans.clone() {
         run_smart_cut_export(
             tools,
             &assembly_req,
             &plans,
+            hw_enc.cpu_av1,
             video_progress_scale,
             progress_tx.clone(),
+            max_parallelism,
             &mut cancel_rx,
         )
         .await?
@@ -463,6 +613,7 @@ pub async fn run_lossless_export(
             &assembly_req,
             video_progress_scale,
             progress_tx.clone(),
+            max_parallelism,
             &mut cancel_rx,
         )
         .await?
@@ -476,167 +627,56 @@ pub async fn run_lossless_export(
         1.0
     };
     let has_speed_or_reverse = (speed_factor - 1.0).abs() > 0.01 || req.reverse;
-    let mut clip_durations: Vec<TimestampUs> = if is_merge {
+    let orig_clip_durations: Vec<TimestampUs> = if is_merge {
         vec![TimestampUs(cut_ranges.iter().map(|r| r.duration().0).sum())]
     } else {
         cut_ranges.iter().map(|r| r.duration()).collect()
     };
+    let mut clip_durations = orig_clip_durations.clone();
     if (speed_factor - 1.0).abs() > 0.01 {
         for dur in &mut clip_durations {
             dur.0 = ((dur.0 as f64 / speed_factor).round() as i64).max(100_000);
         }
     }
-    let has_video_stream = req
-        .smart_cut_hints
-        .has_selected_video(&req.selected_streams)
-        || req.smart_cut_hints.stream_kinds.is_empty();
-    let mut selected_audio_streams: Vec<usize> = req
+
+    let has_video_stream = effective_hints.has_selected_video(&req.selected_streams)
+        || effective_hints.stream_kinds.is_empty();
+    // Preserve exact positional order of `req.selected_streams` (do NOT sort_unstable!).
+    let selected_audio_streams: Vec<usize> = req
         .selected_streams
         .iter()
         .copied()
-        .filter(|idx| req.smart_cut_hints.stream_kinds.get(idx) == Some(&TrackKind::Audio))
+        .filter(|idx| effective_hints.stream_kinds.get(idx) == Some(&TrackKind::Audio))
         .collect();
-    selected_audio_streams.sort_unstable();
     let has_audio_stream = !selected_audio_streams.is_empty();
-    let hw_enc = if req.use_hw_encode {
-        detect_hw_encoders(tools).await
-    } else if req.export_preset == ExportPreset::CustomTranscode
-        && req.transcode.codec == VideoCodecChoice::Av1
-    {
-        let probed = detect_hw_encoders(tools).await;
-        DetectedHwEncoders {
-            cpu_av1: probed.cpu_av1,
-            ..DetectedHwEncoders::default()
-        }
-    } else {
-        DetectedHwEncoders::default()
-    };
 
-    // Apply optional visual freeform crop and/or privacy blur/pixelate masks BEFORE 9:16 crop,
-    // subtitle burn-in, and GIF/WebP/Discord transcodes so censored regions stay masked everywhere!
-    if !req.video_effects.is_empty() && has_video_stream && !req.export_preset.is_audio_only() {
-        let (src_w, src_h) = match (
-            req.smart_cut_hints.video_width,
-            req.smart_cut_hints.video_height,
-        ) {
-            (Some(w), Some(h)) if w >= 4 && h >= 4 => (w, h),
-            _ => {
-                let probed = crate::ffprobe::probe_with_ffprobe(tools, &req.input).await?;
-                probed
-                    .primary_video_track()
-                    .and_then(|v| v.width.zip(v.height))
-                    .unwrap_or((1920, 1080))
-            }
-        };
-        if let Some(filter_graph) = build_video_fx_filter_complex(src_w, src_h, &req.video_effects)
-        {
-            let total = produced_clips.len().max(1);
-            for (i, clip_path) in produced_clips.iter().enumerate() {
-                let _ = progress_tx.send(ExportProgress {
-                    fraction: (video_progress_scale + 0.04 * (i as f32 / total as f32)).min(0.92),
-                    current_segment: i + 1,
-                    total_segments: total,
-                    status: format!("Applying crop & privacy blur ({}/{total})…", i + 1),
-                });
-                apply_video_effects_filter(
-                    tools,
-                    clip_path,
-                    &filter_graph,
-                    hw_enc.h264,
-                    &mut cancel_rx,
-                )
-                .await?;
-            }
-        }
-    }
-
-    // Apply optional speed/timelapse (0.5×–8×) and/or reverse pass BEFORE presets so sped-up
-    // and reversed clips flow seamlessly into MP4, GIF, WebP, Discord 10 MB, and 9:16 Shorts!
-    if has_speed_or_reverse {
-        let total = produced_clips.len().max(1);
-        for (i, clip_path) in produced_clips.iter().enumerate() {
-            let _ = progress_tx.send(ExportProgress {
-                fraction: (video_progress_scale + 0.06 * (i as f32 / total as f32)).min(0.94),
-                current_segment: i + 1,
-                total_segments: total,
-                status: format!("Applying speed / reverse ({}/{total})…", i + 1),
-            });
-            apply_speed_and_reverse(
-                tools,
-                clip_path,
-                speed_factor,
-                req.reverse,
-                has_video_stream && !req.export_preset.is_audio_only(),
-                has_audio_stream,
-                hw_enc.h264,
-                &mut cancel_rx,
-            )
-            .await?;
-        }
-    }
-
-    // For 9:16 vertical Shorts, crop BEFORE burning captions so ASS text lays out crisply inside 9:16!
-    if req.export_preset == ExportPreset::Shorts9x16 {
-        if !has_video_stream {
-            return Err(MediaEngineError::InvalidExport(
-                "9:16 Shorts preset requires a video stream".into(),
-            ));
-        }
-        let total = produced_clips.len().max(1);
-        for (i, clip_path) in produced_clips.iter().enumerate() {
-            let _ = progress_tx.send(ExportProgress {
-                fraction: (video_progress_scale + 0.08 * (i as f32 / total as f32)).min(0.95),
-                current_segment: i + 1,
-                total_segments: total,
-                status: format!("Cropping clip {}/{total} to 9:16 vertical…", i + 1),
-            });
-            let dur = clip_durations
-                .get(i)
-                .copied()
-                .unwrap_or(TimestampUs::from_millis(1_000));
-            apply_export_preset(
-                tools,
-                clip_path,
-                clip_path,
-                ExportPreset::Shorts9x16,
-                req.shorts_crop_x,
-                &req.transcode,
-                hw_enc,
-                dur,
-                has_audio_stream,
-                &mut cancel_rx,
-            )
-            .await?;
-        }
-    }
-
-    // Apply optional PNG / image logo watermark overlay (after 9:16 crop so corner anchor matches
-    // final framing, and before burned-in captions so captions remain crisp on top).
+    // Pre-validate watermark and video-requiring presets up front before encoding.
     if let Some(ref wm) = req.watermark
         && has_video_stream
         && !req.export_preset.is_audio_only()
+        && !wm.image_path.exists()
     {
-        if !wm.image_path.exists() {
-            return Err(MediaEngineError::InvalidExport(format!(
-                "watermark image not found: {}",
-                wm.image_path.display()
-            )));
-        }
-        let total = produced_clips.len().max(1);
-        for (i, clip_path) in produced_clips.iter().enumerate() {
-            let _ = progress_tx.send(ExportProgress {
-                fraction: (video_progress_scale + 0.09 * (i as f32 / total as f32)).min(0.95),
-                current_segment: i + 1,
-                total_segments: total,
-                status: format!("Compositing watermark ({}/{total})…", i + 1),
-            });
-            apply_watermark_overlay(tools, clip_path, wm, hw_enc.h264, &mut cancel_rx).await?;
-        }
+        return Err(MediaEngineError::InvalidExport(format!(
+            "watermark image not found: {}",
+            wm.image_path.display()
+        )));
+    }
+    if matches!(
+        req.export_preset,
+        ExportPreset::Shorts9x16
+            | ExportPreset::Discord10MB
+            | ExportPreset::AnimatedGif
+            | ExportPreset::AnimatedWebp
+            | ExportPreset::HevcArchive
+            | ExportPreset::CustomTranscode
+    ) && !has_video_stream
+    {
+        return Err(MediaEngineError::InvalidExport(format!(
+            "{} preset requires a video stream",
+            req.export_preset.short_label()
+        )));
     }
 
-    let mut sidecar_outputs: Vec<PathBuf> = Vec::new();
-    // Apply subtitles (Sidecar, SoftMux, or BurnIn with styled/karaoke ASS) before final GIF/WebP/Discord transcode
-    // so BurnIn captions automatically appear inside animated GIFs, WebPs, and Discord 10 MB clips!
     let effective_sub_mode = if (req.export_preset.is_image_animation()
         && req.subtitle_export != SubtitleExportMode::BurnIn)
         || (req.export_preset.is_audio_only()
@@ -646,113 +686,61 @@ pub async fn run_lossless_export(
     } else {
         req.subtitle_export
     };
-    if has_sub_step
+
+    if effective_sub_mode == SubtitleExportMode::BurnIn && !has_video_stream {
+        return Err(MediaEngineError::InvalidExport(
+            "cannot burn subtitles into an output with no video stream".into(),
+        ));
+    }
+
+    // Remap subtitles once and scale/reverse timestamps if speed/reverse is active so captions stay synced.
+    let remapped_subs: Vec<SubtitleTrack> = if has_sub_step
         && effective_sub_mode != SubtitleExportMode::None
         && let Some(ref sub_track) = req.subtitles
     {
-        let remapped = sub_track.remap_for_ranges(&cut_ranges, is_merge);
-        let caption_style = req.caption_style;
-        let custom_style = req.custom_caption_style.clone();
+        sub_track
+            .remap_for_ranges(&cut_ranges, is_merge)
+            .into_iter()
+            .enumerate()
+            .map(|(i, track)| {
+                let orig_dur = orig_clip_durations
+                    .get(i)
+                    .copied()
+                    .unwrap_or(TimestampUs::ZERO);
+                adjust_subtitle_for_speed_reverse(&track, orig_dur, speed_factor, req.reverse)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
-        if produced_clips.len() == 1 {
-            if let Some(remapped_track) = remapped.first() {
-                let _ = progress_tx.send(ExportProgress {
-                    fraction: (video_progress_scale + 0.08).min(0.92),
-                    current_segment: 1,
-                    total_segments: 1,
-                    status: subtitle_status_label(effective_sub_mode).into(),
-                });
-                if let Some(sidecar) = apply_subtitle_to_clip_with_video_flag(
-                    tools,
-                    &produced_clips[0],
-                    remapped_track,
-                    effective_sub_mode,
-                    caption_style,
-                    custom_style.as_ref(),
-                    has_video_stream,
-                    &mut cancel_rx,
-                )
-                .await?
-                {
-                    sidecar_outputs.push(sidecar);
-                }
+    // Resolve optional freeform crop / blur filtergraph once using fast header-only probe if needed.
+    let video_fx_graph: Option<String> = if !req.video_effects.is_empty()
+        && has_video_stream
+        && !req.export_preset.is_audio_only()
+    {
+        let (src_w, src_h) = match (effective_hints.video_width, effective_hints.video_height) {
+            (Some(w), Some(h)) if w >= 4 && h >= 4 => (w, h),
+            _ => {
+                let probed = probe_streams_only_ffprobe(tools, &req.input).await?;
+                probed
+                    .primary_video_track()
+                    .and_then(|v| v.width.zip(v.height))
+                    .unwrap_or((1920, 1080))
             }
-        } else {
-            let max_workers = export_parallelism(produced_clips.len());
-            let sem = Arc::new(Semaphore::new(max_workers));
-            let (abort_tx, shared_cancel) = spawn_cancel_bridge(cancel_rx.clone());
-            let agg = ParallelProgress::new(
-                produced_clips.len(),
-                video_progress_scale,
-                0.15,
-                subtitle_status_label(effective_sub_mode),
-                progress_tx.clone(),
-            );
-            let mut set: JoinSet<Result<(usize, Option<PathBuf>), MediaEngineError>> =
-                JoinSet::new();
+        };
+        build_video_fx_filter_complex(src_w, src_h, &req.video_effects)
+    } else {
+        None
+    };
 
-            for (i, clip_path) in produced_clips.iter().cloned().enumerate() {
-                let Some(remapped_track) = remapped.get(i).cloned() else {
-                    agg.mark_done(i);
-                    continue;
-                };
-                let permit_sem = sem.clone();
-                let tools_c = tools.clone();
-                let mut task_cancel = shared_cancel.clone();
-                let agg_c = agg.clone();
-                let custom_c = custom_style.clone();
-                set.spawn(async move {
-                    let _permit = permit_sem
-                        .acquire_owned()
-                        .await
-                        .map_err(|_| MediaEngineError::Cancelled)?;
-                    let sidecar = apply_subtitle_to_clip_with_video_flag(
-                        &tools_c,
-                        &clip_path,
-                        &remapped_track,
-                        effective_sub_mode,
-                        caption_style,
-                        custom_c.as_ref(),
-                        has_video_stream,
-                        &mut task_cancel,
-                    )
-                    .await?;
-                    agg_c.mark_done(i);
-                    Ok((i, sidecar))
-                });
-            }
-
-            let mut sidecars: Vec<Option<PathBuf>> = vec![None; produced_clips.len()];
-            while let Some(joined) = set.join_next().await {
-                match joined {
-                    Ok(Ok((i, sidecar))) => {
-                        sidecars[i] = sidecar;
-                    }
-                    Ok(Err(e)) => {
-                        let _ = abort_tx.send(true);
-                        set.abort_all();
-                        return Err(e);
-                    }
-                    Err(e) => {
-                        let _ = abort_tx.send(true);
-                        set.abort_all();
-                        return Err(MediaEngineError::Internal(format!(
-                            "subtitle task panicked: {e}"
-                        )));
-                    }
-                }
-            }
-            for sc in sidecars.into_iter().flatten() {
-                sidecar_outputs.push(sc);
-            }
-        }
-    }
-
-    // Apply post-subtitle delivery presets (Discord 10 MB, Animated GIF, Animated WebP, H.265 Archive,
-    // Custom Transcode workbench, or Lossless with standalone HDR→SDR / fade-in/out filters).
-    let run_post_video_preset = matches!(
+    // Determine whether the unified single-pass video render pipeline needs to run.
+    let has_burn_in = effective_sub_mode == SubtitleExportMode::BurnIn
+        && remapped_subs.iter().any(|t| !t.is_empty());
+    let has_video_preset = matches!(
         req.export_preset,
-        ExportPreset::Discord10MB
+        ExportPreset::Shorts9x16
+            | ExportPreset::Discord10MB
             | ExportPreset::AnimatedGif
             | ExportPreset::AnimatedWebp
             | ExportPreset::HevcArchive
@@ -760,20 +748,21 @@ pub async fn run_lossless_export(
     ) || (req.export_preset == ExportPreset::LosslessCopy
         && req.transcode.has_video_post_filters()
         && has_video_stream);
-    if run_post_video_preset {
-        if !has_video_stream {
-            return Err(MediaEngineError::InvalidExport(format!(
-                "{} preset requires a video stream",
-                req.export_preset.short_label()
-            )));
-        }
-        let total = produced_clips.len().max(1);
-        let mut final_paths = Vec::with_capacity(produced_clips.len());
-        for (i, clip_path) in produced_clips.iter().enumerate() {
-            let target_path = if req.export_preset.is_image_animation() {
-                if produced_clips.len() == 1 {
-                    req.output.clone()
-                } else {
+    let has_unified_video_pass = !req.export_preset.is_audio_only()
+        && has_video_stream
+        && (video_fx_graph.is_some()
+            || has_speed_or_reverse
+            || req.watermark.is_some()
+            || has_burn_in
+            || has_video_preset);
+
+    // Pre-compute final target paths for staged presets (`AnimatedGif`, `AnimatedWebp`, `AudioOnly`).
+    let staged_final_paths: Vec<PathBuf> = if needs_mkv_stage {
+        if produced_clips.len() == 1 {
+            vec![req.output.clone()]
+        } else {
+            let raw: Vec<PathBuf> = (0..produced_clips.len())
+                .map(|i| {
                     let label = req
                         .smart_cut_plans
                         .as_ref()
@@ -793,35 +782,59 @@ pub async fn run_lossless_export(
                         start,
                         end,
                     )
-                }
+                })
+                .collect();
+            deduplicate_output_paths(raw)
+        }
+    } else {
+        produced_clips.clone()
+    };
+
+    // Unified single-pass video filtergraph + encode (collapses up to 6 sequential lossy encodes
+    // into 1 single encode pass: FX -> Speed/Reverse -> 9:16 -> Watermark -> BurnIn -> Preset/Fades!).
+    if has_unified_video_pass {
+        let total = produced_clips.len().max(1);
+        let mut final_paths = Vec::with_capacity(produced_clips.len());
+        for (i, clip_path) in produced_clips.iter().enumerate() {
+            let target_path = if req.export_preset.is_image_animation() {
+                staged_final_paths
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| req.output.clone())
             } else {
                 clip_path.clone()
             };
+            let dur = clip_durations
+                .get(i)
+                .copied()
+                .unwrap_or(TimestampUs::from_millis(1_000));
+            let burn_sub = if effective_sub_mode == SubtitleExportMode::BurnIn {
+                remapped_subs.get(i).filter(|t| !t.is_empty())
+            } else {
+                None
+            };
             let _ = progress_tx.send(ExportProgress {
-                fraction: (0.86 + 0.10 * (i as f32 / total as f32)).min(0.97),
+                fraction: (video_progress_scale + 0.14 * (i as f32 / total as f32)).min(0.95),
                 current_segment: i + 1,
                 total_segments: total,
                 status: format!(
-                    "Encoding {} ({}/{total})…",
+                    "Rendering {} ({}/{total})…",
                     if req.export_preset == ExportPreset::LosslessCopy {
-                        "HDR/Fades"
+                        "video filters"
                     } else {
                         req.export_preset.short_label()
                     },
                     i + 1
                 ),
             });
-            let dur = clip_durations
-                .get(i)
-                .copied()
-                .unwrap_or(TimestampUs::from_millis(1_000));
-            apply_export_preset(
+            apply_unified_video_render(
                 tools,
                 clip_path,
                 &target_path,
-                req.export_preset,
-                req.shorts_crop_x,
-                &req.transcode,
+                &req,
+                video_fx_graph.as_deref(),
+                speed_factor,
+                burn_sub,
                 hw_enc,
                 dur,
                 has_audio_stream,
@@ -831,42 +844,41 @@ pub async fn run_lossless_export(
             final_paths.push(target_path);
         }
         produced_clips = final_paths;
+    } else if !req.export_preset.is_audio_only()
+        && !has_video_stream
+        && has_speed_or_reverse
+        && has_audio_stream
+    {
+        // Pure audio container (no video stream) with speed/reverse enabled.
+        let total = produced_clips.len().max(1);
+        for (i, clip_path) in produced_clips.iter().enumerate() {
+            let _ = progress_tx.send(ExportProgress {
+                fraction: (video_progress_scale + 0.10 * (i as f32 / total as f32)).min(0.94),
+                current_segment: i + 1,
+                total_segments: total,
+                status: format!("Applying audio speed / reverse ({}/{total})…", i + 1),
+            });
+            apply_audio_speed_reverse(tools, clip_path, speed_factor, req.reverse, &mut cancel_rx)
+                .await?;
+        }
     }
 
     // Apply Audio-Only extraction (.mp3 / .wav / .flac / .m4a) OR lossless-video audio mixdown / -14 LUFS loudnorm.
     if let ExportPreset::AudioOnly(audio_fmt) = req.export_preset {
-        if !has_audio_stream && !req.smart_cut_hints.stream_kinds.is_empty() {
+        if !has_audio_stream && !effective_hints.stream_kinds.is_empty() {
             return Err(MediaEngineError::InvalidExport(
                 "Audio-Only export requires at least one selected audio stream".into(),
             ));
         }
         let audio_plan = build_audio_filter_plan(&selected_audio_streams, &req.audio_options);
+        let (_, spd_af) = build_speed_reverse_filters(speed_factor, req.reverse, false, true);
         let total = produced_clips.len().max(1);
         let mut final_paths = Vec::with_capacity(produced_clips.len());
         for (i, clip_path) in produced_clips.iter().enumerate() {
-            let target_path = if produced_clips.len() == 1 {
-                req.output.clone()
-            } else {
-                let label = req
-                    .smart_cut_plans
-                    .as_ref()
-                    .and_then(|p| p.get(i))
-                    .map(|p| p.label.as_str())
-                    .or_else(|| req.segments.get(i).map(|s| s.label.as_str()))
-                    .unwrap_or("");
-                let (start, end) = cut_ranges
-                    .get(i)
-                    .map(|r| (r.start, r.end))
-                    .unwrap_or((TimestampUs::ZERO, TimestampUs::ZERO));
-                build_segment_output_path(
-                    &req.output,
-                    &req.filename_template,
-                    i + 1,
-                    label,
-                    start,
-                    end,
-                )
-            };
+            let target_path = staged_final_paths
+                .get(i)
+                .cloned()
+                .unwrap_or_else(|| req.output.clone());
             let _ = progress_tx.send(ExportProgress {
                 fraction: (0.86 + 0.12 * (i as f32 / total as f32)).min(0.98),
                 current_segment: i + 1,
@@ -883,6 +895,7 @@ pub async fn run_lossless_export(
                 &target_path,
                 audio_fmt,
                 audio_plan.as_ref(),
+                spd_af.as_deref(),
                 &mut cancel_rx,
             )
             .await?;
@@ -896,7 +909,7 @@ pub async fn run_lossless_export(
         let total = produced_clips.len().max(1);
         for (i, clip_path) in produced_clips.iter().enumerate() {
             let _ = progress_tx.send(ExportProgress {
-                fraction: (0.90 + 0.06 * (i as f32 / total as f32)).min(0.97),
+                fraction: (0.90 + 0.05 * (i as f32 / total as f32)).min(0.96),
                 current_segment: i + 1,
                 total_segments: total,
                 status: format!("Processing audio mixdown / loudness ({}/{total})…", i + 1),
@@ -911,109 +924,210 @@ pub async fn run_lossless_export(
             .await?;
         }
     }
+
+    // Drop the `.mkv` stage directory AFTER final `.gif`/`.webp`/audio files are written,
+    // and BEFORE writing sidecar subtitles so AudioOnly + Sidecar files are placed beside
+    // the real final outputs and never deleted!
     drop(anim_stage_guard);
 
-    // Apply lossless per-stream sync delay (`-itsoffset`), language/title/disposition flags,
-    // and external audio/subtitle/video track muxing (skip on GIF/WebP and raw audio-only outputs).
-    let has_stream_overrides = req
-        .stream_overrides
-        .iter()
-        .any(|(src_idx, ovr)| req.selected_streams.contains(src_idx) && !ovr.is_empty());
-    let has_external_or_stream_mux = !req.export_preset.is_image_animation()
-        && !req.export_preset.is_audio_only()
-        && (!req.external_tracks.is_empty() || has_stream_overrides);
-    if has_external_or_stream_mux {
-        let total = produced_clips.len().max(1);
-        for (i, clip_path) in produced_clips.iter().enumerate() {
-            let _ = progress_tx.send(ExportProgress {
-                fraction: (0.95 + 0.02 * (i as f32 / total as f32)).min(0.97),
-                current_segment: i + 1,
-                total_segments: total,
-                status: format!("Muxing external tracks & stream flags ({}/{total})…", i + 1),
-            });
-            let clip_dur = clip_durations.get(i).copied().unwrap_or(TimestampUs::ZERO);
-            apply_stream_overrides_and_external_tracks(
-                tools,
-                clip_path,
-                &req.selected_streams,
-                &req.stream_overrides,
-                &req.external_tracks,
-                req.audio_options.mix_audio_tracks,
-                clip_dur,
-                &mut cancel_rx,
-            )
-            .await?;
+    // Apply Sidecar or SoftMux subtitles (BurnIn already ran inside the unified single-pass render).
+    let mut sidecar_outputs: Vec<PathBuf> = Vec::new();
+    if !remapped_subs.is_empty()
+        && matches!(
+            effective_sub_mode,
+            SubtitleExportMode::Sidecar(_) | SubtitleExportMode::SoftMux
+        )
+    {
+        if produced_clips.len() == 1 {
+            if let Some(remapped_track) = remapped_subs.first() {
+                let _ = progress_tx.send(ExportProgress {
+                    fraction: 0.94,
+                    current_segment: 1,
+                    total_segments: 1,
+                    status: subtitle_status_label(effective_sub_mode).into(),
+                });
+                if let Some(sidecar) = apply_subtitle_to_clip_with_video_flag(
+                    tools,
+                    &produced_clips[0],
+                    remapped_track,
+                    effective_sub_mode,
+                    req.caption_style,
+                    req.custom_caption_style.as_ref(),
+                    hw_enc.h264,
+                    has_video_stream,
+                    &mut cancel_rx,
+                )
+                .await?
+                {
+                    sidecar_outputs.push(sidecar);
+                }
+            }
+        } else {
+            let max_workers = export_parallelism(produced_clips.len(), max_parallelism);
+            let sem = Arc::new(Semaphore::new(max_workers));
+            let (abort_tx, shared_cancel) = spawn_cancel_bridge(cancel_rx.clone());
+            let agg = ParallelProgress::new(
+                produced_clips.len(),
+                0.92,
+                0.04,
+                subtitle_status_label(effective_sub_mode),
+                progress_tx.clone(),
+            );
+            let mut set: JoinSet<Result<(usize, Option<PathBuf>), MediaEngineError>> =
+                JoinSet::new();
+
+            for (i, clip_path) in produced_clips.iter().cloned().enumerate() {
+                let Some(remapped_track) = remapped_subs.get(i).cloned() else {
+                    agg.mark_done(i);
+                    continue;
+                };
+                let permit_sem = sem.clone();
+                let tools_c = tools.clone();
+                let mut task_cancel = shared_cancel.clone();
+                let agg_c = agg.clone();
+                let custom_c = req.custom_caption_style.clone();
+                let caption_style = req.caption_style;
+                let hw_h264 = hw_enc.h264;
+                set.spawn(async move {
+                    let _permit = permit_sem
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| MediaEngineError::Cancelled)?;
+                    let sidecar = apply_subtitle_to_clip_with_video_flag(
+                        &tools_c,
+                        &clip_path,
+                        &remapped_track,
+                        effective_sub_mode,
+                        caption_style,
+                        custom_c.as_ref(),
+                        hw_h264,
+                        has_video_stream,
+                        &mut task_cancel,
+                    )
+                    .await?;
+                    agg_c.mark_done(i);
+                    Ok((i, sidecar))
+                });
+            }
+
+            let mut sidecars: Vec<Option<PathBuf>> = vec![None; produced_clips.len()];
+            while let Some(joined) = set.join_next().await {
+                match joined {
+                    Ok(Ok((i, sidecar))) => {
+                        sidecars[i] = sidecar;
+                    }
+                    Ok(Err(e)) => {
+                        let _ = abort_tx.send(true);
+                        set.abort_all();
+                        while set.join_next().await.is_some() {}
+                        return Err(e);
+                    }
+                    Err(e) => {
+                        let _ = abort_tx.send(true);
+                        set.abort_all();
+                        while set.join_next().await.is_some() {}
+                        return Err(MediaEngineError::Internal(format!(
+                            "subtitle task panicked: {e}"
+                        )));
+                    }
+                }
+            }
+            for sc in sidecars.into_iter().flatten() {
+                sidecar_outputs.push(sc);
+            }
         }
     }
 
-    // Apply lossless container metadata, display-matrix rotation & chapters (skip on GIF/WebP and raw audio formats).
-    let has_meta_step = !req.export_preset.is_image_animation()
-        && !req.export_preset.is_audio_only()
-        && (req.metadata.has_overrides() || !req.chapters.is_empty());
-    if has_meta_step {
+    // Collapse ALL lossless post-mux features (stream overrides, external tracks, metadata,
+    // display-matrix rotation, chapters, and cover art) into ONE single `-c copy` remux pass!
+    if !req.export_preset.is_image_animation() && !req.export_preset.is_audio_only() {
+        let has_stream_overrides = req
+            .stream_overrides
+            .iter()
+            .any(|(src_idx, ovr)| req.selected_streams.contains(src_idx) && !ovr.is_empty());
+        let has_external_tracks = !req.external_tracks.is_empty();
         let remapped_chapters = if is_merge && !req.chapters.is_empty() {
-            remap_chapters_for_merged_ranges(&req.chapters, &cut_ranges)
+            let base = remap_chapters_for_merged_ranges(&req.chapters, &cut_ranges);
+            let orig_total = orig_clip_durations
+                .first()
+                .copied()
+                .unwrap_or(TimestampUs::ZERO);
+            adjust_chapters_for_speed_reverse(&base, orig_total, speed_factor, req.reverse)
         } else {
             Vec::new()
         };
-        if req.metadata.has_overrides() || !remapped_chapters.is_empty() {
-            let _ = progress_tx.send(ExportProgress {
-                fraction: 0.97,
-                current_segment: produced_clips.len().max(1),
-                total_segments: produced_clips.len().max(1),
-                status: "Applying lossless metadata, rotation & chapters…".into(),
-            });
-            for clip_path in &produced_clips {
+        let has_meta_or_chapters = req.metadata.has_overrides() || !remapped_chapters.is_empty();
+
+        // Capture cover JPEG once if requested and any output container supports cover art.
+        let mut _cover_dir_guard: Option<TempDirGuard> = None;
+        let cover_jpg_path: Option<PathBuf> = if let Some(cover_pts) = req.cover_frame_pts
+            && has_video_stream
+            && produced_clips.iter().any(|p| supports_cover_art(p))
+            && let Some(vid_idx) = req
+                .selected_streams
+                .iter()
+                .copied()
+                .find(|idx| effective_hints.stream_kinds.get(idx) == Some(&TrackKind::Video))
+                .or_else(|| effective_hints.stream_kinds.is_empty().then_some(0usize))
+        {
+            let cover_dir = create_temp_work_dir(&req.output, "cover").await?;
+            let cover_jpg = cover_dir.join("cover.jpg");
+            _cover_dir_guard = Some(TempDirGuard(cover_dir));
+            crate::snapshot::capture_frame_snapshot(
+                tools, &req.input, vid_idx, cover_pts, &cover_jpg,
+            )
+            .await?;
+            Some(cover_jpg)
+        } else {
+            None
+        };
+
+        let needs_post_mux = has_stream_overrides
+            || has_external_tracks
+            || has_meta_or_chapters
+            || cover_jpg_path.is_some();
+
+        if needs_post_mux {
+            let total = produced_clips.len().max(1);
+            for (i, clip_path) in produced_clips.iter().enumerate() {
+                let clip_cover = cover_jpg_path
+                    .as_deref()
+                    .filter(|_| supports_cover_art(clip_path));
+                if !has_stream_overrides
+                    && !has_external_tracks
+                    && !has_meta_or_chapters
+                    && clip_cover.is_none()
+                {
+                    continue;
+                }
+                let _ = progress_tx.send(ExportProgress {
+                    fraction: (0.96 + 0.03 * (i as f32 / total as f32)).min(0.99),
+                    current_segment: i + 1,
+                    total_segments: total,
+                    status: format!("Applying lossless container mux ({}/{total})…", i + 1),
+                });
+                let clip_dur = clip_durations.get(i).copied().unwrap_or(TimestampUs::ZERO);
                 let chs = if is_merge {
                     remapped_chapters.as_slice()
                 } else {
                     &[]
                 };
-                apply_metadata_rotation_and_chapters(
+                apply_lossless_post_mux(
                     tools,
                     clip_path,
+                    &req.selected_streams,
+                    &effective_hints.stream_kinds,
+                    &req.stream_overrides,
+                    &req.external_tracks,
+                    req.audio_options.mix_audio_tracks,
+                    clip_dur,
                     &req.metadata,
                     chs,
                     has_video_stream,
+                    clip_cover,
                     &mut cancel_rx,
                 )
                 .await?;
-            }
-        }
-    }
-
-    // Optionally embed the playhead frame as a zero-reencode container cover thumbnail (`attached_pic`).
-    if let Some(cover_pts) = req.cover_frame_pts
-        && has_video_stream
-        && !req.export_preset.is_image_animation()
-        && !req.export_preset.is_audio_only()
-        && let Some(vid_idx) = req
-            .selected_streams
-            .iter()
-            .copied()
-            .find(|idx| req.smart_cut_hints.stream_kinds.get(idx) == Some(&TrackKind::Video))
-            .or_else(|| {
-                req.smart_cut_hints
-                    .stream_kinds
-                    .is_empty()
-                    .then_some(0usize)
-            })
-    {
-        let cover_dir = create_temp_work_dir(&req.output, "cover").await?;
-        let _cover_guard = TempDirGuard(cover_dir.clone());
-        let cover_jpg = cover_dir.join("cover.jpg");
-        crate::snapshot::capture_frame_snapshot(tools, &req.input, vid_idx, cover_pts, &cover_jpg)
-            .await?;
-        for clip_path in &produced_clips {
-            let ext = output_ext(clip_path).to_ascii_lowercase();
-            if matches!(ext.as_str(), "mp4" | "mov" | "m4v" | "mkv") {
-                let _ = progress_tx.send(ExportProgress {
-                    fraction: 0.985,
-                    current_segment: produced_clips.len().max(1),
-                    total_segments: produced_clips.len().max(1),
-                    status: "Embedding lossless cover thumbnail…".into(),
-                });
-                attach_cover_thumbnail(tools, clip_path, &cover_jpg, &mut cancel_rx).await?;
             }
         }
     }
@@ -1044,34 +1158,184 @@ pub async fn run_lossless_export(
     Ok(all_outputs)
 }
 
-async fn apply_watermark_overlay(
+fn supports_cover_art(path: &Path) -> bool {
+    matches!(
+        output_ext(path).to_ascii_lowercase().as_str(),
+        "mp4" | "mov" | "m4v" | "mkv"
+    )
+}
+
+fn adjust_subtitle_for_speed_reverse(
+    track: &SubtitleTrack,
+    orig_dur: TimestampUs,
+    speed_factor: f64,
+    reverse: bool,
+) -> SubtitleTrack {
+    let change_speed = (speed_factor - 1.0).abs() > 0.01;
+    if !change_speed && !reverse {
+        return track.clone();
+    }
+    if !reverse {
+        let mut out = track.clone_without_history();
+        out.convert_fps_drift(1.0, speed_factor);
+        return out;
+    }
+
+    // Reverse cue timings against `orig_dur`, then scale by `1 / speed_factor`.
+    let dur_us = orig_dur.0.max(0);
+    let inv_speed = 1.0 / speed_factor;
+    let mut out = SubtitleTrack::new(track.format);
+    out.title = track.title.clone();
+    out.language = track.language.clone();
+    for cue in track.cues() {
+        let rev_start = dur_us.saturating_sub(cue.end.0).max(0);
+        let rev_end = dur_us.saturating_sub(cue.start.0).max(rev_start + 10_000);
+        let new_start = TimestampUs(((rev_start as f64) * inv_speed).round().max(0.0) as i64);
+        let new_end = TimestampUs(
+            ((rev_end as f64) * inv_speed)
+                .round()
+                .max((new_start.0 + 10_000) as f64) as i64,
+        );
+        if let Ok(new_id) = out.add_cue(new_start, new_end, &cue.text)
+            && let Some(ref tr) = cue.translation
+        {
+            let _ = out.update_cue_translation(new_id, Some(tr.clone()));
+        }
+    }
+    out
+}
+
+fn adjust_chapters_for_speed_reverse(
+    chapters: &[Chapter],
+    orig_dur: TimestampUs,
+    speed_factor: f64,
+    reverse: bool,
+) -> Vec<Chapter> {
+    let change_speed = (speed_factor - 1.0).abs() > 0.01;
+    if (!change_speed && !reverse) || chapters.is_empty() {
+        return chapters.to_vec();
+    }
+    let dur_us = orig_dur.0.max(0);
+    let inv_speed = 1.0 / speed_factor;
+    let mut out: Vec<Chapter> = chapters
+        .iter()
+        .filter_map(|ch| {
+            let (s0, e0) = if reverse {
+                (
+                    dur_us.saturating_sub(ch.end.0).max(0),
+                    dur_us.saturating_sub(ch.start.0).max(0),
+                )
+            } else {
+                (ch.start.0.max(0), ch.end.0.max(0))
+            };
+            let ns = TimestampUs(((s0 as f64) * inv_speed).round().max(0.0) as i64);
+            let ne = TimestampUs(((e0 as f64) * inv_speed).round().max(0.0) as i64);
+            (ne > ns).then(|| Chapter {
+                title: ch.title.clone(),
+                start: ns,
+                end: ne,
+            })
+        })
+        .collect();
+    out.sort_by_key(|c| c.start);
+    out
+}
+
+fn build_container_h264_or_vp9_args(
+    dest: &Path,
+    backend: HwEncodeBackend,
+    crf: u32,
+    target_bitrate_kbps: Option<u32>,
+) -> Vec<String> {
+    if output_ext(dest).eq_ignore_ascii_case("webm") {
+        let mut args = vec!["-c:v".into(), "libvpx-vp9".into()];
+        if let Some(kbps) = target_bitrate_kbps {
+            args.extend(["-b:v".into(), format!("{kbps}k")]);
+        } else {
+            args.extend([
+                "-crf".into(),
+                crf.clamp(18, 36).to_string(),
+                "-b:v".into(),
+                "0".into(),
+            ]);
+        }
+        args.extend([
+            "-deadline".into(),
+            "good".into(),
+            "-cpu-used".into(),
+            "4".into(),
+            "-pix_fmt".into(),
+            "yuv420p".into(),
+        ]);
+        args
+    } else {
+        build_h264_encode_args(backend, crf, target_bitrate_kbps)
+    }
+}
+
+fn build_container_audio_args(dest: &Path, is_prores: bool, bitrate: &str) -> Vec<String> {
+    if is_prores {
+        vec!["-c:a".into(), "pcm_s16le".into()]
+    } else if output_ext(dest).eq_ignore_ascii_case("webm") {
+        vec![
+            "-c:a".into(),
+            "libopus".into(),
+            "-b:a".into(),
+            bitrate.into(),
+        ]
+    } else {
+        vec!["-c:a".into(), "aac".into(), "-b:a".into(), bitrate.into()]
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_unified_video_render(
     tools: &ToolPaths,
-    clip_path: &Path,
-    wm: &WatermarkConfig,
-    hw_h264: HwEncodeBackend,
+    input_path: &Path,
+    output_path: &Path,
+    req: &ExportRequest,
+    video_fx_graph: Option<&str>,
+    speed_factor: f64,
+    burn_sub: Option<&SubtitleTrack>,
+    hw_enc: DetectedHwEncoders,
+    duration: TimestampUs,
+    has_audio: bool,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), MediaEngineError> {
-    let filter_graph = build_watermark_filter_complex(wm);
-    let res = run_watermark_overlay_once(
+    let res = run_unified_video_render_once(
         tools,
-        clip_path,
-        &wm.image_path,
-        &filter_graph,
-        hw_h264,
+        input_path,
+        output_path,
+        req,
+        video_fx_graph,
+        speed_factor,
+        burn_sub,
+        hw_enc,
+        duration,
+        has_audio,
         cancel_rx,
     )
     .await;
-    if hw_h264.is_gpu() && matches!(res, Err(MediaEngineError::ProcessFailed { .. })) {
+    if hw_enc.has_gpu() && matches!(res, Err(MediaEngineError::ProcessFailed { .. })) {
         tracing::warn!(
-            gpu = hw_h264.label(),
-            "GPU watermark encode failed; transparently retrying on CPU"
+            preset = req.export_preset.short_label(),
+            gpu = %hw_enc.summary_badge(),
+            "GPU hardware video render failed; transparently retrying on CPU"
         );
-        return run_watermark_overlay_once(
+        return run_unified_video_render_once(
             tools,
-            clip_path,
-            &wm.image_path,
-            &filter_graph,
-            HwEncodeBackend::Cpu,
+            input_path,
+            output_path,
+            req,
+            video_fx_graph,
+            speed_factor,
+            burn_sub,
+            DetectedHwEncoders {
+                cpu_av1: hw_enc.cpu_av1,
+                ..DetectedHwEncoders::default()
+            },
+            duration,
+            has_audio,
             cancel_rx,
         )
         .await;
@@ -1079,170 +1343,253 @@ async fn apply_watermark_overlay(
     res
 }
 
-async fn run_watermark_overlay_once(
+#[allow(clippy::too_many_arguments)]
+async fn run_unified_video_render_once(
     tools: &ToolPaths,
-    clip_path: &Path,
-    wm_path: &Path,
-    filter_graph: &str,
-    hw_h264: HwEncodeBackend,
+    input_path: &Path,
+    output_path: &Path,
+    req: &ExportRequest,
+    video_fx_graph: Option<&str>,
+    speed_factor: f64,
+    burn_sub: Option<&SubtitleTrack>,
+    hw_enc: DetectedHwEncoders,
+    duration: TimestampUs,
+    has_audio: bool,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), MediaEngineError> {
     if *cancel_rx.borrow() {
         return Err(MediaEngineError::Cancelled);
     }
-    let mut tmp_guard = TempFileGuard::new(sibling_temp_output(clip_path));
-    let enc_args = build_h264_encode_args(hw_h264, 18, None);
+
+    // Always write to a sibling temp file first so cancellation/failure never leaves a corrupt output.
+    let mut tmp_out_guard = TempFileGuard::new(sibling_temp_output(output_path));
+    let dest = tmp_out_guard.path();
+    let preset = req.export_preset;
+    let is_anim = preset.is_image_animation();
+
+    let mut tmp_ass_guard: Option<TempFileGuard> = None;
     let mut cmd = configure_command(&tools.ffmpeg);
     cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
-        .arg(clip_path)
-        .arg("-i")
-        .arg(wm_path)
-        .args([
-            "-filter_complex",
-            filter_graph,
-            "-map",
-            "[vout]",
-            "-map",
-            "0:a?",
-            "-map",
-            "0:s?",
-        ])
-        .args(&enc_args)
-        .args(["-c:a", "copy", "-c:s", "copy"]);
-    if is_mp4_family(clip_path) {
-        cmd.args(["-movflags", "+faststart"]);
-    }
-    let mut child = cmd
-        .arg(tmp_guard.path())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let stderr_handle = child.stderr.take().map(|mut err_pipe| {
-        tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = tokio::io::AsyncReadExt::read_to_end(&mut err_pipe, &mut buf).await;
-            String::from_utf8_lossy(&buf).trim().to_string()
-        })
-    });
-    let status = tokio::select! {
-        biased;
-        changed = cancel_rx.changed() => {
-            if changed.is_ok() && *cancel_rx.borrow() {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Err(MediaEngineError::Cancelled);
-            }
-            child.wait().await?
-        }
-        res = child.wait() => res?,
-    };
-    if !status.success() {
-        let stderr = match stderr_handle {
-            Some(h) => h.await.unwrap_or_default(),
-            None => String::new(),
-        };
-        return Err(MediaEngineError::ProcessFailed {
-            tool: "ffmpeg",
-            message: stderr,
-        });
-    }
-    replace_file(tmp_guard.path(), clip_path).await?;
-    tmp_guard.disarm();
-    Ok(())
-}
+        .arg(input_path);
 
-async fn apply_video_effects_filter(
-    tools: &ToolPaths,
-    clip_path: &Path,
-    filter_complex: &str,
-    backend: HwEncodeBackend,
-    cancel_rx: &mut watch::Receiver<bool>,
-) -> Result<(), MediaEngineError> {
-    let res =
-        run_video_effects_filter_once(tools, clip_path, filter_complex, backend, cancel_rx).await;
-    if backend.is_gpu() && matches!(res, Err(MediaEngineError::ProcessFailed { .. })) {
-        tracing::warn!(
-            backend = backend.label(),
-            "GPU video FX encode failed; transparently retrying with CPU libx264"
-        );
-        return run_video_effects_filter_once(
-            tools,
-            clip_path,
-            filter_complex,
-            HwEncodeBackend::Cpu,
-            cancel_rx,
+    if let Some(ref wm) = req.watermark {
+        cmd.arg("-i").arg(&wm.image_path);
+    }
+
+    // Build single unified `-filter_complex` chain over `[0:v:0]` in exact visual order:
+    // 1) Freeform crop / privacy blur -> 2) Speed/Reverse -> 3) 9:16 Shorts -> 4) Watermark
+    // -> 5) Burn-in ASS captions -> 6) HDR->SDR / scale / fades -> 7) Preset tail (Discord/GIF/WebP).
+    let mut stages: Vec<String> = Vec::new();
+    let mut cur_v = "0:v:0".to_string();
+
+    if let Some(fx) = video_fx_graph {
+        stages.push(fx.to_string());
+        cur_v = "vfx".to_string();
+    }
+
+    let (spd_vf, spd_af) = build_speed_reverse_filters(speed_factor, req.reverse, true, has_audio);
+    if let Some(ref vf) = spd_vf {
+        stages.push(format!("[{cur_v}]{vf}[vspd]"));
+        cur_v = "vspd".to_string();
+    }
+
+    if preset == ExportPreset::Shorts9x16 {
+        let shorts_vf = build_shorts_9x16_filter(req.shorts_crop_x);
+        stages.push(format!("[{cur_v}]{shorts_vf}[v916]"));
+        cur_v = "v916".to_string();
+    }
+
+    if let Some(ref wm) = req.watermark {
+        let wm_fg = build_watermark_filter_complex(wm)
+            .replacen("[0:v]", &format!("[{cur_v}]"), 1)
+            .replacen("[vout]", "[vwm]", 1);
+        stages.push(wm_fg);
+        cur_v = "vwm".to_string();
+    }
+
+    if let Some(sub_track) = burn_sub {
+        let uid = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let ass_path =
+            std::env::temp_dir().join(format!("snipmux_burn_{}_{uid}.ass", std::process::id()));
+        tokio::fs::write(
+            &ass_path,
+            sub_track
+                .to_styled_ass_with_custom(req.caption_style, req.custom_caption_style.as_ref())
+                .as_bytes(),
         )
-        .await;
+        .await?;
+        let escaped = escape_ffmpeg_filter_path(&ass_path);
+        tmp_ass_guard = Some(TempFileGuard::new(ass_path));
+        stages.push(format!("[{cur_v}]ass=filename='{escaped}'[vsub]"));
+        cur_v = "vsub".to_string();
     }
-    res
-}
 
-async fn run_video_effects_filter_once(
-    tools: &ToolPaths,
-    clip_path: &Path,
-    filter_complex: &str,
-    backend: HwEncodeBackend,
-    cancel_rx: &mut watch::Receiver<bool>,
-) -> Result<(), MediaEngineError> {
-    if *cancel_rx.borrow() {
-        return Err(MediaEngineError::Cancelled);
+    let extra_vf = build_video_transcode_filter(
+        &req.transcode,
+        preset == ExportPreset::CustomTranscode,
+        duration,
+    );
+    if let Some(ref ef) = extra_vf {
+        stages.push(format!("[{cur_v}]{ef}[vpost]"));
+        cur_v = "vpost".to_string();
     }
-    let mut tmp_guard = TempFileGuard::new(sibling_temp_output(clip_path));
-    let mut cmd = configure_command(&tools.ffmpeg);
-    let enc_args = build_h264_encode_args(backend, 18, None);
-    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
-        .arg(clip_path)
-        .args([
-            "-filter_complex",
-            filter_complex,
-            "-map",
-            "[vfx]",
-            "-map",
-            "0:a?",
-            "-map",
-            "0:s?",
-        ])
-        .args(&enc_args)
-        .args(["-c:a", "copy", "-c:s", "copy"]);
-    if is_mp4_family(clip_path) {
-        cmd.args(["-movflags", "+faststart"]);
-    }
-    let mut child = cmd
-        .arg(tmp_guard.path())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let stderr_handle = child.stderr.take().map(|mut err_pipe| {
-        tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = tokio::io::AsyncReadExt::read_to_end(&mut err_pipe, &mut buf).await;
-            String::from_utf8_lossy(&buf).trim().to_string()
-        })
-    });
-    let status = tokio::select! {
-        biased;
-        changed = cancel_rx.changed() => {
-            if changed.is_ok() && *cancel_rx.borrow() {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Err(MediaEngineError::Cancelled);
-            }
-            child.wait().await?
-        }
-        res = child.wait() => res?,
+
+    let discord_video_kbps = if preset == ExportPreset::Discord10MB {
+        let audio_kbps = if has_audio { 96 } else { 0 };
+        Some(compute_target_video_bitrate_kbps(
+            9_500_000, duration, audio_kbps,
+        ))
+    } else {
+        None
     };
-    if !status.success() {
-        let stderr = match stderr_handle {
-            Some(h) => h.await.unwrap_or_default(),
-            None => String::new(),
-        };
-        return Err(MediaEngineError::ProcessFailed {
-            tool: "ffmpeg",
-            message: stderr,
-        });
+
+    if let Some(kbps) = discord_video_kbps
+        && kbps < 900
+    {
+        stages.push(format!(
+            "[{cur_v}]scale='min(1280,iw)':-2:flags=lanczos[vdisc]"
+        ));
+        cur_v = "vdisc".to_string();
     }
-    replace_file(tmp_guard.path(), clip_path).await?;
-    tmp_guard.disarm();
+
+    if preset == ExportPreset::AnimatedWebp {
+        stages.push(format!(
+            "[{cur_v}]fps=15,scale='min(720,iw)':-1:flags=lanczos[vwebp]"
+        ));
+        cur_v = "vwebp".to_string();
+    } else if preset == ExportPreset::AnimatedGif {
+        stages.push(format!(
+            "[{cur_v}]fps=12,scale='min(640,iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3[vgif]"
+        ));
+        cur_v = "vgif".to_string();
+    }
+
+    if !stages.is_empty() {
+        let fc = stages.join(";");
+        cmd.args(["-filter_complex", &fc, "-map", &format!("[{cur_v}]")]);
+    } else {
+        cmd.args(["-map", "0:v:0"]);
+    }
+
+    // Stream mapping for audio & subtitles
+    if is_anim {
+        cmd.args(["-an", "-sn"]);
+    } else {
+        if has_audio {
+            cmd.args(["-map", "0:a?"]);
+        }
+        if burn_sub.is_some() {
+            cmd.arg("-sn");
+        } else if !matches!(preset, ExportPreset::Discord10MB | ExportPreset::Shorts9x16) {
+            cmd.args(["-map", "0:s?"]);
+        }
+    }
+
+    // Video encoder selection
+    match preset {
+        ExportPreset::AnimatedGif => {
+            cmd.args(["-loop", "0"]);
+        }
+        ExportPreset::AnimatedWebp => {
+            cmd.args([
+                "-c:v",
+                "libwebp",
+                "-lossless",
+                "0",
+                "-q:v",
+                "75",
+                "-loop",
+                "0",
+                "-preset",
+                "default",
+            ]);
+        }
+        ExportPreset::Discord10MB => {
+            let kbps = discord_video_kbps.unwrap_or(1_500);
+            let enc_args = build_container_h264_or_vp9_args(dest, hw_enc.h264, 23, Some(kbps));
+            cmd.args(&enc_args);
+        }
+        ExportPreset::HevcArchive => {
+            let enc_args = build_hevc_encode_args_with_bitrate(hw_enc.hevc, 24, None);
+            cmd.args(&enc_args);
+        }
+        ExportPreset::Shorts9x16 => {
+            let enc_args = build_container_h264_or_vp9_args(dest, hw_enc.h264, 19, None);
+            cmd.args(&enc_args);
+        }
+        ExportPreset::CustomTranscode => {
+            let kbps = req.transcode.target_bitrate_kbps();
+            let enc_args = match req.transcode.codec {
+                VideoCodecChoice::H264 => {
+                    build_container_h264_or_vp9_args(dest, hw_enc.h264, req.transcode.crf, kbps)
+                }
+                VideoCodecChoice::Hevc => {
+                    build_hevc_encode_args_with_bitrate(hw_enc.hevc, req.transcode.crf, kbps)
+                }
+                VideoCodecChoice::Av1 => {
+                    build_av1_encode_args(hw_enc.av1, hw_enc.cpu_av1, req.transcode.crf, kbps)
+                }
+                VideoCodecChoice::ProRes422 => build_prores_encode_args(),
+            };
+            cmd.args(&enc_args);
+        }
+        ExportPreset::LosslessCopy => {
+            let enc_args = build_container_h264_or_vp9_args(dest, hw_enc.h264, 18, None);
+            cmd.args(&enc_args);
+        }
+        ExportPreset::AudioOnly(_) => return Ok(()),
+    }
+
+    // Audio encoder & filter selection (combines speed/reverse + fades in the same pass)
+    if !is_anim {
+        let extra_af = if has_audio {
+            build_audio_fade_filter(
+                req.transcode.fade_in_ms,
+                req.transcode.fade_out_ms,
+                duration,
+            )
+        } else {
+            None
+        };
+        let combined_af = match (spd_af, extra_af) {
+            (Some(a), Some(b)) => Some(format!("{a},{b}")),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+
+        if preset == ExportPreset::Discord10MB {
+            if has_audio {
+                if let Some(ref af) = combined_af {
+                    cmd.args(["-af", af]);
+                }
+                cmd.args(["-c:a", "aac", "-b:a", "96k", "-ac", "2"]);
+            }
+        } else if let Some(ref af) = combined_af {
+            let is_prores = preset == ExportPreset::CustomTranscode
+                && req.transcode.codec == VideoCodecChoice::ProRes422;
+            cmd.args(["-af", af])
+                .args(build_container_audio_args(dest, is_prores, "192k"));
+        } else if has_audio {
+            cmd.args(["-c:a", "copy"]);
+        }
+
+        if burn_sub.is_none()
+            && !matches!(preset, ExportPreset::Discord10MB | ExportPreset::Shorts9x16)
+        {
+            cmd.args(["-c:s", "copy"]);
+        }
+        if is_mp4_family(dest) {
+            cmd.args(["-movflags", "+faststart"]);
+        }
+    }
+
+    cmd.arg(dest).stdout(Stdio::null()).stderr(Stdio::piped());
+
+    run_ffmpeg_cancellable(cmd, "video render pass failed", cancel_rx).await?;
+    drop(tmp_ass_guard);
+    replace_file(tmp_out_guard.path(), output_path).await?;
+    tmp_out_guard.disarm();
     Ok(())
 }
 
@@ -1252,23 +1599,35 @@ async fn apply_audio_only_export(
     output_path: &Path,
     format: AudioExportFormat,
     audio_plan: Option<&AudioFilterPlan>,
+    speed_reverse_af: Option<&str>,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), MediaEngineError> {
     if *cancel_rx.borrow() {
         return Err(MediaEngineError::Cancelled);
     }
+    let mut tmp_guard = TempFileGuard::new(sibling_temp_output(output_path));
     let mut cmd = configure_command(&tools.ffmpeg);
     cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
         .arg(input_path)
         .args(["-vn", "-sn"]);
 
     if let Some(plan) = audio_plan {
-        cmd.args(["-filter_complex", &plan.filter_complex]);
-        if let Some(first_pad) = plan.output_pads.first() {
-            cmd.args(["-map", first_pad]);
+        if let Some(spd_af) = speed_reverse_af
+            && let Some(first_pad) = plan.output_pads.first()
+        {
+            let chained = format!("{};{first_pad}{spd_af}[aout_spd]", plan.filter_complex);
+            cmd.args(["-filter_complex", &chained, "-map", "[aout_spd]"]);
+        } else {
+            cmd.args(["-filter_complex", &plan.filter_complex]);
+            if let Some(first_pad) = plan.output_pads.first() {
+                cmd.args(["-map", first_pad]);
+            }
         }
     } else {
         cmd.args(["-map", "0:a:0"]);
+        if let Some(spd_af) = speed_reverse_af {
+            cmd.args(["-af", spd_af]);
+        }
     }
 
     match format {
@@ -1293,40 +1652,42 @@ async fn apply_audio_only_export(
         }
     }
 
-    let mut child = cmd
-        .arg(output_path)
+    cmd.arg(tmp_guard.path())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let stderr_handle = child.stderr.take().map(|mut err_pipe| {
-        tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = tokio::io::AsyncReadExt::read_to_end(&mut err_pipe, &mut buf).await;
-            String::from_utf8_lossy(&buf).trim().to_string()
-        })
-    });
-    let status = tokio::select! {
-        biased;
-        changed = cancel_rx.changed() => {
-            if changed.is_ok() && *cancel_rx.borrow() {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Err(MediaEngineError::Cancelled);
-            }
-            child.wait().await?
-        }
-        res = child.wait() => res?,
+        .stderr(Stdio::piped());
+
+    run_ffmpeg_cancellable(cmd, "audio-only export failed", cancel_rx).await?;
+    replace_file(tmp_guard.path(), output_path).await?;
+    tmp_guard.disarm();
+    Ok(())
+}
+
+async fn apply_audio_speed_reverse(
+    tools: &ToolPaths,
+    clip_path: &Path,
+    speed_factor: f64,
+    reverse: bool,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<(), MediaEngineError> {
+    let (_, Some(af)) = build_speed_reverse_filters(speed_factor, reverse, false, true) else {
+        return Ok(());
     };
-    if !status.success() {
-        let stderr = match stderr_handle {
-            Some(h) => h.await.unwrap_or_default(),
-            None => String::new(),
-        };
-        return Err(MediaEngineError::ProcessFailed {
-            tool: "ffmpeg",
-            message: stderr,
-        });
+    let mut tmp_guard = TempFileGuard::new(sibling_temp_output(clip_path));
+    let mut cmd = configure_command(&tools.ffmpeg);
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(clip_path)
+        .args(["-map", "0:a?", "-af", &af])
+        .args(build_container_audio_args(clip_path, false, "192k"));
+    if is_mp4_family(clip_path) {
+        cmd.args(["-movflags", "+faststart"]);
     }
+    cmd.arg(tmp_guard.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    run_ffmpeg_cancellable(cmd, "audio speed/reverse failed", cancel_rx).await?;
+    replace_file(tmp_guard.path(), clip_path).await?;
+    tmp_guard.disarm();
     Ok(())
 }
 
@@ -1367,40 +1728,11 @@ async fn apply_audio_processing_filter(
         cmd.args(["-movflags", "+faststart"]);
     }
 
-    let mut child = cmd
-        .arg(tmp_guard.path())
+    cmd.arg(tmp_guard.path())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let stderr_handle = child.stderr.take().map(|mut err_pipe| {
-        tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = tokio::io::AsyncReadExt::read_to_end(&mut err_pipe, &mut buf).await;
-            String::from_utf8_lossy(&buf).trim().to_string()
-        })
-    });
-    let status = tokio::select! {
-        biased;
-        changed = cancel_rx.changed() => {
-            if changed.is_ok() && *cancel_rx.borrow() {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Err(MediaEngineError::Cancelled);
-            }
-            child.wait().await?
-        }
-        res = child.wait() => res?,
-    };
-    if !status.success() {
-        let stderr = match stderr_handle {
-            Some(h) => h.await.unwrap_or_default(),
-            None => String::new(),
-        };
-        return Err(MediaEngineError::ProcessFailed {
-            tool: "ffmpeg",
-            message: stderr,
-        });
-    }
+        .stderr(Stdio::piped());
+
+    run_ffmpeg_cancellable(cmd, "audio processing filter failed", cancel_rx).await?;
     replace_file(tmp_guard.path(), clip_path).await?;
     tmp_guard.disarm();
     Ok(())
@@ -1423,7 +1755,7 @@ pub fn build_speed_reverse_filters(
     let vf = if has_video && (change_speed || reverse) {
         let mut parts = Vec::new();
         if change_speed {
-            parts.push(format!("setpts=PTS/{speed:.4}"));
+            parts.push(format!("setpts=(PTS-STARTPTS)/{speed:.4}"));
         }
         if reverse {
             parts.push("reverse".to_string());
@@ -1457,221 +1789,6 @@ pub fn build_speed_reverse_filters(
     (vf, af)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn apply_speed_and_reverse(
-    tools: &ToolPaths,
-    clip_path: &Path,
-    speed_factor: f64,
-    reverse: bool,
-    has_video: bool,
-    has_audio: bool,
-    backend: HwEncodeBackend,
-    cancel_rx: &mut watch::Receiver<bool>,
-) -> Result<(), MediaEngineError> {
-    let res = run_speed_and_reverse_once(
-        tools,
-        clip_path,
-        speed_factor,
-        reverse,
-        has_video,
-        has_audio,
-        backend,
-        cancel_rx,
-    )
-    .await;
-    if backend.is_gpu() && matches!(res, Err(MediaEngineError::ProcessFailed { .. })) {
-        tracing::warn!(
-            backend = backend.label(),
-            "GPU speed/reverse encode failed; transparently retrying with CPU libx264"
-        );
-        return run_speed_and_reverse_once(
-            tools,
-            clip_path,
-            speed_factor,
-            reverse,
-            has_video,
-            has_audio,
-            HwEncodeBackend::Cpu,
-            cancel_rx,
-        )
-        .await;
-    }
-    res
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_speed_and_reverse_once(
-    tools: &ToolPaths,
-    clip_path: &Path,
-    speed_factor: f64,
-    reverse: bool,
-    has_video: bool,
-    has_audio: bool,
-    backend: HwEncodeBackend,
-    cancel_rx: &mut watch::Receiver<bool>,
-) -> Result<(), MediaEngineError> {
-    if *cancel_rx.borrow() {
-        return Err(MediaEngineError::Cancelled);
-    }
-    let (vf, af) = build_speed_reverse_filters(speed_factor, reverse, has_video, has_audio);
-    if vf.is_none() && af.is_none() {
-        return Ok(());
-    }
-    let mut tmp_guard = TempFileGuard::new(sibling_temp_output(clip_path));
-    let mut cmd = configure_command(&tools.ffmpeg);
-    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
-        .arg(clip_path);
-    if has_video {
-        cmd.args(["-map", "0:v:0"]);
-    }
-    if has_audio {
-        cmd.args(["-map", "0:a?"]);
-    }
-    if let Some(ref v_filter) = vf {
-        let enc_args = build_h264_encode_args(backend, 19, None);
-        cmd.args(["-vf", v_filter]).args(&enc_args);
-    } else if has_video {
-        cmd.args(["-c:v", "copy"]);
-    }
-    if let Some(ref a_filter) = af {
-        cmd.args(["-af", a_filter]);
-        let ext = output_ext(clip_path).to_ascii_lowercase();
-        if ext == "webm" {
-            cmd.args(["-c:a", "libopus", "-b:a", "160k"]);
-        } else {
-            cmd.args(["-c:a", "aac", "-b:a", "192k"]);
-        }
-    } else if has_audio {
-        cmd.args(["-c:a", "copy"]);
-    }
-    if is_mp4_family(clip_path) {
-        cmd.args(["-movflags", "+faststart"]);
-    }
-
-    let mut child = cmd
-        .arg(tmp_guard.path())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let stderr_handle = child.stderr.take().map(|mut err_pipe| {
-        tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = tokio::io::AsyncReadExt::read_to_end(&mut err_pipe, &mut buf).await;
-            String::from_utf8_lossy(&buf).trim().to_string()
-        })
-    });
-    let status = tokio::select! {
-        biased;
-        changed = cancel_rx.changed() => {
-            if changed.is_ok() && *cancel_rx.borrow() {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Err(MediaEngineError::Cancelled);
-            }
-            child.wait().await?
-        }
-        res = child.wait() => res?,
-    };
-    if !status.success() {
-        let stderr = match stderr_handle {
-            Some(h) => h.await.unwrap_or_default(),
-            None => String::new(),
-        };
-        return Err(MediaEngineError::ProcessFailed {
-            tool: "ffmpeg",
-            message: stderr,
-        });
-    }
-    replace_file(tmp_guard.path(), clip_path).await?;
-    tmp_guard.disarm();
-    Ok(())
-}
-
-/// Embeds a JPEG cover image into an MP4/MOV/M4V (`attached_pic` stream) or MKV (`-attach`)
-/// container with zero video or audio re-encoding (`-c copy`).
-async fn attach_cover_thumbnail(
-    tools: &ToolPaths,
-    clip_path: &Path,
-    cover_jpg: &Path,
-    cancel_rx: &mut watch::Receiver<bool>,
-) -> Result<(), MediaEngineError> {
-    if *cancel_rx.borrow() {
-        return Err(MediaEngineError::Cancelled);
-    }
-    let mut tmp_guard = TempFileGuard::new(sibling_temp_output(clip_path));
-    let ext = output_ext(clip_path).to_ascii_lowercase();
-    let mut cmd = configure_command(&tools.ffmpeg);
-    if ext == "mkv" {
-        cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
-            .arg(clip_path)
-            .args(["-map", "0", "-c", "copy", "-attach"])
-            .arg(cover_jpg)
-            .args([
-                "-metadata:s:t",
-                "mimetype=image/jpeg",
-                "-metadata:s:t",
-                "filename=cover.jpg",
-            ]);
-    } else {
-        cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
-            .arg(clip_path)
-            .arg("-i")
-            .arg(cover_jpg)
-            .args([
-                "-map",
-                "0",
-                "-map",
-                "1:v:0",
-                "-c",
-                "copy",
-                "-c:v:1",
-                "mjpeg",
-                "-disposition:v:1",
-                "attached_pic",
-                "-movflags",
-                "+faststart",
-            ]);
-    }
-
-    let mut child = cmd
-        .arg(tmp_guard.path())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let stderr_handle = child.stderr.take().map(|mut err_pipe| {
-        tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = tokio::io::AsyncReadExt::read_to_end(&mut err_pipe, &mut buf).await;
-            String::from_utf8_lossy(&buf).trim().to_string()
-        })
-    });
-    let status = tokio::select! {
-        biased;
-        changed = cancel_rx.changed() => {
-            if changed.is_ok() && *cancel_rx.borrow() {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Err(MediaEngineError::Cancelled);
-            }
-            child.wait().await?
-        }
-        res = child.wait() => res?,
-    };
-    if !status.success() {
-        let stderr = match stderr_handle {
-            Some(h) => h.await.unwrap_or_default(),
-            None => String::new(),
-        };
-        return Err(MediaEngineError::ProcessFailed {
-            tool: "ffmpeg",
-            message: stderr,
-        });
-    }
-    replace_file(tmp_guard.path(), clip_path).await?;
-    tmp_guard.disarm();
-    Ok(())
-}
-
 /// Builds the FFmpeg `-vf` filtergraph for vertical 9:16 Shorts/Reels/TikTok reframing,
 /// applying normalized horizontal offset `offset_x` in `[-1.0, 1.0]` (`0.0` = centered).
 pub fn build_shorts_9x16_filter(offset_x: f32) -> String {
@@ -1684,370 +1801,6 @@ pub fn build_shorts_9x16_filter(offset_x: f32) -> String {
     format!(
         "crop='min(iw,ih*9/16)':'min(ih,iw*16/9)':'(iw-ow)*{frac:.4}':'(ih-oh)/2',scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2,setsar=1"
     )
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn apply_export_preset(
-    tools: &ToolPaths,
-    input_path: &Path,
-    output_path: &Path,
-    preset: ExportPreset,
-    shorts_crop_x: f32,
-    transcode: &TranscodeOptions,
-    hw_enc: DetectedHwEncoders,
-    duration: TimestampUs,
-    has_audio: bool,
-    cancel_rx: &mut watch::Receiver<bool>,
-) -> Result<(), MediaEngineError> {
-    let res = run_export_preset_once(
-        tools,
-        input_path,
-        output_path,
-        preset,
-        shorts_crop_x,
-        transcode,
-        hw_enc,
-        duration,
-        has_audio,
-        cancel_rx,
-    )
-    .await;
-    if hw_enc.has_gpu() && matches!(res, Err(MediaEngineError::ProcessFailed { .. })) {
-        tracing::warn!(
-            preset = preset.short_label(),
-            gpu = %hw_enc.summary_badge(),
-            "GPU hardware preset encode failed; transparently retrying on CPU"
-        );
-        return run_export_preset_once(
-            tools,
-            input_path,
-            output_path,
-            preset,
-            shorts_crop_x,
-            transcode,
-            DetectedHwEncoders {
-                cpu_av1: hw_enc.cpu_av1,
-                ..DetectedHwEncoders::default()
-            },
-            duration,
-            has_audio,
-            cancel_rx,
-        )
-        .await;
-    }
-    res
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_export_preset_once(
-    tools: &ToolPaths,
-    input_path: &Path,
-    output_path: &Path,
-    preset: ExportPreset,
-    shorts_crop_x: f32,
-    transcode: &TranscodeOptions,
-    hw_enc: DetectedHwEncoders,
-    duration: TimestampUs,
-    has_audio: bool,
-    cancel_rx: &mut watch::Receiver<bool>,
-) -> Result<(), MediaEngineError> {
-    if *cancel_rx.borrow() {
-        return Err(MediaEngineError::Cancelled);
-    }
-    let in_place = paths_refer_to_same_file(input_path, output_path);
-    let mut tmp_guard = TempFileGuard::new(sibling_temp_output(output_path));
-    let dest = if in_place {
-        tmp_guard.path()
-    } else {
-        output_path
-    };
-
-    let mut cmd = configure_command(&tools.ffmpeg);
-    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
-        .arg(input_path);
-
-    let extra_vf =
-        build_video_transcode_filter(transcode, preset == ExportPreset::CustomTranscode, duration);
-    let extra_af = if has_audio {
-        build_audio_fade_filter(transcode.fade_in_ms, transcode.fade_out_ms, duration)
-    } else {
-        None
-    };
-    let mp4_out = is_mp4_family(dest);
-
-    match preset {
-        ExportPreset::LosslessCopy => {
-            if !transcode.has_video_post_filters() {
-                return Ok(());
-            }
-            cmd.args(["-map", "0:v:0", "-map", "0:a?", "-map", "0:s?"]);
-            if let Some(ref vf) = extra_vf {
-                cmd.args(["-vf", vf]);
-            }
-            let enc_args = build_h264_encode_args(hw_enc.h264, 18, None);
-            cmd.args(&enc_args);
-            if let Some(ref af) = extra_af {
-                cmd.args(["-af", af, "-c:a", "aac", "-b:a", "192k"]);
-            } else {
-                cmd.args(["-c:a", "copy"]);
-            }
-            cmd.args(["-c:s", "copy"]);
-            if mp4_out {
-                cmd.args(["-movflags", "+faststart"]);
-            }
-        }
-        ExportPreset::CustomTranscode => {
-            cmd.args(["-map", "0:v:0", "-map", "0:a?", "-map", "0:s?"]);
-            if let Some(ref vf) = extra_vf {
-                cmd.args(["-vf", vf]);
-            }
-            let kbps = transcode.target_bitrate_kbps();
-            let enc_args = match transcode.codec {
-                VideoCodecChoice::H264 => build_h264_encode_args(hw_enc.h264, transcode.crf, kbps),
-                VideoCodecChoice::Hevc => build_hevc_encode_args(hw_enc.hevc, transcode.crf),
-                VideoCodecChoice::Av1 => {
-                    build_av1_encode_args(hw_enc.av1, hw_enc.cpu_av1, transcode.crf, kbps)
-                }
-                VideoCodecChoice::ProRes422 => build_prores_encode_args(),
-            };
-            cmd.args(&enc_args);
-            if let Some(ref af) = extra_af {
-                if transcode.codec == VideoCodecChoice::ProRes422 {
-                    cmd.args(["-af", af, "-c:a", "pcm_s16le"]);
-                } else {
-                    cmd.args(["-af", af, "-c:a", "aac", "-b:a", "192k"]);
-                }
-            } else {
-                cmd.args(["-c:a", "copy"]);
-            }
-            cmd.args(["-c:s", "copy"]);
-            if mp4_out {
-                cmd.args(["-movflags", "+faststart"]);
-            }
-        }
-        ExportPreset::Discord10MB => {
-            let audio_kbps = if has_audio { 96 } else { 0 };
-            let video_kbps = compute_target_video_bitrate_kbps(9_500_000, duration, audio_kbps);
-            cmd.args(["-map", "0:v:0", "-map", "0:a?"]);
-            let mut vfs = Vec::new();
-            if let Some(ref ef) = extra_vf {
-                vfs.push(ef.clone());
-            }
-            if video_kbps < 900 {
-                vfs.push("scale='min(1280,iw)':-2:flags=lanczos".to_string());
-            }
-            if !vfs.is_empty() {
-                cmd.args(["-vf", &vfs.join(",")]);
-            }
-            let enc_args = build_h264_encode_args(hw_enc.h264, 23, Some(video_kbps));
-            cmd.args(&enc_args);
-            if has_audio {
-                if let Some(ref af) = extra_af {
-                    cmd.args(["-af", af]);
-                }
-                cmd.args(["-c:a", "aac", "-b:a", "96k", "-ac", "2"]);
-            }
-            cmd.args(["-movflags", "+faststart"]);
-        }
-        ExportPreset::AnimatedGif => {
-            let prefix = extra_vf.map(|f| format!("{f},")).unwrap_or_default();
-            cmd.args([
-                "-an",
-                "-sn",
-                "-vf",
-                &format!("{prefix}fps=12,scale='min(640,iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3"),
-                "-loop",
-                "0",
-            ]);
-        }
-        ExportPreset::AnimatedWebp => {
-            let prefix = extra_vf.map(|f| format!("{f},")).unwrap_or_default();
-            cmd.args([
-                "-an",
-                "-sn",
-                "-vf",
-                &format!("{prefix}fps=15,scale='min(720,iw)':-1:flags=lanczos"),
-                "-c:v",
-                "libwebp",
-                "-lossless",
-                "0",
-                "-q:v",
-                "75",
-                "-loop",
-                "0",
-                "-preset",
-                "default",
-            ]);
-        }
-        ExportPreset::HevcArchive => {
-            let enc_args = build_hevc_encode_args(hw_enc.hevc, 24);
-            cmd.args(["-map", "0:v:0", "-map", "0:a?", "-map", "0:s?"]);
-            if let Some(ref vf) = extra_vf {
-                cmd.args(["-vf", vf]);
-            }
-            cmd.args(&enc_args);
-            if let Some(ref af) = extra_af {
-                cmd.args(["-af", af, "-c:a", "aac", "-b:a", "192k"]);
-            } else {
-                cmd.args(["-c:a", "copy"]);
-            }
-            cmd.args(["-c:s", "copy", "-movflags", "+faststart"]);
-        }
-        ExportPreset::Shorts9x16 => {
-            let base_vf = build_shorts_9x16_filter(shorts_crop_x);
-            let vf = match extra_vf {
-                Some(ef) => format!("{ef},{base_vf}"),
-                None => base_vf,
-            };
-            let enc_args = build_h264_encode_args(hw_enc.h264, 19, None);
-            cmd.args(["-map", "0:v:0", "-map", "0:a?", "-vf", &vf])
-                .args(&enc_args);
-            if let Some(ref af) = extra_af {
-                cmd.args(["-af", af, "-c:a", "aac", "-b:a", "192k"]);
-            } else {
-                cmd.args(["-c:a", "copy"]);
-            }
-            cmd.args(["-movflags", "+faststart"]);
-        }
-        ExportPreset::AudioOnly(_) => return Ok(()),
-    }
-
-    let mut child = cmd
-        .arg(dest)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let stderr_handle = child.stderr.take().map(|mut err_pipe| {
-        tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = tokio::io::AsyncReadExt::read_to_end(&mut err_pipe, &mut buf).await;
-            String::from_utf8_lossy(&buf).trim().to_string()
-        })
-    });
-
-    let status = tokio::select! {
-        biased;
-        changed = cancel_rx.changed() => {
-            if changed.is_ok() && *cancel_rx.borrow() {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Err(MediaEngineError::Cancelled);
-            }
-            child.wait().await?
-        }
-        res = child.wait() => res?,
-    };
-
-    if !status.success() {
-        let stderr = match stderr_handle {
-            Some(h) => h.await.unwrap_or_default(),
-            None => String::new(),
-        };
-        return Err(MediaEngineError::ProcessFailed {
-            tool: "ffmpeg",
-            message: if stderr.is_empty() {
-                format!("{} transcode failed", preset.short_label())
-            } else {
-                stderr
-            },
-        });
-    }
-
-    if in_place {
-        replace_file(tmp_guard.path(), output_path).await?;
-    }
-    tmp_guard.disarm();
-    Ok(())
-}
-
-async fn apply_metadata_rotation_and_chapters(
-    tools: &ToolPaths,
-    clip_path: &Path,
-    metadata: &ContainerMetadata,
-    chapters: &[Chapter],
-    has_video: bool,
-    cancel_rx: &mut watch::Receiver<bool>,
-) -> Result<(), MediaEngineError> {
-    let mut tmp_out = TempFileGuard::new(sibling_temp_output(clip_path));
-    let mut meta_guard: Option<TempFileGuard> = None;
-
-    let mut cmd = configure_command(&tools.ffmpeg);
-    cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
-    if has_video && metadata.rotation != Rotation::Deg0 {
-        cmd.args([
-            "-display_rotation:v:0",
-            &metadata.rotation.degrees().to_string(),
-        ]);
-    }
-    cmd.arg("-i").arg(clip_path);
-
-    let need_ffmeta = metadata.has_text_tags() || !chapters.is_empty();
-    if need_ffmeta {
-        let uid = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let meta_path =
-            std::env::temp_dir().join(format!("snipmux_ffmeta_{}_{uid}.txt", std::process::id()));
-        let body = serialize_ffmetadata(metadata, chapters);
-        tokio::fs::write(&meta_path, body.as_bytes()).await?;
-        cmd.arg("-i").arg(&meta_path);
-        meta_guard = Some(TempFileGuard::new(meta_path));
-    }
-
-    cmd.args(["-map", "0"]);
-    if need_ffmeta {
-        cmd.args(["-map_metadata", "1"]);
-        if !chapters.is_empty() {
-            cmd.args(["-map_chapters", "1"]);
-        }
-    }
-    cmd.args(["-c", "copy"]);
-    let ext = output_ext(clip_path);
-    if matches!(ext, "mp4" | "mov" | "m4v") {
-        cmd.args(["-movflags", "+faststart"]);
-    }
-
-    let mut child = cmd
-        .arg(tmp_out.path())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let stderr_handle = child.stderr.take().map(|mut err_pipe| {
-        tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = tokio::io::AsyncReadExt::read_to_end(&mut err_pipe, &mut buf).await;
-            String::from_utf8_lossy(&buf).trim().to_string()
-        })
-    });
-
-    let status = tokio::select! {
-        biased;
-        _ = cancel_rx.changed() => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            drop(meta_guard);
-            return Err(MediaEngineError::Cancelled);
-        }
-        res = child.wait() => res?,
-    };
-    drop(meta_guard);
-
-    if !status.success() {
-        let stderr = match stderr_handle {
-            Some(h) => h.await.unwrap_or_default(),
-            None => String::new(),
-        };
-        return Err(MediaEngineError::ProcessFailed {
-            tool: "ffmpeg",
-            message: if stderr.is_empty() {
-                "lossless metadata/rotation remux failed".into()
-            } else {
-                stderr
-            },
-        });
-    }
-
-    replace_file(tmp_out.path(), clip_path).await?;
-    tmp_out.disarm();
-    Ok(())
 }
 
 /// Formats an FFmpeg `-disposition` flag string from optional `default`/`forced` overrides.
@@ -2066,19 +1819,31 @@ fn format_disposition_arg(is_default: Option<bool>, is_forced: Option<bool>) -> 
     if parts.is_empty() { None } else { Some(parts) }
 }
 
-/// Losslessly applies per-stream sync offsets (`-itsoffset`), track language/title metadata,
-/// `default`/`forced` dispositions, and muxes any external audio/subtitle/video files.
+/// Unified single-pass lossless `-c copy` post-mux combining:
+/// - per-stream sync offsets (`-itsoffset`), track language/title metadata, and `default`/`forced` dispositions,
+/// - external audio/subtitle/video files,
+/// - global container tags, display-matrix rotation, and chapter markers (`FFMETADATA1`),
+/// - container cover art thumbnail (`attached_pic` / MKV `-attach`).
 #[allow(clippy::too_many_arguments)]
-async fn apply_stream_overrides_and_external_tracks(
+async fn apply_lossless_post_mux(
     tools: &ToolPaths,
     clip_path: &Path,
     selected_streams: &[usize],
+    source_stream_kinds: &HashMap<usize, TrackKind>,
     stream_overrides: &BTreeMap<usize, StreamMetadataOverride>,
     external_tracks: &[ExternalTrack],
     audio_was_mixed: bool,
     clip_duration: TimestampUs,
+    metadata: &ContainerMetadata,
+    chapters: &[Chapter],
+    has_video: bool,
+    cover_jpg: Option<&Path>,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), MediaEngineError> {
+    if *cancel_rx.borrow() {
+        return Err(MediaEngineError::Cancelled);
+    }
+
     for ext in external_tracks {
         if !ext.path.exists() {
             return Err(MediaEngineError::InvalidExport(format!(
@@ -2088,23 +1853,104 @@ async fn apply_stream_overrides_and_external_tracks(
         }
     }
 
-    let probed = crate::ffprobe::probe_with_ffprobe(tools, clip_path).await?;
-    let clip_stream_count = probed.tracks.len();
+    let has_stream_overrides = stream_overrides
+        .iter()
+        .any(|(src_idx, ovr)| selected_streams.contains(src_idx) && !ovr.is_empty());
+    let ext_lc = output_ext(clip_path).to_ascii_lowercase();
+    let mp4_target = is_mp4_family(clip_path);
+    let is_mkv = ext_lc == "mkv";
+    let is_webm = ext_lc == "webm";
+    let need_ffmeta = metadata.has_text_tags() || !chapters.is_empty();
+    let need_rotation = has_video && metadata.rotation != Rotation::Deg0;
+
     let mut tmp_out = TempFileGuard::new(sibling_temp_output(clip_path));
+    let mut meta_guard: Option<TempFileGuard> = None;
 
     let mut cmd = configure_command(&tools.ffmpeg);
     cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
 
-    // Input 0 is always the base clip without offset.
+    // Fast path when only metadata / rotation / chapters / MKV cover art are requested (no stream probe needed!).
+    if !has_stream_overrides && external_tracks.is_empty() && (cover_jpg.is_none() || is_mkv) {
+        if need_rotation {
+            cmd.args([
+                "-display_rotation:v:0",
+                &metadata.rotation.degrees().to_string(),
+            ]);
+        }
+        cmd.arg("-i").arg(clip_path);
+
+        if need_ffmeta {
+            let uid = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let meta_path = std::env::temp_dir()
+                .join(format!("snipmux_ffmeta_{}_{uid}.txt", std::process::id()));
+            let body = serialize_ffmetadata(metadata, chapters);
+            tokio::fs::write(&meta_path, body.as_bytes()).await?;
+            cmd.arg("-i").arg(&meta_path);
+            meta_guard = Some(TempFileGuard::new(meta_path));
+        }
+
+        cmd.args(["-map", "0"]);
+        if need_ffmeta {
+            cmd.args(["-map_metadata", "1"]);
+            if !chapters.is_empty() {
+                cmd.args(["-map_chapters", "1"]);
+            }
+        }
+        cmd.args(["-c", "copy"]);
+        if let Some(cover) = cover_jpg
+            && is_mkv
+        {
+            cmd.arg("-attach").arg(cover).args([
+                "-metadata:s:t",
+                "mimetype=image/jpeg",
+                "-metadata:s:t",
+                "filename=cover.jpg",
+            ]);
+        }
+        if mp4_target {
+            cmd.args(["-movflags", "+faststart"]);
+        }
+
+        cmd.arg(tmp_out.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+
+        run_ffmpeg_cancellable(cmd, "lossless container remux failed", cancel_rx).await?;
+        drop(meta_guard);
+        replace_file(tmp_out.path(), clip_path).await?;
+        tmp_out.disarm();
+        return Ok(());
+    }
+
+    // Header-only stream probe (never scans packets!) to resolve exact stream mapping.
+    let probed = probe_streams_only_ffprobe(tools, clip_path).await?;
+
+    if need_rotation {
+        cmd.args([
+            "-display_rotation:v:0",
+            &metadata.rotation.degrees().to_string(),
+        ]);
+    }
     cmd.arg("-i").arg(clip_path);
     let mut next_input_idx: usize = 1;
 
-    // Resolve per-stream overrides for clip_path's streams.
-    // When audio wasn't mixed down, clip stream `i` maps directly to `selected_streams[i]`
-    // (any trailing streams such as soft-muxed subtitles are preserved untouched).
+    // Group selected source streams by `TrackKind` so overrides match surviving clip streams accurately
+    // even when audio came before video or earlier passes reordered/dropped streams!
+    let selected_by_kind = |kind: TrackKind| -> Vec<usize> {
+        selected_streams
+            .iter()
+            .copied()
+            .filter(|idx| source_stream_kinds.get(idx) == Some(&kind))
+            .collect()
+    };
+    let sel_videos = selected_by_kind(TrackKind::Video);
+    let sel_audios = selected_by_kind(TrackKind::Audio);
+    let sel_subs = selected_by_kind(TrackKind::Subtitle);
+
     struct StreamPlan {
         map_input_idx: usize,
         map_spec: String,
+        is_video: bool,
         codec_override: Option<&'static str>,
         title: String,
         language: String,
@@ -2112,29 +1958,54 @@ async fn apply_stream_overrides_and_external_tracks(
         is_forced: Option<bool>,
     }
 
-    let mut plans: Vec<StreamPlan> = Vec::with_capacity(clip_stream_count + external_tracks.len());
-    for clip_idx in 0..clip_stream_count {
-        let ovr = if !audio_was_mixed {
-            selected_streams
-                .get(clip_idx)
-                .and_then(|src_idx| stream_overrides.get(src_idx))
-        } else if probed
-            .tracks
-            .get(clip_idx)
-            .is_some_and(|t| t.kind == TrackKind::Video)
-        {
-            selected_streams
-                .first()
-                .and_then(|src_idx| stream_overrides.get(src_idx))
-        } else {
-            None
+    let mut plans: Vec<StreamPlan> =
+        Vec::with_capacity(probed.tracks.len() + external_tracks.len());
+    let mut vid_seen = 0usize;
+    let mut aud_seen = 0usize;
+    let mut sub_seen = 0usize;
+
+    for (clip_idx, track) in probed.tracks.iter().enumerate() {
+        let matched_src_idx: Option<usize> = match track.kind {
+            TrackKind::Video => {
+                let s = sel_videos.get(vid_seen).copied();
+                vid_seen += 1;
+                s
+            }
+            TrackKind::Audio => {
+                let s = if audio_was_mixed {
+                    None
+                } else {
+                    sel_audios.get(aud_seen).copied()
+                };
+                aud_seen += 1;
+                s
+            }
+            TrackKind::Subtitle => {
+                let s = sel_subs.get(sub_seen).copied();
+                sub_seen += 1;
+                s
+            }
+            TrackKind::Data | TrackKind::Other => {
+                if source_stream_kinds.is_empty() {
+                    selected_streams.get(clip_idx).copied()
+                } else {
+                    None
+                }
+            }
         };
 
+        let ovr = matched_src_idx.and_then(|src_idx| stream_overrides.get(&src_idx));
         let map_input_idx = if let Some(o) = ovr
             && o.delay_ms != 0
         {
             let secs = StreamMetadataOverride::clamp_delay_ms(o.delay_ms) as f64 / 1_000.0;
             cmd.args(["-itsoffset", &format!("{secs:.3}")]);
+            if need_rotation && track.kind == TrackKind::Video {
+                cmd.args([
+                    "-display_rotation:v:0",
+                    &metadata.rotation.degrees().to_string(),
+                ]);
+            }
             cmd.arg("-i").arg(clip_path);
             let idx = next_input_idx;
             next_input_idx += 1;
@@ -2146,6 +2017,7 @@ async fn apply_stream_overrides_and_external_tracks(
         plans.push(StreamPlan {
             map_input_idx,
             map_spec: clip_idx.to_string(),
+            is_video: track.kind == TrackKind::Video,
             codec_override: None,
             title: ovr.map(|o| o.title.trim().to_string()).unwrap_or_default(),
             language: ovr
@@ -2156,16 +2028,21 @@ async fn apply_stream_overrides_and_external_tracks(
         });
     }
 
-    let mp4_target = is_mp4_family(clip_path);
     for ext in external_tracks {
-        if ext.delay_ms != 0 {
-            let secs = StreamMetadataOverride::clamp_delay_ms(ext.delay_ms) as f64 / 1_000.0;
+        let clamped_delay_ms = StreamMetadataOverride::clamp_delay_ms(ext.delay_ms);
+        if clamped_delay_ms != 0 {
+            let secs = clamped_delay_ms as f64 / 1_000.0;
             cmd.args(["-itsoffset", &format!("{secs:.3}")]);
         }
-        // Bound external audio length to the exported clip duration so background music stops
-        // cleanly at clip end without truncating clips when an audio voiceover is shorter.
+        // Bound external audio length to the exported clip duration (accounting for positive delay so
+        // delayed background audio doesn't extend output duration beyond `clip_duration`).
         if ext.kind == ExternalTrackKind::Audio && clip_duration > TimestampUs::ZERO {
-            cmd.args(["-t", &format!("{:.6}", clip_duration.as_secs_f64())]);
+            let pos_delay_us = clamped_delay_ms.max(0).saturating_mul(1_000);
+            let remaining_us = clip_duration.0.saturating_sub(pos_delay_us).max(100_000);
+            cmd.args([
+                "-t",
+                &format!("{:.6}", TimestampUs(remaining_us).as_secs_f64()),
+            ]);
         }
         cmd.arg("-i").arg(&ext.path);
         let in_idx = next_input_idx;
@@ -2174,10 +2051,17 @@ async fn apply_stream_overrides_and_external_tracks(
         let ext_file_ext = output_ext(&ext.path).to_ascii_lowercase();
         let codec_override = match ext.kind {
             ExternalTrackKind::Subtitle if mp4_target => Some("mov_text"),
+            ExternalTrackKind::Subtitle if is_webm => Some("webvtt"),
             ExternalTrackKind::Audio
-                if mp4_target && matches!(ext_file_ext.as_str(), "wav" | "ogg") =>
+                if mp4_target
+                    && matches!(ext_file_ext.as_str(), "wav" | "ogg" | "opus" | "aiff") =>
             {
                 Some("aac")
+            }
+            ExternalTrackKind::Audio
+                if is_webm && !matches!(ext_file_ext.as_str(), "opus" | "ogg" | "webm") =>
+            {
+                Some("libopus")
             }
             _ => None,
         };
@@ -2185,6 +2069,7 @@ async fn apply_stream_overrides_and_external_tracks(
         plans.push(StreamPlan {
             map_input_idx: in_idx,
             map_spec: ext.kind.map_spec().to_string(),
+            is_video: ext.kind == ExternalTrackKind::Video,
             codec_override,
             title: ext.title.trim().to_string(),
             language: ext.language.trim().to_ascii_lowercase(),
@@ -2193,14 +2078,52 @@ async fn apply_stream_overrides_and_external_tracks(
         });
     }
 
+    let meta_input_idx = if need_ffmeta {
+        let uid = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let meta_path =
+            std::env::temp_dir().join(format!("snipmux_ffmeta_{}_{uid}.txt", std::process::id()));
+        let body = serialize_ffmetadata(metadata, chapters);
+        tokio::fs::write(&meta_path, body.as_bytes()).await?;
+        cmd.arg("-i").arg(&meta_path);
+        meta_guard = Some(TempFileGuard::new(meta_path));
+        let idx = next_input_idx;
+        next_input_idx += 1;
+        Some(idx)
+    } else {
+        None
+    };
+
+    let mp4_cover_input_idx = if let Some(cover) = cover_jpg
+        && !is_mkv
+    {
+        cmd.arg("-i").arg(cover);
+        let idx = next_input_idx;
+        next_input_idx += 1;
+        Some(idx)
+    } else {
+        None
+    };
+    let _ = next_input_idx;
+
     for plan in &plans {
         cmd.args(["-map", &format!("{}:{}", plan.map_input_idx, plan.map_spec)]);
     }
+    let out_video_count = plans.iter().filter(|p| p.is_video).count();
+    if let Some(cover_in) = mp4_cover_input_idx {
+        cmd.args(["-map", &format!("{cover_in}:v:0")]);
+    }
+    if let Some(meta_in) = meta_input_idx {
+        cmd.args(["-map_metadata", &meta_in.to_string()]);
+        if !chapters.is_empty() {
+            cmd.args(["-map_chapters", &meta_in.to_string()]);
+        }
+    }
+
     cmd.args(["-c", "copy"]);
     for (out_idx, plan) in plans.iter().enumerate() {
         if let Some(codec) = plan.codec_override {
             cmd.args([&format!("-c:{out_idx}"), codec]);
-            if codec == "aac" {
+            if matches!(codec, "aac" | "libopus") {
                 cmd.args([&format!("-b:{out_idx}"), "192k"]);
             }
         }
@@ -2221,48 +2144,34 @@ async fn apply_stream_overrides_and_external_tracks(
         }
     }
 
+    if mp4_cover_input_idx.is_some() {
+        cmd.args([
+            &format!("-c:v:{out_video_count}"),
+            "mjpeg",
+            &format!("-disposition:v:{out_video_count}"),
+            "attached_pic",
+        ]);
+    } else if let Some(cover) = cover_jpg
+        && is_mkv
+    {
+        cmd.arg("-attach").arg(cover).args([
+            "-metadata:s:t",
+            "mimetype=image/jpeg",
+            "-metadata:s:t",
+            "filename=cover.jpg",
+        ]);
+    }
+
     if mp4_target {
         cmd.args(["-movflags", "+faststart"]);
     }
 
-    let mut child = cmd
-        .arg(tmp_out.path())
+    cmd.arg(tmp_out.path())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let stderr_handle = child.stderr.take().map(|mut err_pipe| {
-        tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = tokio::io::AsyncReadExt::read_to_end(&mut err_pipe, &mut buf).await;
-            String::from_utf8_lossy(&buf).trim().to_string()
-        })
-    });
+        .stderr(Stdio::piped());
 
-    let status = tokio::select! {
-        biased;
-        _ = cancel_rx.changed() => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            return Err(MediaEngineError::Cancelled);
-        }
-        res = child.wait() => res?,
-    };
-
-    if !status.success() {
-        let stderr = match stderr_handle {
-            Some(h) => h.await.unwrap_or_default(),
-            None => String::new(),
-        };
-        return Err(MediaEngineError::ProcessFailed {
-            tool: "ffmpeg",
-            message: if stderr.is_empty() {
-                "lossless stream/external-track mux failed".into()
-            } else {
-                stderr
-            },
-        });
-    }
-
+    run_ffmpeg_cancellable(cmd, "lossless stream/external-track mux failed", cancel_rx).await?;
+    drop(meta_guard);
     replace_file(tmp_out.path(), clip_path).await?;
     tmp_out.disarm();
     Ok(())
@@ -2317,7 +2226,14 @@ pub async fn demux_all_tracks(
             .filter(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric()))
             .map(|l| format!("_{}", l.to_ascii_lowercase()))
             .unwrap_or_default();
-        let ext = demux_extension_for_track(track.kind, &track.codec_name);
+        let codec_lower = track.codec_name.to_ascii_lowercase();
+        let is_mp4_text_sub = track.kind == TrackKind::Subtitle
+            && matches!(codec_lower.as_str(), "mov_text" | "tx3g" | "text");
+        let ext = if is_mp4_text_sub {
+            "srt"
+        } else {
+            demux_extension_for_track(track.kind, &track.codec_name)
+        };
         let out_path = output_dir.join(format!(
             "{stem}_track{:02}_{kind_label}{lang_suffix}.{ext}",
             track.index
@@ -2329,10 +2245,7 @@ pub async fn demux_all_tracks(
             .arg(&info.path)
             .args(["-map", &format!("0:{}", track.index)]);
 
-        let codec_lower = track.codec_name.to_ascii_lowercase();
-        if track.kind == TrackKind::Subtitle
-            && matches!(codec_lower.as_str(), "mov_text" | "tx3g" | "text")
-        {
+        if is_mp4_text_sub {
             cmd.args(["-c:s", "srt"]);
         } else {
             cmd.args(["-c", "copy"]);
@@ -2341,43 +2254,15 @@ pub async fn demux_all_tracks(
             cmd.args(["-movflags", "+faststart"]);
         }
 
-        let mut child = cmd
-            .arg(&out_path)
+        let mut tmp_guard = TempFileGuard::new(sibling_temp_output(&out_path));
+        cmd.arg(tmp_guard.path())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let stderr_handle = child.stderr.take().map(|mut err_pipe| {
-            tokio::spawn(async move {
-                let mut buf = Vec::new();
-                let _ = tokio::io::AsyncReadExt::read_to_end(&mut err_pipe, &mut buf).await;
-                String::from_utf8_lossy(&buf).trim().to_string()
-            })
-        });
+            .stderr(Stdio::piped());
 
-        let status = tokio::select! {
-            biased;
-            _ = cancel_rx.changed() => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Err(MediaEngineError::Cancelled);
-            }
-            res = child.wait() => res?,
-        };
-
-        if !status.success() {
-            let stderr = match stderr_handle {
-                Some(h) => h.await.unwrap_or_default(),
-                None => String::new(),
-            };
-            return Err(MediaEngineError::ProcessFailed {
-                tool: "ffmpeg",
-                message: if stderr.is_empty() {
-                    format!("failed to demux track #{}", track.index)
-                } else {
-                    stderr
-                },
-            });
-        }
+        let fallback_err = format!("failed to demux track #{}", track.index);
+        run_ffmpeg_cancellable(cmd, &fallback_err, cancel_rx).await?;
+        replace_file(tmp_guard.path(), &out_path).await?;
+        tmp_guard.disarm();
         outputs.push(out_path);
     }
 
@@ -2412,7 +2297,7 @@ fn extract_export_ranges(req: &ExportRequest) -> Vec<TimeRange> {
     }
 }
 
-fn sibling_temp_output(final_output: &Path) -> PathBuf {
+pub(crate) fn sibling_temp_output(final_output: &Path) -> PathBuf {
     let uid = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let parent = final_output
         .parent()
@@ -2422,11 +2307,46 @@ fn sibling_temp_output(final_output: &Path) -> PathBuf {
     parent.join(format!(".snipmux_out_{}_{uid}.{ext}", std::process::id()))
 }
 
+fn deduplicate_output_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen: HashSet<String> = HashSet::with_capacity(paths.len());
+    let mut out = Vec::with_capacity(paths.len());
+    for p in paths {
+        let key_of = |cand: &Path| -> String {
+            #[cfg(windows)]
+            {
+                cand.to_string_lossy().to_ascii_lowercase()
+            }
+            #[cfg(not(windows))]
+            {
+                cand.to_string_lossy().into_owned()
+            }
+        };
+        if seen.insert(key_of(&p)) {
+            out.push(p);
+            continue;
+        }
+        let parent = p.parent().unwrap_or_else(|| Path::new("."));
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
+        let ext = output_ext(&p);
+        let mut n = 2usize;
+        loop {
+            let cand = parent.join(format!("{stem}_{n}.{ext}"));
+            if seen.insert(key_of(&cand)) {
+                out.push(cand);
+                break;
+            }
+            n += 1;
+        }
+    }
+    out
+}
+
 async fn run_stream_copy_export(
     tools: &ToolPaths,
     req: &ExportRequest,
     progress_scale: f32,
     progress_tx: mpsc::UnboundedSender<ExportProgress>,
+    max_parallelism: Option<usize>,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<Vec<PathBuf>, MediaEngineError> {
     if req.segments.is_empty() {
@@ -2469,25 +2389,31 @@ async fn run_stream_copy_export(
 
     match req.mode {
         ExportMode::Separate => {
-            let mut seg_paths = Vec::with_capacity(total_segments);
-            for (idx, seg) in req.segments.iter().enumerate() {
-                let seg_path = build_segment_output_path(
-                    &req.output,
-                    &req.filename_template,
-                    idx + 1,
-                    &seg.label,
-                    seg.effective_start,
-                    seg.effective_end,
-                );
-                if paths_refer_to_same_file(&req.input, &seg_path) {
+            let raw_paths: Vec<PathBuf> = req
+                .segments
+                .iter()
+                .enumerate()
+                .map(|(idx, seg)| {
+                    build_segment_output_path(
+                        &req.output,
+                        &req.filename_template,
+                        idx + 1,
+                        &seg.label,
+                        seg.effective_start,
+                        seg.effective_end,
+                    )
+                })
+                .collect();
+            let seg_paths = deduplicate_output_paths(raw_paths);
+            for seg_path in &seg_paths {
+                if paths_refer_to_same_file(&req.input, seg_path) {
                     return Err(MediaEngineError::InvalidExport(
                         "segment output path would overwrite source input file".into(),
                     ));
                 }
-                seg_paths.push(seg_path);
             }
 
-            let max_workers = export_parallelism(total_segments);
+            let max_workers = export_parallelism(total_segments, max_parallelism);
             let sem = Arc::new(Semaphore::new(max_workers));
             let (abort_tx, shared_cancel) = spawn_cancel_bridge(cancel_rx.clone());
             let agg = ParallelProgress::new(
@@ -2544,11 +2470,13 @@ async fn run_stream_copy_export(
                     Ok(Err(e)) => {
                         let _ = abort_tx.send(true);
                         set.abort_all();
+                        while set.join_next().await.is_some() {}
                         return Err(e);
                     }
                     Err(e) => {
                         let _ = abort_tx.send(true);
                         set.abort_all();
+                        while set.join_next().await.is_some() {}
                         return Err(MediaEngineError::Internal(format!(
                             "segment export task panicked: {e}"
                         )));
@@ -2563,7 +2491,7 @@ async fn run_stream_copy_export(
             let ext = output_ext(&req.output).to_string();
             let cut_weight = 0.80f32 * progress_scale;
 
-            let max_workers = export_parallelism(total_segments);
+            let max_workers = export_parallelism(total_segments, max_parallelism);
             let sem = Arc::new(Semaphore::new(max_workers));
             let (abort_tx, shared_cancel) = spawn_cancel_bridge(cancel_rx.clone());
             let agg = ParallelProgress::new(
@@ -2618,11 +2546,13 @@ async fn run_stream_copy_export(
                     Ok(Err(e)) => {
                         let _ = abort_tx.send(true);
                         set.abort_all();
+                        while set.join_next().await.is_some() {}
                         return Err(e);
                     }
                     Err(e) => {
                         let _ = abort_tx.send(true);
                         set.abort_all();
+                        while set.join_next().await.is_some() {}
                         return Err(MediaEngineError::Internal(format!(
                             "merge part task panicked: {e}"
                         )));
@@ -2665,12 +2595,15 @@ async fn run_stream_copy_export(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_smart_cut_export(
     tools: &ToolPaths,
     req: &ExportRequest,
     plans: &[SmartCutPlan],
+    cpu_av1: CpuAv1Encoder,
     progress_scale: f32,
     progress_tx: mpsc::UnboundedSender<ExportProgress>,
+    max_parallelism: Option<usize>,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<Vec<PathBuf>, MediaEngineError> {
     if plans.is_empty() {
@@ -2694,34 +2627,44 @@ async fn run_smart_cut_export(
         progress_scale
     };
 
-    // Pre-validate destinations before spawning parallel tasks.
-    let mut seg_dests = Vec::with_capacity(total);
-    for (idx, plan) in plans.iter().enumerate() {
-        let seg_dest = if total == 1 {
-            req.output.clone()
-        } else if req.mode == ExportMode::Separate {
-            let (start, end) = plan.bounds();
-            let p = build_segment_output_path(
-                &req.output,
-                &req.filename_template,
-                idx + 1,
-                &plan.label,
-                start,
-                end,
-            );
-            if paths_refer_to_same_file(&req.input, &p) {
+    // Pre-validate & deduplicate destinations before spawning parallel tasks.
+    let raw_dests: Vec<PathBuf> = plans
+        .iter()
+        .enumerate()
+        .map(|(idx, plan)| {
+            if total == 1 {
+                req.output.clone()
+            } else if req.mode == ExportMode::Separate {
+                let (start, end) = plan.bounds();
+                build_segment_output_path(
+                    &req.output,
+                    &req.filename_template,
+                    idx + 1,
+                    &plan.label,
+                    start,
+                    end,
+                )
+            } else {
+                temp_dir.join(format!("smart_seg_{:04}.{ext}", idx + 1))
+            }
+        })
+        .collect();
+    let seg_dests = if total > 1 && req.mode == ExportMode::Separate {
+        deduplicate_output_paths(raw_dests)
+    } else {
+        raw_dests
+    };
+    if total > 1 && req.mode == ExportMode::Separate {
+        for p in &seg_dests {
+            if paths_refer_to_same_file(&req.input, p) {
                 return Err(MediaEngineError::InvalidExport(
                     "segment output path would overwrite source input file".into(),
                 ));
             }
-            p
-        } else {
-            temp_dir.join(format!("smart_seg_{:04}.{ext}", idx + 1))
-        };
-        seg_dests.push(seg_dest);
+        }
     }
 
-    let max_workers = export_parallelism(total);
+    let max_workers = export_parallelism(total, max_parallelism);
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(2);
@@ -2808,6 +2751,7 @@ async fn run_smart_cut_export(
                         lead,
                         &streams_c,
                         &hints_c,
+                        cpu_av1,
                         is_final_dest,
                         reencode_threads,
                         move |f| agg_p.update(idx, f),
@@ -2840,6 +2784,7 @@ async fn run_smart_cut_export(
                         lead,
                         &streams_c,
                         &hints_c,
+                        cpu_av1,
                         false,
                         reencode_threads,
                         move |f| agg_lead.update(idx, f * 0.60),
@@ -2902,11 +2847,13 @@ async fn run_smart_cut_export(
             Ok(Err(e)) => {
                 let _ = abort_tx.send(true);
                 set.abort_all();
+                while set.join_next().await.is_some() {}
                 return Err(e);
             }
             Err(e) => {
                 let _ = abort_tx.send(true);
                 set.abort_all();
+                while set.join_next().await.is_some() {}
                 return Err(MediaEngineError::Internal(format!(
                     "Smart Cut task panicked: {e}"
                 )));
@@ -2962,6 +2909,7 @@ async fn run_partial_gop_reencode<F>(
     range: TimeRange,
     selected_streams: &[usize],
     hints: &SmartCutCodecHints,
+    cpu_av1: CpuAv1Encoder,
     is_final_output: bool,
     threads: Option<usize>,
     on_progress: F,
@@ -2986,7 +2934,7 @@ where
     let fast_seek = TimestampUs(range.start.0.saturating_sub(preseek_margin.0).max(0));
     let fine_seek = TimestampUs(range.start.0.saturating_sub(fast_seek.0));
 
-    let v_encoder = map_video_encoder(hints.video_codec.as_deref())?;
+    let v_encoder = map_video_encoder(hints.video_codec.as_deref(), cpu_av1)?;
     let a_encoder = map_audio_encoder(hints.audio_codec.as_deref());
 
     let mut cmd = configure_command(&tools.ffmpeg);
@@ -3025,8 +2973,11 @@ where
                 "4",
             ]);
         }
+        "libsvtav1" => {
+            cmd.args(["-crf", "24", "-preset", "8"]);
+        }
         "libaom-av1" => {
-            cmd.args(["-crf", "24", "-b:v", "0", "-cpu-used", "6"]);
+            cmd.args(["-crf", "24", "-b:v", "0", "-cpu-used", "6", "-row-mt", "1"]);
         }
         _ => {}
     }
@@ -3052,7 +3003,7 @@ where
 
     if mapped_audio.is_empty() {
         cmd.args(["-c:a", a_encoder]);
-        if matches!(a_encoder, "aac" | "libopus" | "libmp3lame") {
+        if matches!(a_encoder, "aac" | "libopus" | "libmp3lame" | "ac3" | "eac3") {
             cmd.args(["-b:a", "192k"]);
         }
         if let Some(sr) = hints.sample_rate {
@@ -3098,13 +3049,17 @@ where
     run_ffmpeg_with_progress(cmd, dur, on_progress, cancel_rx).await
 }
 
-fn map_video_encoder(codec: Option<&str>) -> Result<&'static str, MediaEngineError> {
-    match codec.unwrap_or("h264") {
+fn map_video_encoder(
+    codec: Option<&str>,
+    cpu_av1: CpuAv1Encoder,
+) -> Result<&'static str, MediaEngineError> {
+    let lc = codec.unwrap_or("h264").trim().to_ascii_lowercase();
+    match lc.as_str() {
         "h264" | "avc1" => Ok("libx264"),
-        "hevc" | "h265" => Ok("libx265"),
+        "hevc" | "h265" | "hvc1" | "hev1" => Ok("libx265"),
         "vp9" => Ok("libvpx-vp9"),
         "vp8" => Ok("libvpx"),
-        "av1" => Ok("libaom-av1"),
+        "av1" | "av01" => Ok(cpu_av1.codec()),
         "mpeg4" => Ok("mpeg4"),
         "mpeg2video" => Ok("mpeg2video"),
         "prores" => Ok("prores_ks"),
@@ -3115,7 +3070,8 @@ fn map_video_encoder(codec: Option<&str>) -> Result<&'static str, MediaEngineErr
 }
 
 fn map_audio_encoder(codec: Option<&str>) -> &'static str {
-    match codec.unwrap_or("aac") {
+    let lc = codec.unwrap_or("aac").trim().to_ascii_lowercase();
+    match lc.as_str() {
         "opus" => "libopus",
         "mp3" => "libmp3lame",
         "flac" => "flac",
@@ -3247,6 +3203,9 @@ async fn run_ffmpeg_with_progress<F>(
 where
     F: Fn(f32),
 {
+    if *cancel_rx.borrow() {
+        return Err(MediaEngineError::Cancelled);
+    }
     let mut child = cmd.spawn()?;
     let stdout = child
         .stdout
@@ -3257,7 +3216,6 @@ where
     let stderr_task = tokio::spawn(async move {
         let mut buf = String::new();
         if let Some(ref mut err) = stderr {
-            use tokio::io::AsyncReadExt;
             let _ = err.read_to_string(&mut buf).await;
         }
         buf
@@ -3284,7 +3242,9 @@ where
             line_res = lines.next_line() => {
                 match line_res? {
                     Some(line) => {
-                        if let Some(val) = line.strip_prefix("out_time_us=")
+                        if let Some(val) = line
+                            .strip_prefix("out_time_us=")
+                            .or_else(|| line.strip_prefix("out_time_ms="))
                             && let Ok(us) = val.trim().parse::<i64>()
                         {
                             let frac = (us.max(0) as f32 / expected_us).clamp(0.0, 1.0);
@@ -3319,11 +3279,11 @@ async fn create_temp_work_dir(output: &Path, tag: &str) -> Result<PathBuf, Media
     Ok(temp_dir)
 }
 
-fn output_ext(path: &Path) -> &str {
+pub(crate) fn output_ext(path: &Path) -> &str {
     path.extension().and_then(|e| e.to_str()).unwrap_or("mkv")
 }
 
-fn is_mp4_family(path: &Path) -> bool {
+pub(crate) fn is_mp4_family(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "mp4" | "mov" | "m4v"))
@@ -3353,7 +3313,7 @@ fn build_segment_output_path(
 fn quote_cli_arg(arg: &str) -> String {
     if arg.is_empty()
         || arg.chars().any(|c| {
-            c.is_whitespace() || matches!(c, '"' | '\'' | ';' | '&' | '|' | '$' | '[' | ']')
+            c.is_whitespace() || matches!(c, '"' | '\'' | ';' | '&' | '|' | '$' | '[' | ']' | '%')
         })
     {
         format!("\"{}\"", arg.replace('"', r#"\""#))
@@ -3371,14 +3331,29 @@ fn format_cli_line(args: &[String]) -> String {
     out
 }
 
+fn preview_stage_path(base_output: &Path, step_idx: usize, is_final: bool) -> String {
+    if is_final {
+        return base_output.to_string_lossy().to_string();
+    }
+    let parent = base_output.parent().filter(|p| !p.as_os_str().is_empty());
+    let stem = base_output
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("clip");
+    let ext = output_ext(base_output);
+    let fname = format!("{stem}_step{step_idx}.{ext}");
+    match parent {
+        Some(p) => p.join(fname).to_string_lossy().to_string(),
+        None => fname,
+    }
+}
+
 /// Builds a human-readable, copy-pasteable FFmpeg command preview reflecting the exact pipeline
-/// steps SnipMux will execute for `req` (lossless stream copy / Smart Cut, FX, watermark,
-/// subtitles, delivery preset / custom transcode, audio mix/denoise/loudnorm, external tracks,
-/// metadata/rotation, and cover thumbnail).
+/// steps SnipMux will execute for `req` (using distinct stage filenames so commands never pass
+/// the same path as both input and output).
 pub fn build_ffmpeg_command_preview(req: &ExportRequest, hw_enc: DetectedHwEncoders) -> String {
     let mut lines: Vec<String> = Vec::new();
     let input_str = req.input.to_string_lossy().to_string();
-    let output_str = req.output.to_string_lossy().to_string();
     let cut_ranges = extract_export_ranges(req);
     let total_dur = TimestampUs(cut_ranges.iter().map(|r| r.duration().0).sum());
     let has_video = req
@@ -3391,6 +3366,57 @@ pub fn build_ffmpeg_command_preview(req: &ExportRequest, hw_enc: DetectedHwEncod
         .copied()
         .filter(|idx| req.smart_cut_hints.stream_kinds.get(idx) == Some(&TrackKind::Audio))
         .collect();
+    let speed = if req.speed_factor.is_finite() {
+        req.speed_factor.clamp(0.25, 8.0)
+    } else {
+        1.0
+    };
+    let has_speed_or_reverse = (speed - 1.0).abs() > 0.01 || req.reverse;
+
+    let eff_hw = if req.use_hw_encode {
+        hw_enc
+    } else {
+        DetectedHwEncoders {
+            cpu_av1: hw_enc.cpu_av1,
+            ..DetectedHwEncoders::default()
+        }
+    };
+
+    let has_video_fx =
+        !req.video_effects.is_empty() && has_video && !req.export_preset.is_audio_only();
+    let has_watermark = req.watermark.is_some() && has_video && !req.export_preset.is_audio_only();
+    let has_burn_in = req.subtitles.as_ref().is_some_and(|s| !s.is_empty())
+        && req.subtitle_export == SubtitleExportMode::BurnIn
+        && !req.export_preset.is_audio_only();
+    let has_video_preset = req.export_preset != ExportPreset::LosslessCopy
+        && !req.export_preset.is_audio_only()
+        || (req.export_preset == ExportPreset::LosslessCopy
+            && req.transcode.has_video_post_filters()
+            && has_video);
+    let has_unified_video = !req.export_preset.is_audio_only()
+        && has_video
+        && (has_video_fx
+            || has_speed_or_reverse
+            || has_watermark
+            || has_burn_in
+            || has_video_preset);
+    let has_audio_step = req.export_preset.is_audio_only()
+        || (!req.export_preset.is_image_animation()
+            && build_audio_filter_plan(&selected_audio, &req.audio_options).is_some());
+    let has_post_mux = !req.export_preset.is_image_animation()
+        && !req.export_preset.is_audio_only()
+        && (!req.external_tracks.is_empty()
+            || req.stream_overrides.values().any(|o| !o.is_empty())
+            || req.metadata.has_overrides()
+            || !req.chapters.is_empty()
+            || req.cover_frame_pts.is_some());
+
+    let total_steps = 1
+        + usize::from(has_unified_video)
+        + usize::from(has_audio_step)
+        + usize::from(has_post_mux);
+    let mut step_num = 1usize;
+    let mut current_file = preview_stage_path(&req.output, step_num, step_num == total_steps);
 
     // Step 1: Primary lossless cut / Smart Cut summary
     if let Some(ref plans) = req.smart_cut_plans {
@@ -3415,7 +3441,7 @@ pub fn build_ffmpeg_command_preview(req: &ExportRequest, hw_enc: DetectedHwEncod
             "-ss".into(),
             format!("{:.6}", first.start.as_secs_f64()),
             "-i".into(),
-            input_str.clone(),
+            input_str,
             "-t".into(),
             format!("{:.6}", first.duration().as_secs_f64()),
         ];
@@ -3427,7 +3453,7 @@ pub fn build_ffmpeg_command_preview(req: &ExportRequest, hw_enc: DetectedHwEncod
         if is_mp4_family(&req.output) {
             args.extend(["-movflags".into(), "+faststart".into()]);
         }
-        args.push(output_str.clone());
+        args.push(current_file.clone());
         lines.push(format_cli_line(&args));
         if cut_ranges.len() > 1 {
             lines.push(format!(
@@ -3442,185 +3468,227 @@ pub fn build_ffmpeg_command_preview(req: &ExportRequest, hw_enc: DetectedHwEncod
         }
     }
 
-    // Step 2: Optional crop / privacy blur
-    if !req.video_effects.is_empty() && has_video && !req.export_preset.is_audio_only() {
-        let w = req.smart_cut_hints.video_width.unwrap_or(1920);
-        let h = req.smart_cut_hints.video_height.unwrap_or(1080);
-        if let Some(fg) = build_video_fx_filter_complex(w, h, &req.video_effects) {
-            lines.push("# Step: Freeform Crop / Privacy Blur".into());
-            let mut args = vec![
+    // Step 2: Unified Single-Pass Video Render (FX -> Speed/Reverse -> 9:16 -> Watermark -> Burn-In -> Preset/Transcode)
+    if has_unified_video {
+        step_num += 1;
+        let next_file = preview_stage_path(&req.output, step_num, step_num == total_steps);
+        let mut labels: Vec<&str> = Vec::new();
+        if has_video_fx {
+            labels.push("Crop/Blur");
+        }
+        if has_speed_or_reverse {
+            labels.push("Speed/Reverse");
+        }
+        if req.export_preset == ExportPreset::Shorts9x16 {
+            labels.push("9:16 Shorts");
+        }
+        if has_watermark {
+            labels.push("Watermark");
+        }
+        if has_burn_in {
+            labels.push("Burn-In Subtitles");
+        }
+        if req.export_preset == ExportPreset::CustomTranscode {
+            labels.push("Custom Transcode");
+        } else if !matches!(
+            req.export_preset,
+            ExportPreset::LosslessCopy | ExportPreset::Shorts9x16
+        ) {
+            labels.push(req.export_preset.short_label());
+        } else if req.transcode.has_video_post_filters() {
+            labels.push("HDR->SDR / Fades");
+        }
+        lines.push(format!(
+            "# Step {step_num}: Single-Pass Video Render ({})",
+            labels.join(" + ")
+        ));
+
+        let mut args = vec!["-y".into(), "-i".into(), current_file.clone()];
+        if let Some(ref wm) = req.watermark {
+            args.extend(["-i".into(), wm.image_path.to_string_lossy().to_string()]);
+        }
+        let mut fc_parts = Vec::new();
+        let mut cur_v = "0:v:0".to_string();
+        if has_video_fx {
+            let w = req.smart_cut_hints.video_width.unwrap_or(1920);
+            let h = req.smart_cut_hints.video_height.unwrap_or(1080);
+            if let Some(fg) = build_video_fx_filter_complex(w, h, &req.video_effects) {
+                fc_parts.push(fg);
+                cur_v = "vfx".into();
+            }
+        }
+        let (spd_vf, spd_af) =
+            build_speed_reverse_filters(speed, req.reverse, true, !selected_audio.is_empty());
+        if let Some(v) = spd_vf {
+            fc_parts.push(format!("[{cur_v}]{v}[vspd]"));
+            cur_v = "vspd".into();
+        }
+        if req.export_preset == ExportPreset::Shorts9x16 {
+            fc_parts.push(format!(
+                "[{cur_v}]{}[v916]",
+                build_shorts_9x16_filter(req.shorts_crop_x)
+            ));
+            cur_v = "v916".into();
+        }
+        if let Some(ref wm) = req.watermark {
+            fc_parts.push(
+                build_watermark_filter_complex(wm)
+                    .replacen("[0:v]", &format!("[{cur_v}]"), 1)
+                    .replacen("[vout]", "[vwm]", 1),
+            );
+            cur_v = "vwm".into();
+        }
+        if has_burn_in {
+            fc_parts.push(format!("[{cur_v}]ass=filename='<remapped.ass>'[vsub]"));
+            cur_v = "vsub".into();
+        }
+        if let Some(ef) = build_video_transcode_filter(
+            &req.transcode,
+            req.export_preset == ExportPreset::CustomTranscode,
+            total_dur,
+        ) {
+            fc_parts.push(format!("[{cur_v}]{ef}[vpost]"));
+            cur_v = "vpost".into();
+        }
+        if !fc_parts.is_empty() {
+            args.extend([
+                "-filter_complex".into(),
+                fc_parts.join(";"),
+                "-map".into(),
+                format!("[{cur_v}]"),
+            ]);
+        }
+        let kbps = req.transcode.target_bitrate_kbps();
+        match req.export_preset {
+            ExportPreset::CustomTranscode => match req.transcode.codec {
+                VideoCodecChoice::H264 => {
+                    args.extend(build_h264_encode_args(eff_hw.h264, req.transcode.crf, kbps))
+                }
+                VideoCodecChoice::Hevc => args.extend(build_hevc_encode_args_with_bitrate(
+                    eff_hw.hevc,
+                    req.transcode.crf,
+                    kbps,
+                )),
+                VideoCodecChoice::Av1 => args.extend(build_av1_encode_args(
+                    eff_hw.av1,
+                    eff_hw.cpu_av1,
+                    req.transcode.crf,
+                    kbps,
+                )),
+                VideoCodecChoice::ProRes422 => args.extend(build_prores_encode_args()),
+            },
+            ExportPreset::HevcArchive => {
+                args.extend(build_hevc_encode_args_with_bitrate(eff_hw.hevc, 24, None));
+            }
+            ExportPreset::AnimatedGif | ExportPreset::AnimatedWebp => {}
+            _ => {
+                args.extend(build_h264_encode_args(eff_hw.h264, 18, None));
+            }
+        }
+        let extra_af = build_audio_fade_filter(
+            req.transcode.fade_in_ms,
+            req.transcode.fade_out_ms,
+            total_dur,
+        );
+        if !req.export_preset.is_image_animation() {
+            match (spd_af, extra_af) {
+                (Some(a), Some(b)) => args.extend([
+                    "-af".into(),
+                    format!("{a},{b}"),
+                    "-c:a".into(),
+                    "aac".into(),
+                ]),
+                (Some(a), None) | (None, Some(a)) => {
+                    args.extend(["-af".into(), a, "-c:a".into(), "aac".into()])
+                }
+                (None, None) => args.extend(["-c:a".into(), "copy".into()]),
+            }
+        }
+        args.push(next_file.clone());
+        lines.push(format_cli_line(&args));
+        current_file = next_file;
+    }
+
+    // Audio-Only extraction OR Audio Processing (Mixdown / Denoise / -14 LUFS)
+    if has_audio_step {
+        step_num += 1;
+        let next_file = preview_stage_path(&req.output, step_num, step_num == total_steps);
+        if let ExportPreset::AudioOnly(fmt) = req.export_preset {
+            lines.push(format!(
+                "# Step {step_num}: Extract {} Audio{}",
+                fmt.label(),
+                if has_speed_or_reverse {
+                    " (+ Speed/Reverse)"
+                } else {
+                    ""
+                }
+            ));
+            let mut args = vec!["-y".into(), "-i".into(), current_file.clone(), "-vn".into()];
+            if let Some(plan) = build_audio_filter_plan(&selected_audio, &req.audio_options) {
+                args.extend(["-filter_complex".into(), plan.filter_complex]);
+            }
+            if let (_, Some(af)) = build_speed_reverse_filters(speed, req.reverse, false, true) {
+                args.extend(["-af".into(), af]);
+            }
+            args.push(next_file.clone());
+            lines.push(format_cli_line(&args));
+        } else if let Some(plan) = build_audio_filter_plan(&selected_audio, &req.audio_options) {
+            lines.push(format!(
+                "# Step {step_num}: Audio Processing (Mixdown / Denoise / -14 LUFS)"
+            ));
+            let args = vec![
                 "-y".into(),
                 "-i".into(),
-                output_str.clone(),
+                current_file.clone(),
                 "-filter_complex".into(),
-                fg,
-                "-map".into(),
-                "[vfx]".into(),
-                "-map".into(),
-                "0:a?".into(),
+                plan.filter_complex,
+                "-c:v".into(),
+                "copy".into(),
+                next_file.clone(),
             ];
-            args.extend(build_h264_encode_args(
-                if req.use_hw_encode {
-                    hw_enc.h264
-                } else {
-                    HwEncodeBackend::Cpu
-                },
-                18,
-                None,
-            ));
-            args.extend(["-c:a".into(), "copy".into(), output_str.clone()]);
             lines.push(format_cli_line(&args));
         }
+        current_file = next_file;
     }
 
-    // Step 3: Speed / Reverse
-    let speed = if req.speed_factor.is_finite() {
-        req.speed_factor.clamp(0.25, 8.0)
-    } else {
-        1.0
-    };
-    if ((speed - 1.0).abs() > 0.01 || req.reverse) && !req.export_preset.is_audio_only() {
-        let (vf, af) =
-            build_speed_reverse_filters(speed, req.reverse, has_video, !selected_audio.is_empty());
-        lines.push("# Step: Speed / Timelapse / Reverse".into());
-        let mut args = vec!["-y".into(), "-i".into(), output_str.clone()];
-        if let Some(v) = vf {
-            args.extend(["-vf".into(), v]);
-        }
-        if let Some(a) = af {
-            args.extend(["-af".into(), a]);
-        }
-        args.push(output_str.clone());
-        lines.push(format_cli_line(&args));
-    }
-
-    // Step 4: Watermark overlay
-    if let Some(ref wm) = req.watermark
-        && has_video
-        && !req.export_preset.is_audio_only()
-    {
-        lines.push("# Step: PNG Watermark Overlay".into());
-        let args = vec![
-            "-y".into(),
-            "-i".into(),
-            output_str.clone(),
-            "-i".into(),
-            wm.image_path.to_string_lossy().to_string(),
-            "-filter_complex".into(),
-            build_watermark_filter_complex(wm),
-            "-map".into(),
-            "[vout]".into(),
-            "-map".into(),
-            "0:a?".into(),
-            "-c:a".into(),
-            "copy".into(),
-            output_str.clone(),
-        ];
-        lines.push(format_cli_line(&args));
-    }
-
-    // Step 5: Subtitles
+    // Subtitles (Sidecar / SoftMux)
     if req.subtitles.as_ref().is_some_and(|s| !s.is_empty())
-        && req.subtitle_export != SubtitleExportMode::None
+        && matches!(
+            req.subtitle_export,
+            SubtitleExportMode::Sidecar(_) | SubtitleExportMode::SoftMux
+        )
     {
         lines.push(format!(
-            "# Step: Subtitles ({:?}, style={})",
+            "# Subtitles: {:?} (style={})",
             req.subtitle_export,
             req.caption_style.label()
         ));
     }
 
-    // Step 6: Delivery preset / Custom transcode / HDR->SDR / Fades
-    let eff_hw = if req.use_hw_encode {
-        hw_enc
-    } else {
-        DetectedHwEncoders {
-            cpu_av1: hw_enc.cpu_av1,
-            ..DetectedHwEncoders::default()
-        }
-    };
-    if req.export_preset == ExportPreset::CustomTranscode
-        || (req.export_preset == ExportPreset::LosslessCopy
-            && req.transcode.has_video_post_filters())
-    {
+    // Final unified Lossless Post-Mux (External tracks, stream overrides, metadata, rotation, chapters, cover art)
+    if has_post_mux {
+        step_num += 1;
+        let next_file = preview_stage_path(&req.output, step_num, true);
         lines.push(format!(
-            "# Step: {} ({}, CRF {}, scale={})",
-            if req.export_preset == ExportPreset::CustomTranscode {
-                "Custom Transcode"
-            } else {
-                "HDR->SDR / Fades"
-            },
-            req.transcode.codec.label(),
-            req.transcode.crf,
-            req.transcode.resolution.label()
-        ));
-        let mut args = vec!["-y".into(), "-i".into(), output_str.clone()];
-        if let Some(vf) = build_video_transcode_filter(
-            &req.transcode,
-            req.export_preset == ExportPreset::CustomTranscode,
-            total_dur,
-        ) {
-            args.extend(["-vf".into(), vf]);
-        }
-        let kbps = req.transcode.target_bitrate_kbps();
-        match req.transcode.codec {
-            VideoCodecChoice::H264 => {
-                args.extend(build_h264_encode_args(eff_hw.h264, req.transcode.crf, kbps))
-            }
-            VideoCodecChoice::Hevc => {
-                args.extend(build_hevc_encode_args(eff_hw.hevc, req.transcode.crf))
-            }
-            VideoCodecChoice::Av1 => args.extend(build_av1_encode_args(
-                eff_hw.av1,
-                eff_hw.cpu_av1,
-                req.transcode.crf,
-                kbps,
-            )),
-            VideoCodecChoice::ProRes422 => args.extend(build_prores_encode_args()),
-        }
-        if let Some(af) = build_audio_fade_filter(
-            req.transcode.fade_in_ms,
-            req.transcode.fade_out_ms,
-            total_dur,
-        ) {
-            args.extend(["-af".into(), af, "-c:a".into(), "aac".into()]);
-        } else {
-            args.extend(["-c:a".into(), "copy".into()]);
-        }
-        args.push(output_str.clone());
-        lines.push(format_cli_line(&args));
-    } else if req.export_preset != ExportPreset::LosslessCopy {
-        lines.push(format!(
-            "# Step: Preset {} ({})",
-            req.export_preset.short_label(),
-            req.export_preset.description()
-        ));
-    }
-
-    // Step 7: Audio mixdown / voice denoise / -14 LUFS
-    if let Some(plan) = build_audio_filter_plan(&selected_audio, &req.audio_options) {
-        lines.push("# Step: Audio Processing (Mixdown / Denoise / -14 LUFS)".into());
-        let args = vec![
-            "-y".into(),
-            "-i".into(),
-            output_str.clone(),
-            "-filter_complex".into(),
-            plan.filter_complex,
-            "-c:v".into(),
-            "copy".into(),
-            output_str.clone(),
-        ];
-        lines.push(format_cli_line(&args));
-    }
-
-    // Step 8: External tracks, per-stream sync delay & language/disposition flags
-    if !req.external_tracks.is_empty() || req.stream_overrides.values().any(|o| !o.is_empty()) {
-        lines.push(format!(
-            "# Step: Lossless Stream Overrides ({} override(s), {} external track(s))",
+            "# Step {step_num}: Single-Pass Lossless Post-Mux ({} override(s), {} external track(s), rot={}, {} chapter(s){})",
             req.stream_overrides.len(),
-            req.external_tracks.len()
+            req.external_tracks.len(),
+            req.metadata.rotation.label(),
+            req.chapters.len(),
+            if req.cover_frame_pts.is_some() {
+                ", cover art"
+            } else {
+                ""
+            }
         ));
-        let mut args = vec!["-y".into(), "-i".into(), output_str.clone()];
+        let mut args = vec!["-y".into()];
+        if has_video && req.metadata.rotation != Rotation::Deg0 {
+            args.extend([
+                "-display_rotation:v:0".into(),
+                req.metadata.rotation.degrees().to_string(),
+            ]);
+        }
+        args.extend(["-i".into(), current_file]);
         for ext in &req.external_tracks {
             if ext.delay_ms != 0 {
                 args.extend([
@@ -3630,20 +3698,8 @@ pub fn build_ffmpeg_command_preview(req: &ExportRequest, hw_enc: DetectedHwEncod
             }
             args.extend(["-i".into(), ext.path.to_string_lossy().to_string()]);
         }
-        args.extend(["-c".into(), "copy".into(), output_str.clone()]);
+        args.extend(["-c".into(), "copy".into(), next_file]);
         lines.push(format_cli_line(&args));
-    }
-
-    // Step 9: Metadata, rotation, chapters & cover art
-    if req.metadata.has_overrides() || !req.chapters.is_empty() {
-        lines.push(format!(
-            "# Step: Lossless Container Tags / Rotation ({}) / {} Chapter(s)",
-            req.metadata.rotation.label(),
-            req.chapters.len()
-        ));
-    }
-    if req.cover_frame_pts.is_some() {
-        lines.push("# Step: Embed Lossless Cover Thumbnail (`attached_pic`)".into());
     }
 
     lines.join("\n")
@@ -3669,16 +3725,19 @@ mod tests {
             (None, None)
         );
         let (vf4, af4) = build_speed_reverse_filters(4.0, false, true, true);
-        assert_eq!(vf4.as_deref(), Some("setpts=PTS/4.0000"));
+        assert_eq!(vf4.as_deref(), Some("setpts=(PTS-STARTPTS)/4.0000"));
         assert_eq!(af4.as_deref(), Some("atempo=2.0,atempo=2.0000"));
 
         let (vf_rev, af_rev) = build_speed_reverse_filters(0.5, true, true, true);
-        assert_eq!(vf_rev.as_deref(), Some("setpts=PTS/0.5000,reverse"));
+        assert_eq!(
+            vf_rev.as_deref(),
+            Some("setpts=(PTS-STARTPTS)/0.5000,reverse")
+        );
         assert_eq!(af_rev.as_deref(), Some("atempo=0.5000,areverse"));
     }
 
     #[test]
-    fn test_ffmpeg_command_preview_reflects_pipeline_options() {
+    fn test_ffmpeg_command_preview_reflects_pipeline_options_without_inplace_overwrite() {
         let req = ExportRequest {
             input: PathBuf::from("my clip.mp4"),
             output: PathBuf::from("out.mp4"),
@@ -3718,7 +3777,48 @@ mod tests {
         assert!(preview.contains("\"my clip.mp4\""));
         assert!(preview.contains("-c copy"));
         assert!(preview.contains("tonemap=hable"));
-        assert!(preview.contains("scale=-2:'min(720,ih)'"));
+        assert!(preview.contains("scale=-2:"));
+        assert!(preview.contains("min(720,ih)"));
         assert!(preview.contains("-itsoffset 0.150"));
+        // Preview must chain distinct stage paths, never `-i out.mp4 ... out.mp4` on one line!
+        for line in preview.lines().filter(|l| l.starts_with("ffmpeg ")) {
+            assert!(
+                !(line.contains("-i out.mp4") && line.ends_with(" out.mp4")),
+                "preview command must not read and write the exact same file in-place: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_deduplicate_output_paths_prevents_separate_mode_collisions() {
+        let dir = PathBuf::from("exports");
+        let deduped = deduplicate_output_paths(vec![
+            dir.join("clip_same.mp4"),
+            dir.join("clip_same.mp4"),
+            dir.join("clip_same.mp4"),
+        ]);
+        assert_eq!(
+            deduped,
+            vec![
+                dir.join("clip_same.mp4"),
+                dir.join("clip_same_2.mp4"),
+                dir.join("clip_same_3.mp4"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_run_ffmpeg_cancellable_survives_dropped_cancel_sender() {
+        // Dropping `cancel_tx` while value is still `false` must NOT falsely cancel the child!
+        let (tx, mut rx) = watch::channel(false);
+        drop(tx);
+        let tools = ToolPaths::discover(None).expect("ffmpeg must be installed");
+        let mut cmd = configure_command(&tools.ffmpeg);
+        cmd.args(["-version"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        run_ffmpeg_cancellable(cmd, "version check failed", &mut rx)
+            .await
+            .expect("dropped false cancel sender must not falsely cancel command");
     }
 }

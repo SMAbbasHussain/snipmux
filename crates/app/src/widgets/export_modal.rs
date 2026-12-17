@@ -5,7 +5,7 @@ use iced::widget::{
     button, checkbox, column, container, opaque, progress_bar, row, rule, scrollable, text,
     text_input,
 };
-use iced::{Alignment, Element, Font, Length};
+use iced::{Alignment, Element, Font, Length, Padding};
 use media_core::{
     AudioExportFormat, AudioProcessingOptions, CaptionStylePreset, ContainerMetadata, CutMode,
     EffectiveSegment, ExportPreset, ResolutionScale, Rotation, SubtitleFormat, TimestampUs,
@@ -93,32 +93,80 @@ pub fn view<'a, Message: Clone + 'a>(
     embed_cover_frame: bool,
     watermark: Option<&'a WatermarkConfig>,
     ffmpeg_cmd_open: bool,
-    ffmpeg_cmd_preview: Option<String>,
+    ffmpeg_cmd_preview: Option<&'a str>,
     phase: &'a ExportPhase,
     on_action: impl Fn(ExportModalAction) -> Message + Copy + 'a,
 ) -> Element<'a, Message> {
     let total_us: i64 = segments.iter().map(|s| s.effective_duration().0).sum();
-    let has_keyframe_warning =
-        cut_mode != CutMode::SmartCut && segments.iter().any(|s| s.requires_keyframe_warning);
     let is_running = matches!(phase, ExportPhase::Running(_) | ExportPhase::Cancelling);
-    let is_burn_in = has_subtitles && subtitle_mode == SubtitleExportMode::BurnIn;
+    let is_audio_only = export_preset.is_audio_only();
+    let is_image_anim = export_preset.is_image_animation();
+    let is_burn_in = has_subtitles
+        && has_video_stream
+        && !is_audio_only
+        && subtitle_mode == SubtitleExportMode::BurnIn;
+    let has_speed_or_rev = (speed_factor - 1.0).abs() > 0.01 || reverse;
+    let has_color_or_fade =
+        transcode.hdr_to_sdr || transcode.fade_in_ms > 0 || transcode.fade_out_ms > 0;
+    let has_video_processing = has_video_stream
+        && !is_audio_only
+        && (has_video_fx || watermark.is_some() || has_speed_or_rev || has_color_or_fade);
+    let has_audio_fx = selected_audio_count > 0
+        && !is_image_anim
+        && (audio_options.normalize_lufs
+            || audio_options.voice_denoise
+            || (audio_options.mix_audio_tracks && selected_audio_count >= 2)
+            || audio_options
+                .track_gains_db
+                .values()
+                .any(|g| g.abs() >= 0.05));
+    let forces_video_reencode =
+        export_preset != ExportPreset::LosslessCopy || has_video_processing || is_burn_in;
+    let has_keyframe_warning = !forces_video_reencode
+        && !is_audio_only
+        && has_video_stream
+        && cut_mode != CutMode::SmartCut
+        && segments.iter().any(|s| s.requires_keyframe_warning);
 
     let (title_label, badge_text, badge_color) = if export_preset != ExportPreset::LosslessCopy {
+        let badge = if is_audio_only {
+            "AUDIO EXPORT"
+        } else if export_preset == ExportPreset::CustomTranscode {
+            "CUSTOM TRANSCODE"
+        } else {
+            "QUICK-SHARE PRESET"
+        };
         (
             format!("Export — {}", export_preset.short_label()),
-            "QUICK-SHARE PRESET".to_string(),
+            badge.to_string(),
             theme::ACCENT_ICE,
         )
-    } else if has_video_fx {
+    } else if has_video_processing {
+        let badge = if has_audio_fx || has_speed_or_rev || has_color_or_fade {
+            "VIDEO + AUDIO RE-ENCODE"
+        } else {
+            "VIDEO FX · AUDIO COPY"
+        };
         (
-            "Export with Visual Crop / Privacy Blur".to_string(),
-            "VIDEO FX · AUDIO COPY".to_string(),
+            "Export with Visual FX / Processing".to_string(),
+            badge.to_string(),
             theme::ACCENT_AMBER,
         )
     } else if is_burn_in {
+        let badge = if has_audio_fx {
+            "VIDEO + AUDIO RE-ENCODE"
+        } else {
+            "VIDEO RE-ENCODE · AUDIO COPY"
+        };
         (
             "Export with Burned-In Subtitles".to_string(),
-            "VIDEO RE-ENCODE · AUDIO COPY".to_string(),
+            badge.to_string(),
+            theme::ACCENT_ICE,
+        )
+    } else if has_audio_fx {
+        (
+            "Export with Audio Processing".to_string(),
+            "VIDEO COPY · AUDIO RE-ENCODE".to_string(),
             theme::ACCENT_ICE,
         )
     } else {
@@ -262,6 +310,17 @@ pub fn view<'a, Message: Clone + 'a>(
     let mut container_btns = row![].spacing(2);
     for &ext in CONTAINERS {
         let active = container_ext == ext;
+        let compatible = if export_preset == ExportPreset::CustomTranscode {
+            match transcode.codec {
+                VideoCodecChoice::ProRes422 => matches!(ext, "mov" | "mkv"),
+                VideoCodecChoice::H264 | VideoCodecChoice::Hevc => {
+                    matches!(ext, "mp4" | "mkv" | "mov")
+                }
+                VideoCodecChoice::Av1 => matches!(ext, "mp4" | "mkv" | "webm"),
+            }
+        } else {
+            true
+        };
         let ext_owned = ext.to_string();
         let desc = match ext {
             "mp4" => {
@@ -280,7 +339,8 @@ pub fn view<'a, Message: Clone + 'a>(
             .padding([5, 12])
             .style(theme::segmented_item(active))
             .on_press_maybe(
-                (!is_running).then(|| on_action(ExportModalAction::SetContainer(ext_owned))),
+                (!is_running && compatible)
+                    .then(|| on_action(ExportModalAction::SetContainer(ext_owned))),
             ),
             "Output Container",
             desc,
@@ -858,31 +918,31 @@ pub fn view<'a, Message: Clone + 'a>(
             (
                 ".srt",
                 SubtitleExportMode::Sidecar(SubtitleFormat::Srt),
-                true,
+                !is_image_anim,
                 "Write a time-remapped .srt file next to the exported video.",
             ),
             (
                 ".vtt",
                 SubtitleExportMode::Sidecar(SubtitleFormat::Vtt),
-                true,
+                !is_image_anim,
                 "Write a time-remapped WebVTT (.vtt) file next to the video.",
             ),
             (
                 "Soft-Mux",
                 SubtitleExportMode::SoftMux,
-                true,
+                !is_image_anim && !is_audio_only,
                 "Embed toggleable subtitle track inside the video container (lossless).",
             ),
             (
                 "Burn-In",
                 SubtitleExportMode::BurnIn,
-                has_video_stream,
+                has_video_stream && !is_audio_only,
                 "Render captions permanently into video pixels (re-encodes video, copies audio).",
             ),
         ];
         let mut sub_btns = row![].spacing(2);
         for &(label, opt, enabled, desc) in sub_options {
-            let active = subtitle_mode == opt;
+            let active = subtitle_mode == opt && enabled;
             sub_btns = sub_btns.push(hint::tip_top(
                 button(text(label).size(11).font(if active {
                     theme::FONT_MONO_SEMIBOLD
@@ -903,7 +963,7 @@ pub fn view<'a, Message: Clone + 'a>(
         let sub_control = container(sub_btns).padding(2).style(theme::segmented_track);
         body = body.push(setting_row("Subtitles", sub_control.into()));
 
-        if subtitle_mode == SubtitleExportMode::BurnIn {
+        if is_burn_in {
             let mut style_btns = row![].spacing(2);
             for &st in CaptionStylePreset::ALL {
                 let active = caption_style == st;
@@ -944,15 +1004,20 @@ pub fn view<'a, Message: Clone + 'a>(
     match phase {
         ExportPhase::Ready => {}
         ExportPhase::Running(prog) => {
+            let frac = if prog.fraction.is_finite() {
+                prog.fraction.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             body = body.push(
                 column![
-                    progress_bar(0.0..=1.0, prog.fraction)
+                    progress_bar(0.0..=1.0, frac)
                         .girth(7)
                         .style(theme::studio_progress_bar),
                     row![
                         text(&prog.status).size(11.5).color(theme::TEXT_SECONDARY),
                         container(text("")).width(Length::Fill),
-                        text(format!("{:.0}%", prog.fraction * 100.0))
+                        text(format!("{:.0}%", frac * 100.0))
                             .size(11.5)
                             .font(theme::FONT_MONO_SEMIBOLD)
                             .color(theme::ACCENT_TEAL),
@@ -1051,7 +1116,7 @@ pub fn view<'a, Message: Clone + 'a>(
 
     let cmd_section: Element<'a, Message> =
         if ffmpeg_cmd_open && let Some(cmd_text) = ffmpeg_cmd_preview {
-            let copy_str = cmd_text.clone();
+            let copy_str = cmd_text.to_string();
             column![
                 row![
                     cmd_toggle_row,
@@ -1105,7 +1170,9 @@ pub fn view<'a, Message: Clone + 'a>(
         ]
         .align_y(Alignment::Center),
         _ => {
-            let can_start = !segments.is_empty() && stream_count > 0;
+            let can_start = !segments.is_empty()
+                && stream_count > 0
+                && (!is_audio_only || selected_audio_count > 0);
             row![
                 container(text("")).width(Length::Fill),
                 button(text("Close").size(12).font(theme::FONT_UI_MEDIUM))
@@ -1140,9 +1207,14 @@ pub fn view<'a, Message: Clone + 'a>(
     };
 
     let scrollable_body = container(
-        scrollable(body)
-            .height(Length::Shrink)
-            .style(theme::studio_scrollable),
+        scrollable(container(body).padding(Padding {
+            top: 0.0,
+            right: 12.0,
+            bottom: 0.0,
+            left: 0.0,
+        }))
+        .height(Length::Shrink)
+        .style(theme::studio_scrollable),
     )
     .max_height(380);
 

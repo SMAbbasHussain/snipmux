@@ -13,8 +13,8 @@ use tokio::sync::watch;
 
 const MAX_PREVIEW_WIDTH: u32 = 1280;
 const MAX_PREVIEW_HEIGHT: u32 = 1280;
-/// Cap decoded preview cache RAM at ~64 MB (16..=96 frames depending on preview resolution).
-const MAX_FRAME_CACHE_BYTES: usize = 64 * 1024 * 1024;
+/// Cap decoded preview cache RAM at ~48 MB (16..=64 frames depending on preview resolution).
+const MAX_FRAME_CACHE_BYTES: usize = 48 * 1024 * 1024;
 /// Maximum forward frame distance served from an already-open warm scrub pipe before respawning.
 const MAX_WARM_PIPE_FORWARD_FRAMES: i64 = 16;
 /// Idle timeout before auto-closing the warm scrub pipe so idle CPU stays strictly 0.0%.
@@ -24,17 +24,39 @@ const WARM_PIPE_IDLE_TIMEOUT: Duration = Duration::from_millis(1_200);
 /// so switching to a second video of identical dimensions always uploads frame 0 to the GPU.
 static GLOBAL_FRAME_GEN: AtomicU64 = AtomicU64::new(1);
 
-/// Hardware-ready planar YUV420p frame for zero-CPU GPU color conversion in `wgpu`.
+/// Hardware-ready planar YUV420p frame stored in a single contiguous `Arc<[u8]>` buffer
+/// (`[Y | U | V]`) for minimal heap allocation and zero-CPU GPU color conversion in `wgpu`.
 #[derive(Debug, Clone)]
 pub struct Yuv420Frame {
-    pub generation: u64,
     pub width: u32,
     pub height: u32,
     pub pts: TimestampUs,
+    pub data: Arc<[u8]>,
+    pub y_len: usize,
+    pub u_len: usize,
     pub color_space: ColorSpace,
-    pub y: Arc<[u8]>,
-    pub u: Arc<[u8]>,
-    pub v: Arc<[u8]>,
+    pub is_full_range: bool,
+    pub generation: u64,
+}
+
+impl Yuv420Frame {
+    /// Bounds-safe luminance (Y) plane slice.
+    pub fn y_plane(&self) -> &[u8] {
+        self.data.get(..self.y_len).unwrap_or(&[])
+    }
+
+    /// Bounds-safe chroma-blue (U/Cb) plane slice.
+    pub fn u_plane(&self) -> &[u8] {
+        let end = self.y_len.saturating_add(self.u_len);
+        self.data.get(self.y_len..end).unwrap_or(&[])
+    }
+
+    /// Bounds-safe chroma-red (V/Cr) plane slice.
+    pub fn v_plane(&self) -> &[u8] {
+        let start = self.y_len.saturating_add(self.u_len);
+        let end = start.saturating_add(self.u_len);
+        self.data.get(start..end).unwrap_or(&[])
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -72,7 +94,7 @@ pub struct DecoderStats {
 }
 
 /// Bounded in-memory LRU cache of decoded preview YUV420p frames keyed by quantized frame index.
-/// Returning a cached frame reuses `Arc<[u8]>` planes with zero pixel copies.
+/// Returning a cached frame reuses its contiguous `Arc<[u8]>` with zero pixel copies.
 struct ScrubFrameCache {
     max_entries: usize,
     entries: VecDeque<(i64, Arc<Yuv420Frame>)>,
@@ -80,7 +102,7 @@ struct ScrubFrameCache {
 
 impl ScrubFrameCache {
     fn new(frame_bytes: usize) -> Self {
-        let max_entries = (MAX_FRAME_CACHE_BYTES / frame_bytes.max(1)).clamp(16, 96);
+        let max_entries = (MAX_FRAME_CACHE_BYTES / frame_bytes.max(1)).clamp(16, 64);
         Self {
             max_entries,
             entries: VecDeque::with_capacity(max_entries),
@@ -116,6 +138,7 @@ struct WarmScrubPipe {
 
 impl WarmScrubPipe {
     async fn close(mut self) {
+        drop(self.stdout);
         let _ = self.child.kill().await;
         let _ = self.child.wait().await;
         drop(self._guard);
@@ -138,6 +161,7 @@ pub struct VideoDecoderHandle {
     warm_pipe_hits: Arc<AtomicU64>,
     cold_spawns: Arc<AtomicU64>,
     hw_accel: Arc<AtomicBool>,
+    has_video: bool,
     preview_width: u32,
     preview_height: u32,
 }
@@ -158,6 +182,11 @@ impl VideoDecoderHandle {
 
         let (preview_w, preview_h) =
             compute_even_preview_dims(src_w, src_h, MAX_PREVIEW_WIDTH, MAX_PREVIEW_HEIGHT);
+        let decode_threads: &'static str = if src_w > 1920 || src_h > 1080 {
+            "4"
+        } else {
+            "2"
+        };
         let fps = info.fps().clamp(1.0, 240.0);
         let duration = info.duration;
         let path = info.path.clone();
@@ -171,6 +200,7 @@ impl VideoDecoderHandle {
         let warm_pipe_hits = Arc::new(AtomicU64::new(0));
         let cold_spawns = Arc::new(AtomicU64::new(0));
         let hw_accel = Arc::new(AtomicBool::new(false));
+        let has_video = video_stream_idx.is_some();
 
         if let Some(vid_idx) = video_stream_idx {
             tokio::spawn(decoder_actor_loop(
@@ -179,6 +209,7 @@ impl VideoDecoderHandle {
                 vid_idx,
                 preview_w,
                 preview_h,
+                decode_threads,
                 fps,
                 duration,
                 color_space,
@@ -207,6 +238,7 @@ impl VideoDecoderHandle {
             warm_pipe_hits,
             cold_spawns,
             hw_accel,
+            has_video,
             preview_width: preview_w,
             preview_height: preview_h,
         }
@@ -231,7 +263,12 @@ impl VideoDecoderHandle {
 
     pub fn request_scrub_frame(&self, pts: TimestampUs) {
         let seq = self.seq.fetch_add(1, Ordering::SeqCst);
-        self.requested_scrub_seq.store(seq, Ordering::SeqCst);
+        self.requested_scrub_seq.fetch_max(seq, Ordering::SeqCst);
+        if !self.has_video {
+            // Audio-only files have no decoder actor; immediately settle so `has_pending_scrub()` never sticks.
+            self.completed_scrub_seq.fetch_max(seq, Ordering::SeqCst);
+            return;
+        }
         let _ = self.cmd_tx.send(DecoderCommand::Scrub { seq, pts });
     }
 
@@ -244,6 +281,9 @@ impl VideoDecoderHandle {
         let cur_req = self.requested_scrub_seq.load(Ordering::SeqCst);
         self.completed_scrub_seq
             .fetch_max(cur_req, Ordering::SeqCst);
+        if !self.has_video {
+            return;
+        }
         let _ = self.cmd_tx.send(DecoderCommand::Play { seq, from, epoch });
     }
 
@@ -319,12 +359,59 @@ fn publish_cached_frame(
         width: cached.width,
         height: cached.height,
         pts: requested_pts,
+        data: cached.data.clone(),
+        y_len: cached.y_len,
+        u_len: cached.u_len,
         color_space: cached.color_space,
-        y: cached.y.clone(),
-        u: cached.u.clone(),
-        v: cached.v.clone(),
+        is_full_range: cached.is_full_range,
     };
     let _ = frame_tx.send(Some(Arc::new(stamped)));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_preview_command(
+    tools: &ToolPaths,
+    path: &PathBuf,
+    map_spec: &str,
+    seek_pts: TimestampUs,
+    fps: f64,
+    width: u32,
+    height: u32,
+    decode_threads: &str,
+    try_hw: bool,
+) -> tokio::process::Command {
+    let mut command = configure_command(&tools.ffmpeg);
+    command.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-threads",
+        decode_threads,
+        "-fflags",
+        "+nobuffer+fastseek",
+        "-flags2",
+        "+fast",
+        "-probesize",
+        "4194304",
+        "-analyzeduration",
+        "2000000",
+    ]);
+    if try_hw {
+        command.args(["-hwaccel", "auto"]);
+    }
+    // Normalize preview output range to limited/TV (`out_range=tv`) so full-range `yuvj420p`
+    // camera footage renders accurately without crushed shadows even when metadata omits color_range.
+    let vf = format!("fps={fps:.6},scale={width}:{height}:flags=fast_bilinear:out_range=tv");
+    command
+        .args(["-ss", &seek_pts.format_ffmpeg_secs(), "-i"])
+        .arg(path)
+        .args([
+            "-map", map_spec, "-an", "-sn", "-dn", "-vf", &vf, "-pix_fmt", "yuv420p", "-f",
+            "rawvideo", "pipe:1",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    command
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -334,6 +421,7 @@ async fn decoder_actor_loop(
     video_stream_idx: usize,
     width: u32,
     height: u32,
+    decode_threads: &'static str,
     fps: f64,
     duration: TimestampUs,
     color_space: ColorSpace,
@@ -411,7 +499,7 @@ async fn decoder_actor_loop(
                     let steps = (target_idx - pipe.next_frame_idx + 1) as usize;
                     let mut interrupted_closed: Option<bool> = None;
                     let mut pipe_ok = true;
-                    for _ in 0..steps {
+                    for step_i in 0..steps {
                         let read_res = tokio::select! {
                             biased;
                             changed = cmd_rx.changed() => {
@@ -423,21 +511,29 @@ async fn decoder_actor_loop(
                         if read_res.is_ok() {
                             let cur_idx = pipe.next_frame_idx;
                             pipe.next_frame_idx += 1;
-                            let cur_pts =
-                                TimestampUs(((cur_idx as f64 * 1_000_000.0) / fps).round() as i64);
-                            let gen_id = GLOBAL_FRAME_GEN.fetch_add(1, Ordering::Relaxed);
-                            let arc_frame = Arc::new(build_yuv_frame(
-                                gen_id,
-                                width,
-                                height,
-                                cur_pts,
-                                color_space,
-                                &buf,
-                                y_len,
-                                uv_len,
-                            ));
-                            frame_cache.insert(cur_idx, arc_frame.clone());
-                            decoded_frame = Some(arc_frame);
+                            // Always allocate & cache the final target frame and nearby frames;
+                            // skip allocating discarded intermediate frames on large forward jumps.
+                            let is_target = step_i + 1 == steps;
+                            if is_target || steps <= 4 {
+                                let cur_pts = TimestampUs(
+                                    ((cur_idx as f64 * 1_000_000.0) / fps).round() as i64,
+                                );
+                                let gen_id = GLOBAL_FRAME_GEN.fetch_add(1, Ordering::Relaxed);
+                                let arc_frame = Arc::new(build_yuv_frame(
+                                    gen_id,
+                                    width,
+                                    height,
+                                    cur_pts,
+                                    color_space,
+                                    &buf,
+                                    y_len,
+                                    uv_len,
+                                ));
+                                frame_cache.insert(cur_idx, arc_frame.clone());
+                                if is_target {
+                                    decoded_frame = Some(arc_frame);
+                                }
+                            }
                         } else {
                             pipe_ok = false;
                             break;
@@ -475,42 +571,17 @@ async fn decoder_actor_loop(
                         let guard =
                             WorkerGuard::enter(active_workers.clone(), &peak_active_workers);
                         cold_spawns.fetch_add(1, Ordering::Relaxed);
-                        let mut command = configure_command(&tools.ffmpeg);
-                        command.args([
-                            "-hide_banner",
-                            "-loglevel",
-                            "error",
-                            "-fflags",
-                            "+nobuffer+fastseek",
-                            "-flags2",
-                            "+fast",
-                            "-probesize",
-                            "524288",
-                            "-analyzeduration",
-                            "500000",
-                        ]);
-                        if try_hw {
-                            command.args(["-hwaccel", "auto"]);
-                        }
-                        command
-                            .args(["-ss", &seek_pts.format_ffmpeg_secs(), "-i"])
-                            .arg(&path)
-                            .args([
-                                "-map",
-                                &map_spec,
-                                "-an",
-                                "-sn",
-                                "-dn",
-                                "-vf",
-                                &format!("fps={fps:.6},scale={width}:{height}:flags=fast_bilinear"),
-                                "-pix_fmt",
-                                "yuv420p",
-                                "-f",
-                                "rawvideo",
-                                "pipe:1",
-                            ])
-                            .stdout(Stdio::piped())
-                            .stderr(Stdio::null());
+                        let mut command = build_preview_command(
+                            &tools,
+                            &path,
+                            &map_spec,
+                            seek_pts,
+                            fps,
+                            width,
+                            height,
+                            decode_threads,
+                            try_hw,
+                        );
 
                         let Ok(mut child) = command.spawn() else {
                             drop(guard);
@@ -526,6 +597,7 @@ async fn decoder_actor_loop(
                         let read_result = tokio::select! {
                             biased;
                             changed = cmd_rx.changed() => {
+                                drop(stdout);
                                 let _ = child.kill().await;
                                 let _ = child.wait().await;
                                 drop(guard);
@@ -560,6 +632,7 @@ async fn decoder_actor_loop(
                             });
                             break;
                         } else {
+                            drop(stdout);
                             let _ = child.kill().await;
                             let _ = child.wait().await;
                             drop(guard);
@@ -590,166 +663,186 @@ async fn decoder_actor_loop(
                 }
 
                 let start_pts = from.clamp(TimestampUs::ZERO, duration);
-                let _guard = WorkerGuard::enter(active_workers.clone(), &peak_active_workers);
-                let try_hw = hw_accel.load(Ordering::Relaxed);
-
-                let mut command = configure_command(&tools.ffmpeg);
-                command.args([
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-fflags",
-                    "+nobuffer+fastseek",
-                    "-flags2",
-                    "+fast",
-                    "-probesize",
-                    "524288",
-                    "-analyzeduration",
-                    "500000",
-                ]);
-                if try_hw {
-                    command.args(["-hwaccel", "auto"]);
-                }
-                command
-                    .args(["-ss", &start_pts.format_ffmpeg_secs(), "-i"])
-                    .arg(&path)
-                    .args([
-                        "-map",
-                        &map_spec,
-                        "-an",
-                        "-sn",
-                        "-dn",
-                        "-vf",
-                        &format!("fps={fps:.6},scale={width}:{height}:flags=fast_bilinear"),
-                        "-pix_fmt",
-                        "yuv420p",
-                        "-f",
-                        "rawvideo",
-                        "pipe:1",
-                    ])
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null());
-
-                let Ok(mut child) = command.spawn() else {
-                    clock.mark_video_ready(epoch);
-                    if !cmd_rx.has_changed().unwrap_or(false) && cmd_rx.changed().await.is_err() {
-                        break 'actor;
-                    }
-                    continue 'actor;
+                let use_hw = hw_accel.load(Ordering::Relaxed);
+                let mut attempts = if use_hw {
+                    [true, false].as_slice()
+                } else {
+                    [false].as_slice()
                 };
-                let Some(mut stdout) = child.stdout.take() else {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    clock.mark_video_ready(epoch);
-                    continue 'actor;
-                };
-
-                let mut frame_index: i64 = 0;
                 let mut signaled_ready = false;
 
-                loop {
-                    let read_result = tokio::select! {
-                        biased;
-                        changed = cmd_rx.changed() => {
-                            let _ = child.kill().await;
-                            let _ = child.wait().await;
-                            if changed.is_err() {
-                                return;
-                            }
-                            continue 'actor;
-                        }
-                        res = stdout.read_exact(&mut buf) => res
-                    };
-
-                    if read_result.is_err() {
-                        if !signaled_ready {
-                            clock.mark_video_ready(epoch);
-                        }
-                        let _ = child.wait().await;
-                        break;
-                    }
-
-                    // Release the synchronized A/V start gate on Frame 0 so `MasterClock` starts
-                    // at exact `start_pts` with zero dropped startup frames and tight lip-sync.
-                    if !signaled_ready {
-                        signaled_ready = true;
-                        clock.mark_video_ready(epoch);
-                        if epoch != 0 {
-                            let started = tokio::select! {
-                                biased;
-                                changed = cmd_rx.changed() => {
-                                    let _ = child.kill().await;
-                                    let _ = child.wait().await;
-                                    if changed.is_err() {
-                                        return;
-                                    }
-                                    continue 'actor;
-                                }
-                                ok = clock.wait_until_started(epoch, Duration::from_millis(800)) => ok,
-                            };
-                            if !started {
-                                let _ = child.kill().await;
-                                let _ = child.wait().await;
-                                continue 'actor;
-                            }
-                        }
-                    }
-
-                    let current_frame_idx = frame_index;
-                    let offset_us = ((current_frame_idx as f64 * 1_000_000.0) / fps).round() as i64;
-                    let frame_pts = TimestampUs(start_pts.0.saturating_add(offset_us));
-                    frame_index += 1;
-
-                    // Always present Frame 0 immediately; pace subsequent frames against MasterClock
-                    // scaled by the active playback rate so 0.5x / 1.5x / 2x stay tightly synced.
-                    if current_frame_idx > 0 {
-                        loop {
-                            let clock_pts = clock.current_pts();
-                            let rate = clock.rate().max(0.25);
-                            let ahead_us = frame_pts.0.saturating_sub(clock_pts.0);
-                            if ahead_us <= 2_000 {
-                                break;
-                            }
-                            let wall_wait_us = ((ahead_us as f64) / rate).round() as u64;
-                            let wait_dur = Duration::from_micros(wall_wait_us.clamp(500, 100_000));
-                            tokio::select! {
-                                biased;
-                                changed = cmd_rx.changed() => {
-                                    let _ = child.kill().await;
-                                    let _ = child.wait().await;
-                                    if changed.is_err() {
-                                        return;
-                                    }
-                                    continue 'actor;
-                                }
-                                _ = tokio::time::sleep(wait_dur) => {}
-                            }
-                        }
-
-                        let clock_pts = clock.current_pts();
-                        let rate = clock.rate().max(1.0);
-                        let drop_threshold = -((frame_step_us as f64 * 3.0 * rate).round() as i64);
-                        if frame_pts.0.saturating_sub(clock_pts.0) < drop_threshold {
-                            // Drop genuinely late frame to catch up smoothly with audio clock.
-                            continue;
-                        }
-                    }
-
-                    let gen_id = GLOBAL_FRAME_GEN.fetch_add(1, Ordering::Relaxed);
-                    let arc_frame = Arc::new(build_yuv_frame(
-                        gen_id,
+                while let Some((&try_hw, rest)) = attempts.split_first() {
+                    attempts = rest;
+                    let guard = WorkerGuard::enter(active_workers.clone(), &peak_active_workers);
+                    let mut command = build_preview_command(
+                        &tools,
+                        &path,
+                        &map_spec,
+                        start_pts,
+                        fps,
                         width,
                         height,
-                        frame_pts,
-                        color_space,
-                        &buf,
-                        y_len,
-                        uv_len,
-                    ));
-                    // Populate scrub cache during playback so pausing & stepping backward (`←`)
-                    // is instantaneous with zero FFmpeg process spawns!
-                    frame_cache.insert(quantize_frame_idx(frame_pts, fps), arc_frame.clone());
-                    let _ = frame_tx.send(Some(arc_frame));
+                        decode_threads,
+                        try_hw,
+                    );
+
+                    let Ok(mut child) = command.spawn() else {
+                        drop(guard);
+                        if try_hw {
+                            tracing::warn!(
+                                "failed to spawn hardware playback decoder; falling back to CPU"
+                            );
+                            continue;
+                        }
+                        break;
+                    };
+                    let Some(mut stdout) = child.stdout.take() else {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        drop(guard);
+                        continue;
+                    };
+
+                    let mut frame_index: i64 = 0;
+                    let mut retry_on_cpu = false;
+
+                    loop {
+                        let read_result = tokio::select! {
+                            biased;
+                            changed = cmd_rx.changed() => {
+                                drop(stdout);
+                                let _ = child.kill().await;
+                                let _ = child.wait().await;
+                                drop(guard);
+                                if changed.is_err() {
+                                    return;
+                                }
+                                continue 'actor;
+                            }
+                            res = stdout.read_exact(&mut buf) => res
+                        };
+
+                        if let Err(err) = read_result {
+                            drop(stdout);
+                            if err.kind() != std::io::ErrorKind::UnexpectedEof {
+                                let _ = child.kill().await;
+                            }
+                            let _ = child.wait().await;
+                            // If GPU decode failed before delivering Frame 0, fall back to CPU automatically!
+                            if try_hw && frame_index == 0 {
+                                tracing::warn!(
+                                    "hardware playback decode failed on frame 0; falling back to CPU"
+                                );
+                                retry_on_cpu = true;
+                            }
+                            break;
+                        }
+
+                        // Release the synchronized A/V start gate on Frame 0 so `MasterClock` starts
+                        // at exact `start_pts` with zero dropped startup frames and tight lip-sync.
+                        if !signaled_ready {
+                            signaled_ready = true;
+                            clock.mark_video_ready(epoch);
+                            if epoch != 0 {
+                                let started = tokio::select! {
+                                    biased;
+                                    changed = cmd_rx.changed() => {
+                                        drop(stdout);
+                                        let _ = child.kill().await;
+                                        let _ = child.wait().await;
+                                        drop(guard);
+                                        if changed.is_err() {
+                                            return;
+                                        }
+                                        continue 'actor;
+                                    }
+                                    ok = clock.wait_until_started(epoch, Duration::from_millis(800)) => ok,
+                                };
+                                if !started {
+                                    drop(stdout);
+                                    let _ = child.kill().await;
+                                    let _ = child.wait().await;
+                                    drop(guard);
+                                    continue 'actor;
+                                }
+                            }
+                        }
+
+                        let current_frame_idx = frame_index;
+                        let offset_us =
+                            ((current_frame_idx as f64 * 1_000_000.0) / fps).round() as i64;
+                        let frame_pts = TimestampUs(start_pts.0.saturating_add(offset_us));
+                        frame_index += 1;
+
+                        // Always present Frame 0 immediately; pace subsequent frames against MasterClock
+                        // scaled by the active playback rate so 0.5x / 1.5x / 2x stay tightly synced.
+                        if current_frame_idx > 0 {
+                            loop {
+                                let clock_pts = clock.current_pts();
+                                let rate = clock.rate().max(0.25);
+                                let ahead_us = frame_pts.0.saturating_sub(clock_pts.0);
+                                if ahead_us <= 2_000 {
+                                    break;
+                                }
+                                let wall_wait_us = ((ahead_us as f64) / rate).round() as u64;
+                                let wait_dur =
+                                    Duration::from_micros(wall_wait_us.clamp(500, 100_000));
+                                tokio::select! {
+                                    biased;
+                                    changed = cmd_rx.changed() => {
+                                        drop(stdout);
+                                        let _ = child.kill().await;
+                                        let _ = child.wait().await;
+                                        drop(guard);
+                                        if changed.is_err() {
+                                            return;
+                                        }
+                                        continue 'actor;
+                                    }
+                                    _ = tokio::time::sleep(wait_dur) => {}
+                                }
+                            }
+
+                            let clock_pts = clock.current_pts();
+                            let rate = clock.rate().max(1.0);
+                            let drop_threshold =
+                                -((frame_step_us as f64 * 3.0 * rate).round() as i64);
+                            if frame_pts.0.saturating_sub(clock_pts.0) < drop_threshold {
+                                // Drop genuinely late frame to catch up smoothly with audio clock.
+                                continue;
+                            }
+                        }
+
+                        let gen_id = GLOBAL_FRAME_GEN.fetch_add(1, Ordering::Relaxed);
+                        let arc_frame = Arc::new(build_yuv_frame(
+                            gen_id,
+                            width,
+                            height,
+                            frame_pts,
+                            color_space,
+                            &buf,
+                            y_len,
+                            uv_len,
+                        ));
+                        // Throttle playback cache writes (every 2nd frame + Frame 0) to reduce cache churn
+                        // while keeping pausing & backward stepping snappy.
+                        if current_frame_idx % 2 == 0 {
+                            frame_cache
+                                .insert(quantize_frame_idx(frame_pts, fps), arc_frame.clone());
+                        }
+                        let _ = frame_tx.send(Some(arc_frame));
+                    }
+
+                    // Release WorkerGuard strictly BEFORE sleeping at post-EOF `cmd_rx.changed()`
+                    // so `stats().active_workers` drops cleanly to 0 at EOF.
+                    drop(guard);
+                    if !retry_on_cpu {
+                        break;
+                    }
+                }
+
+                if !signaled_ready {
+                    clock.mark_video_ready(epoch);
                 }
 
                 // Wait for next command after EOF unless another command interrupted playback.
@@ -802,18 +895,18 @@ fn build_yuv_frame(
     y_len: usize,
     uv_len: usize,
 ) -> Yuv420Frame {
-    let y: Arc<[u8]> = Arc::from(&buf[..y_len]);
-    let u: Arc<[u8]> = Arc::from(&buf[y_len..y_len + uv_len]);
-    let v: Arc<[u8]> = Arc::from(&buf[y_len + uv_len..y_len + uv_len * 2]);
+    let total = y_len + uv_len * 2;
+    let data: Arc<[u8]> = Arc::from(&buf[..total]);
     Yuv420Frame {
-        generation,
         width,
         height,
         pts,
+        data,
+        y_len,
+        u_len: uv_len,
         color_space,
-        y,
-        u,
-        v,
+        is_full_range: false,
+        generation,
     }
 }
 

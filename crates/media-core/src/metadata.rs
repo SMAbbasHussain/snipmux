@@ -1,5 +1,6 @@
 use crate::{Chapter, EffectiveSegment, TimeRange, TimestampUs, TrackKind};
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 /// Lossless header-only display-matrix rotation (zero video re-encoding).
@@ -210,7 +211,9 @@ pub fn next_common_language(current: &str) -> String {
     COMMON_LANGUAGES[idx].to_string()
 }
 
-/// Picks a clean container/file extension for lossless single-stream demuxing (`-c copy`).
+/// Picks a clean container/file extension for single-stream demuxing.
+/// Note: MP4 `mov_text`/`tx3g` subtitles map to `"srt"` and require `-c:s srt` transcoding
+/// (see [`demux_requires_subtitle_transcode`]) because FFmpeg's `srt` muxer rejects `-c copy`.
 pub fn demux_extension_for_track(kind: TrackKind, codec_name: &str) -> &'static str {
     let c = codec_name.trim().to_ascii_lowercase();
     match kind {
@@ -241,6 +244,16 @@ pub fn demux_extension_for_track(kind: TrackKind, codec_name: &str) -> &'static 
     }
 }
 
+/// Returns `true` when demuxing this track to [`demux_extension_for_track`] requires transcoding
+/// to SubRip (`-c:s srt`) instead of `-c copy`.
+pub fn demux_requires_subtitle_transcode(kind: TrackKind, codec_name: &str) -> bool {
+    kind == TrackKind::Subtitle
+        && matches!(
+            codec_name.trim().to_ascii_lowercase().as_str(),
+            "mov_text" | "tx3g" | "text"
+        )
+}
+
 /// Escapes special characters required by FFmpeg's `FFMETADATA1` format (`\`, `=`, `;`, `#`, newline).
 pub fn escape_ffmetadata_value(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 8);
@@ -263,24 +276,28 @@ pub fn escape_ffmetadata_value(input: &str) -> String {
 
 /// Serializes global tags and chapter markers into FFmpeg `FFMETADATA1` format.
 pub fn serialize_ffmetadata(metadata: &ContainerMetadata, chapters: &[Chapter]) -> String {
-    let mut out = String::from(";FFMETADATA1\n");
+    let mut out = String::with_capacity(64 + chapters.len() * 64);
+    out.push_str(";FFMETADATA1\n");
     if !metadata.title.trim().is_empty() {
-        out.push_str(&format!(
-            "title={}\n",
+        let _ = writeln!(
+            out,
+            "title={}",
             escape_ffmetadata_value(metadata.title.trim())
-        ));
+        );
     }
     if !metadata.artist.trim().is_empty() {
-        out.push_str(&format!(
-            "artist={}\n",
+        let _ = writeln!(
+            out,
+            "artist={}",
             escape_ffmetadata_value(metadata.artist.trim())
-        ));
+        );
     }
     if !metadata.comment.trim().is_empty() {
-        out.push_str(&format!(
-            "comment={}\n",
+        let _ = writeln!(
+            out,
+            "comment={}",
             escape_ffmetadata_value(metadata.comment.trim())
-        ));
+        );
     }
 
     for ch in chapters {
@@ -292,11 +309,11 @@ pub fn serialize_ffmetadata(metadata: &ContainerMetadata, chapters: &[Chapter]) 
         if end_ms <= start_ms {
             continue;
         }
-        out.push_str("\n[CHAPTER]\n");
-        out.push_str("TIMEBASE=1/1000\n");
-        out.push_str(&format!("START={start_ms}\n"));
-        out.push_str(&format!("END={end_ms}\n"));
-        out.push_str(&format!("title={}\n", escape_ffmetadata_value(&ch.title)));
+        let _ = writeln!(
+            out,
+            "\n[CHAPTER]\nTIMEBASE=1/1000\nSTART={start_ms}\nEND={end_ms}\ntitle={}",
+            escape_ffmetadata_value(&ch.title)
+        );
     }
     out
 }
@@ -327,7 +344,7 @@ pub fn add_chapter_marker(
     } else {
         label
     };
-    if let Some(existing) = starts.iter_mut().find(|(s, _)| (s.0 - pt.0).abs() < 10_000) {
+    if let Some(existing) = starts.iter_mut().find(|(s, _)| s.0.abs_diff(pt.0) < 10_000) {
         existing.1 = label;
     } else {
         starts.push((pt, label));
@@ -335,12 +352,13 @@ pub fn add_chapter_marker(
     starts.sort_by_key(|(s, _)| *s);
 
     let mut rebuilt = Vec::with_capacity(starts.len());
-    for i in 0..starts.len() {
+    let len = starts.len();
+    for i in 0..len {
         let start = starts[i].0;
         let end = starts.get(i + 1).map(|(s, _)| *s).unwrap_or(duration);
         if end > start {
             rebuilt.push(Chapter {
-                title: starts[i].1.clone(),
+                title: std::mem::take(&mut starts[i].1),
                 start,
                 end,
             });
@@ -374,6 +392,18 @@ pub fn remap_chapters_for_merged_ranges(
     chapters: &[Chapter],
     cut_ranges: &[TimeRange],
 ) -> Vec<Chapter> {
+    if chapters.is_empty() || cut_ranges.is_empty() {
+        return Vec::new();
+    }
+    // Iterate in chronological start order even if caller passed unsorted chapters.
+    let mut order: Vec<usize> = (0..chapters.len()).collect();
+    let is_sorted = chapters
+        .windows(2)
+        .all(|w| (w[0].start, w[0].end) <= (w[1].start, w[1].end));
+    if !is_sorted {
+        order.sort_by_key(|&i| (chapters[i].start, chapters[i].end));
+    }
+
     let mut out = Vec::new();
     let mut dest_offset = 0i64;
     for range in cut_ranges {
@@ -381,16 +411,24 @@ pub fn remap_chapters_for_merged_ranges(
         if r_len <= 0 {
             continue;
         }
-        for ch in chapters {
+        for &idx in &order {
+            let ch = &chapters[idx];
+            if ch.end <= ch.start {
+                continue;
+            }
             let overlap_start = ch.start.max(range.start);
             let overlap_end = ch.end.min(range.end);
             if overlap_end > overlap_start {
-                let new_start = TimestampUs(dest_offset + (overlap_start.0 - range.start.0));
-                let new_end = TimestampUs(dest_offset + (overlap_end.0 - range.start.0));
+                let new_start = TimestampUs(
+                    dest_offset.saturating_add(overlap_start.0.saturating_sub(range.start.0)),
+                );
+                let new_end = TimestampUs(
+                    dest_offset.saturating_add(overlap_end.0.saturating_sub(range.start.0)),
+                );
                 if let Some(last) = out.last_mut() {
                     let last: &mut Chapter = last;
-                    if last.title == ch.title && (last.end.0 - new_start.0).abs() <= 2_000 {
-                        last.end = new_end;
+                    if last.title == ch.title && last.end.0.abs_diff(new_start.0) <= 2_000 {
+                        last.end = last.end.max(new_end);
                         continue;
                     }
                 }
@@ -472,6 +510,39 @@ mod tests {
             demux_extension_for_track(TrackKind::Subtitle, "mov_text"),
             "srt"
         );
+        assert!(demux_requires_subtitle_transcode(
+            TrackKind::Subtitle,
+            "mov_text"
+        ));
+        assert!(!demux_requires_subtitle_transcode(
+            TrackKind::Subtitle,
+            "ass"
+        ));
         assert_eq!(demux_extension_for_track(TrackKind::Subtitle, "ass"), "ass");
+    }
+
+    #[test]
+    fn test_remap_chapters_handles_unsorted_and_never_shrinks() {
+        let chapters = vec![
+            Chapter {
+                title: "Second".into(),
+                start: TimestampUs::from_millis(5_000),
+                end: TimestampUs::from_millis(10_000),
+            },
+            Chapter {
+                title: "First".into(),
+                start: TimestampUs::ZERO,
+                end: TimestampUs::from_millis(5_000),
+            },
+        ];
+        let remapped = remap_chapters_for_merged_ranges(
+            &chapters,
+            &[TimeRange::new(TimestampUs::ZERO, TimestampUs::from_millis(10_000)).unwrap()],
+        );
+        assert_eq!(remapped.len(), 2);
+        assert_eq!(remapped[0].title, "First");
+        assert_eq!(remapped[0].start, TimestampUs::ZERO);
+        assert_eq!(remapped[1].title, "Second");
+        assert_eq!(remapped[1].start, TimestampUs::from_millis(5_000));
     }
 }

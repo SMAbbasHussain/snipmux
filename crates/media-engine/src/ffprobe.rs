@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Instant;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 #[derive(Debug, Deserialize)]
 struct FfprobeOutput {
@@ -62,9 +63,9 @@ struct FfprobeChapter {
     tags: HashMap<String, String>,
 }
 
-/// Full metadata + packet-level keyframe probe via `ffprobe` (used for containers without a
-/// pure-Rust fast index, such as MPEG-TS, AVI, fragmented MP4, or MKV without `Cues`).
-pub async fn probe_with_ffprobe(
+/// Fast header-only metadata + stream + chapter probe via `ffprobe` (skips full-file packet scan).
+/// Use this when callers only need track codecs/dimensions/counts and do not require a keyframe index.
+pub async fn probe_streams_only_ffprobe(
     tools: &ToolPaths,
     path: &Path,
 ) -> Result<MediaInfo, MediaEngineError> {
@@ -160,16 +161,7 @@ pub async fn probe_with_ffprobe(
             } else {
                 (None, None)
             };
-            let color_space = s.color_space.as_deref().map(|cs| {
-                let lc = cs.to_ascii_lowercase();
-                if lc.contains("601") || lc.contains("470") || lc.contains("170m") {
-                    ColorSpace::Bt601
-                } else if lc.contains("2020") {
-                    ColorSpace::Bt2020
-                } else {
-                    ColorSpace::Bt709
-                }
-            });
+            let color_space = s.color_space.as_deref().and_then(parse_color_space);
             let language = s
                 .tags
                 .get("language")
@@ -225,22 +217,6 @@ pub async fn probe_with_ffprobe(
         })
         .collect();
 
-    let primary_video_idx = tracks
-        .iter()
-        .find(|t| t.kind == TrackKind::Video)
-        .map(|t| t.index);
-    let keyframes = if let Some(vid_idx) = primary_video_idx {
-        probe_keyframes_packets(tools, path, vid_idx, start_time).await?
-    } else {
-        KeyframeIndex::default()
-    };
-
-    if duration <= TimestampUs::ZERO
-        && let Some(&last_kf) = keyframes.as_slice().last()
-    {
-        duration = last_kf;
-    }
-
     Ok(MediaInfo {
         path: path.to_path_buf(),
         format_name,
@@ -248,11 +224,59 @@ pub async fn probe_with_ffprobe(
         duration,
         start_time,
         tracks,
-        keyframes,
+        keyframes: KeyframeIndex::default(),
         chapters,
         probe_source: ProbeSource::Ffprobe,
         probe_elapsed_us: started.elapsed().as_micros() as u64,
     })
+}
+
+/// Full metadata + packet-level keyframe probe via `ffprobe` (used for containers without a
+/// pure-Rust fast index, such as MPEG-TS, AVI, fragmented MP4, or MKV without `Cues`).
+pub async fn probe_with_ffprobe(
+    tools: &ToolPaths,
+    path: &Path,
+) -> Result<MediaInfo, MediaEngineError> {
+    let started = Instant::now();
+    let mut info = probe_streams_only_ffprobe(tools, path).await?;
+
+    let primary_video_idx = info
+        .tracks
+        .iter()
+        .find(|t| t.kind == TrackKind::Video)
+        .map(|t| t.index);
+    if let Some(vid_idx) = primary_video_idx {
+        info.keyframes = probe_keyframes_packets(tools, path, vid_idx, info.start_time).await?;
+    }
+
+    if info.duration <= TimestampUs::ZERO
+        && let Some(&last_kf) = info.keyframes.as_slice().last()
+    {
+        info.duration = last_kf;
+    }
+
+    info.probe_elapsed_us = started.elapsed().as_micros() as u64;
+    Ok(info)
+}
+
+fn parse_color_space(cs: &str) -> Option<ColorSpace> {
+    let lc = cs.trim().to_ascii_lowercase();
+    if lc.is_empty()
+        || matches!(
+            lc.as_str(),
+            "unknown" | "reserved" | "unspecified" | "undef"
+        )
+    {
+        None
+    } else if lc.contains("601") || lc.contains("470") || lc.contains("170m") {
+        Some(ColorSpace::Bt601)
+    } else if lc.contains("2020") {
+        Some(ColorSpace::Bt2020)
+    } else if lc.contains("709") {
+        Some(ColorSpace::Bt709)
+    } else {
+        None
+    }
 }
 
 async fn probe_keyframes_packets(
@@ -262,7 +286,7 @@ async fn probe_keyframes_packets(
     start_time: TimestampUs,
 ) -> Result<KeyframeIndex, MediaEngineError> {
     let stream_sel = video_stream_idx.to_string();
-    let out = configure_command(&tools.ffprobe)
+    let mut child = configure_command(&tools.ffprobe)
         .args([
             "-v",
             "error",
@@ -276,16 +300,25 @@ async fn probe_keyframes_packets(
         .arg(path)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
-        .await?;
+        .spawn()?;
 
-    if !out.status.success() {
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
         return Ok(KeyframeIndex::default());
-    }
+    };
+    let stderr_handle = child.stderr.take().map(|mut err_pipe| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = err_pipe.read_to_end(&mut buf).await;
+            String::from_utf8_lossy(&buf).trim().to_string()
+        })
+    });
 
-    let text = String::from_utf8_lossy(&out.stdout);
+    // Stream packet lines incrementally to avoid buffering multi-MB packet CSVs in RAM.
+    let mut lines = BufReader::new(stdout).lines();
     let mut kfs = Vec::new();
-    for line in text.lines() {
+    while let Ok(Some(line)) = lines.next_line().await {
         let mut parts = line.split(',');
         let pts_str = parts.next().unwrap_or("");
         let dts_str = parts.next().unwrap_or("");
@@ -298,6 +331,23 @@ async fn probe_keyframes_packets(
             kfs.push(ts.normalize_against(start_time));
         }
     }
+    drop(lines);
+
+    let status = child.wait().await?;
+    let stderr = match stderr_handle {
+        Some(h) => h.await.unwrap_or_default(),
+        None => String::new(),
+    };
+    if !status.success() {
+        tracing::warn!(
+            path = %path.display(),
+            stream = video_stream_idx,
+            stderr = %stderr,
+            "ffprobe packet keyframe scan exited with non-zero status"
+        );
+        return Ok(KeyframeIndex::default());
+    }
+
     Ok(KeyframeIndex::from_unsorted(kfs))
 }
 

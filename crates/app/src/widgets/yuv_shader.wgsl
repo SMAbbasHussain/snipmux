@@ -5,7 +5,7 @@ struct Uniforms {
     color_matrix: u32, // 0 = BT.709, 1 = BT.601, 2 = BT.2020
     has_frame: u32,
     target_is_srgb: u32,
-    _pad1: u32,
+    is_full_range: u32,
 }
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
@@ -74,14 +74,29 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     // Explicit LOD 0.0 sampling satisfies WGSL uniform control flow rules inside non-uniform branch.
-    let y_raw = textureSampleLevel(y_tex, frame_sampler, local_uv, 0.0).r;
-    let u_raw = textureSampleLevel(u_tex, frame_sampler, local_uv, 0.0).r;
-    let v_raw = textureSampleLevel(v_tex, frame_sampler, local_uv, 0.0).r;
+    // MPEG-2 / H.264 / H.265 4:2:0 default chroma siting is horizontally left-sited (co-sited with
+    // even luma columns) and vertically centered: shift chroma UV by +0.5 luma texels horizontally.
+    let y_dims = vec2<f32>(textureDimensions(y_tex, 0));
+    let uv_chroma = vec2<f32>(local_uv.x + 0.5 / max(y_dims.x, 1.0), local_uv.y);
 
-    // Studio-swing (TV range) YUV420p -> display sRGB
-    let y = (y_raw - 16.0 / 255.0) * (255.0 / 219.0);
-    let u = (u_raw - 128.0 / 255.0) * (255.0 / 224.0);
-    let v = (v_raw - 128.0 / 255.0) * (255.0 / 224.0);
+    let y_raw = textureSampleLevel(y_tex, frame_sampler, local_uv, 0.0).r;
+    let u_raw = textureSampleLevel(u_tex, frame_sampler, uv_chroma, 0.0).r;
+    let v_raw = textureSampleLevel(v_tex, frame_sampler, uv_chroma, 0.0).r;
+
+    var y: f32;
+    var u: f32;
+    var v: f32;
+    if uniforms.is_full_range != 0u {
+        // Full-swing (PC / yuvj420p) range: Y in [0, 255], Cb/Cr centered at 128
+        y = y_raw;
+        u = u_raw - 128.0 / 255.0;
+        v = v_raw - 128.0 / 255.0;
+    } else {
+        // Studio-swing (TV / limited range): Y in [16, 235], Cb/Cr in [16, 240]
+        y = (y_raw - 16.0 / 255.0) * (255.0 / 219.0);
+        u = (u_raw - 128.0 / 255.0) * (255.0 / 224.0);
+        v = (v_raw - 128.0 / 255.0) * (255.0 / 224.0);
+    }
 
     var rgb: vec3<f32>;
     if uniforms.color_matrix == 1u {

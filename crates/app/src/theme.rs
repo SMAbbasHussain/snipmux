@@ -738,7 +738,7 @@ pub fn studio_slider(_theme: &Theme, status: slider::Status) -> slider::Style {
 /// Quiet thin scrollbar that stays unobtrusive until hovered.
 pub fn studio_scrollable(theme: &Theme, status: scrollable::Status) -> scrollable::Style {
     let mut base = scrollable::default(theme, status);
-    let scroller_color = match status {
+    let v_color = match status {
         scrollable::Status::Hovered {
             is_vertical_scrollbar_hovered: true,
             ..
@@ -749,10 +749,28 @@ pub fn studio_scrollable(theme: &Theme, status: scrollable::Status) -> scrollabl
         } => BORDER_FOCUS,
         _ => BORDER_SUBTLE,
     };
+    let h_color = match status {
+        scrollable::Status::Hovered {
+            is_horizontal_scrollbar_hovered: true,
+            ..
+        }
+        | scrollable::Status::Dragged {
+            is_horizontal_scrollbar_dragged: true,
+            ..
+        } => BORDER_FOCUS,
+        _ => BORDER_SUBTLE,
+    };
     base.vertical_rail.background = None;
     base.vertical_rail.border = Border::default();
-    base.vertical_rail.scroller.background = Background::Color(scroller_color);
+    base.vertical_rail.scroller.background = Background::Color(v_color);
     base.vertical_rail.scroller.border = Border {
+        radius: 3.0.into(),
+        ..Default::default()
+    };
+    base.horizontal_rail.background = None;
+    base.horizontal_rail.border = Border::default();
+    base.horizontal_rail.scroller.background = Background::Color(h_color);
+    base.horizontal_rail.scroller.border = Border {
         radius: 3.0.into(),
         ..Default::default()
     };

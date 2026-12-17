@@ -71,18 +71,20 @@ async fn test_scrub_coalescing_no_process_storm_and_yuv420_planes() {
         stats.peak_active_workers
     );
 
-    // Verify exact even-aligned YUV420p plane sizes.
+    // Verify exact even-aligned YUV420p plane sizes and limited-range preview normalization.
     assert_eq!(frame.width % 2, 0);
     assert_eq!(frame.height % 2, 0);
-    assert_eq!(frame.y.len(), (frame.width * frame.height) as usize);
+    assert!(!frame.is_full_range);
+    assert_eq!(frame.y_plane().len(), (frame.width * frame.height) as usize);
     assert_eq!(
-        frame.u.len(),
+        frame.u_plane().len(),
         ((frame.width / 2) * (frame.height / 2)) as usize
     );
     assert_eq!(
-        frame.v.len(),
+        frame.v_plane().len(),
         ((frame.width / 2) * (frame.height / 2)) as usize
     );
+    assert_eq!(frame.data.len(), frame.y_len + frame.u_len * 2);
 
     drop(decoder);
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -564,5 +566,85 @@ async fn test_warm_pipe_forward_step_and_lru_cache_backward_hit() {
     );
 
     drop(decoder);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_fast_keyframe_seek_thumbnails_for_longer_video_and_audio_only_scrub_settles() {
+    let tools = ToolPaths::discover(None).expect("ffmpeg/ffprobe must be available");
+    let dir = std::env::temp_dir().join("snipmux_test_fast_thumbs");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 16s clip triggers the fast keyframe-seeking thumbnail path (>12s threshold).
+    let clip = dir.join("thumbs_16s.mp4");
+    let status = Command::new(&tools.ffmpeg)
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=duration=16:size=320x180:rate=15",
+            "-c:v",
+            "libx264",
+            "-g",
+            "30",
+            "-pix_fmt",
+            "yuv420p",
+            clip.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let info = probe_media(&tools, &clip).await.unwrap();
+    let vid = info.primary_video_track().unwrap();
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let mut rx = media_engine::spawn_thumbnail_extraction(
+        tools.clone(),
+        clip,
+        vid.index,
+        vid.width.unwrap_or(320),
+        vid.height.unwrap_or(180),
+        info.duration,
+        cancel_rx,
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let strip = loop {
+        let cur = rx.borrow().clone();
+        if cur.is_finished() {
+            break cur;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "fast-seek thumbnail extraction timed out"
+        );
+        let _ = tokio::time::timeout(Duration::from_millis(200), rx.changed()).await;
+    };
+
+    assert!(
+        strip.len() >= 8,
+        "expected >=8 fast-seek thumbnails for 16s clip, got {}",
+        strip.len()
+    );
+    // Verify strictly sorted timestamps covering past 12s.
+    for w in strip.frames().windows(2) {
+        assert!(w[1].pts >= w[0].pts, "thumbnails must remain sorted by pts");
+    }
+    assert!(strip.frames().last().unwrap().pts.as_secs_f64() > 12.0);
+
+    // Verify audio-only MediaInfo never leaves `VideoDecoderHandle::has_pending_scrub()` stuck true.
+    let mut audio_only_info = info;
+    audio_only_info.tracks.clear();
+    let audio_dec = VideoDecoderHandle::spawn(tools, &audio_only_info, MasterClock::new());
+    audio_dec.request_scrub_frame(TimestampUs::from_millis(1_000));
+    assert!(
+        !audio_dec.has_pending_scrub(),
+        "audio-only decoder handle must settle scrub requests immediately"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }

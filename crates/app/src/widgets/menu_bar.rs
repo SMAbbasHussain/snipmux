@@ -155,6 +155,8 @@ pub struct MenuContext<'a> {
     pub sidebar_tab: SidebarTab,
     pub show_thumbnails: bool,
     pub show_vertical_guide: bool,
+    pub detect_busy: bool,
+    pub demux_busy: bool,
     pub recent_files: &'a [PathBuf],
     pub open_menu: Option<TopMenu>,
 }
@@ -356,7 +358,7 @@ pub fn view_dropdown_overlay<'a, Message: Clone + 'a>(
                 menu_item(
                     "Demux All Tracks Losslessly…",
                     None,
-                    ctx.has_session,
+                    ctx.has_session && !ctx.demux_busy,
                     false,
                     on_command(MenuCommand::DemuxAllTracks),
                 ),
@@ -447,14 +449,14 @@ pub fn view_dropdown_overlay<'a, Message: Clone + 'a>(
                 menu_item(
                     "Auto-Split Scene Changes",
                     None,
-                    ctx.has_session && ctx.has_video,
+                    ctx.has_session && ctx.has_video && !ctx.detect_busy,
                     false,
                     on_command(MenuCommand::DetectScenes),
                 ),
                 menu_item(
                     "Auto-Trim Black Frames",
                     None,
-                    ctx.has_session && ctx.has_video,
+                    ctx.has_session && ctx.has_video && !ctx.detect_busy,
                     false,
                     on_command(MenuCommand::TrimBlackFrames),
                 ),
@@ -851,9 +853,14 @@ pub fn view_dropdown_overlay<'a, Message: Clone + 'a>(
 
     let dropdown_card = opaque(
         container(
-            scrollable(column(list).spacing(2))
-                .height(Length::Shrink)
-                .style(theme::studio_scrollable),
+            scrollable(container(column(list).spacing(2)).padding(Padding {
+                top: 0.0,
+                right: 10.0,
+                bottom: 0.0,
+                left: 0.0,
+            }))
+            .height(Length::Shrink)
+            .style(theme::studio_scrollable),
         )
         .padding(5)
         .width(Length::Fixed(width))
@@ -1008,7 +1015,7 @@ pub fn view_shortcuts_modal<'a, Message: Clone + 'a>(on_close: Message) -> Eleme
 
     let body = row![
         left_col,
-        container(rule::vertical(1).style(theme::hairline_rule)).height(Length::Fixed(310.0)),
+        container(rule::vertical(1).style(theme::hairline_rule)).height(Length::Fixed(415.0)),
         right_col,
     ]
     .spacing(18);

@@ -232,10 +232,15 @@ pub fn view<'a, Message: Clone + 'a>(
 
         let idx = t.index;
         let mut inner_row = row![
-            checkbox(is_selected)
-                .on_toggle(move |_| on_action(StreamAction::ToggleExport(idx)))
-                .size(14)
-                .style(theme::studio_checkbox),
+            hint::tip_left(
+                checkbox(is_selected)
+                    .on_toggle(move |_| on_action(StreamAction::ToggleExport(idx)))
+                    .size(14)
+                    .style(theme::studio_checkbox),
+                "Toggle Stream Mapping",
+                "Checked tracks are stream-copied losslessly into the exported file; unchecked tracks are stripped.",
+                None,
+            ),
             badge,
             info_col,
         ]
@@ -278,7 +283,8 @@ pub fn view<'a, Message: Clone + 'a>(
 
         let mut card_col = column![inner_row].spacing(5);
 
-        if let Some((edit_idx, draft)) = renaming_stream
+        if is_selected
+            && let Some((edit_idx, draft)) = renaming_stream
             && edit_idx == idx
         {
             let edit_row = row![
@@ -346,9 +352,7 @@ pub fn view<'a, Message: Clone + 'a>(
             } else {
                 format!("{delay_ms:+}ms")
             };
-            let lang_label = ovr
-                .map(|o| o.language.trim())
-                .filter(|s| !s.is_empty())
+            let lang_label = effective_lang
                 .map(|s| s.to_ascii_uppercase())
                 .unwrap_or_else(|| "Lang".to_string());
             let has_lang_ovr = ovr.is_some_and(|o| !o.language.trim().is_empty());
@@ -426,15 +430,10 @@ pub fn view<'a, Message: Clone + 'a>(
             card_col = card_col.push(flags_row);
         }
 
-        let row_widget = hint::tip_left(
-            container(card_col)
-                .padding([8, 10])
-                .width(Length::Fill)
-                .style(theme::flat_row_card(is_monitored_audio, is_selected)),
-            "Toggle Stream Mapping",
-            "Checked tracks are stream-copied losslessly into the exported file; unchecked tracks are stripped.",
-            None,
-        );
+        let row_widget = container(card_col)
+            .padding([8, 10])
+            .width(Length::Fill)
+            .style(theme::flat_row_card(is_monitored_audio, is_selected));
 
         list = list.push(row_widget);
     }

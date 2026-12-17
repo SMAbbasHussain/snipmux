@@ -1,17 +1,39 @@
 use crate::MediaEngineError;
+use crate::subtitles::replace_file;
 use crate::transcribe::{
     WhisperModelPreset, default_models_dir, default_whisper_bin_dir, discover_whisper_cli,
 };
+use flate2::Crc;
 use flate2::read::DeflateDecoder;
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, watch};
 
 static DOWNLOAD_SEQ: AtomicU64 = AtomicU64::new(1);
+static SHARED_HTTP_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+
+/// Hard caps on ZIP extraction to prevent zip-bomb OOM crashes.
+const MAX_ZIP_ENTRY_BYTES: usize = 128 * 1024 * 1024;
+const MAX_ZIP_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+
+fn shared_http_client() -> Result<&'static reqwest::Client, MediaEngineError> {
+    match SHARED_HTTP_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(20))
+            .read_timeout(Duration::from_secs(60))
+            .user_agent(concat!("SnipMux/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| format!("HTTP client setup failed: {e}"))
+    }) {
+        Ok(client) => Ok(client),
+        Err(msg) => Err(MediaEngineError::Internal(msg.clone())),
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ModelDownloadProgress {
@@ -56,6 +78,29 @@ fn format_hex_lower(bytes: &[u8]) -> String {
     out
 }
 
+fn validate_safe_filename(filename: &str) -> Result<&str, MediaEngineError> {
+    let trimmed = filename.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains(':')
+        || trimmed.contains('\0')
+    {
+        return Err(MediaEngineError::InvalidExport(format!(
+            "unsafe download filename `{filename}`"
+        )));
+    }
+    Ok(trimmed)
+}
+
+fn is_allowed_whisper_release_url(url: &str) -> bool {
+    url.starts_with("https://github.com/ggml-org/whisper.cpp/")
+        || url.starts_with("https://objects.githubusercontent.com/")
+        || url.starts_with("https://release-assets.githubusercontent.com/")
+}
+
 /// Downloads a Whisper GGML model preset into `default_models_dir()` with streaming progress,
 /// instant cancellation, atomic `.part` swap, and full SHA-256 verification.
 pub async fn download_whisper_preset(
@@ -90,6 +135,7 @@ pub async fn download_whisper_model(
     if *cancel_rx.borrow() {
         return Err(MediaEngineError::Cancelled);
     }
+    let filename = validate_safe_filename(filename)?;
 
     tokio::fs::create_dir_all(dest_dir).await?;
     let final_path = dest_dir.join(filename);
@@ -104,22 +150,24 @@ pub async fn download_whisper_model(
         status: format!("Connecting to download {filename}…"),
     });
 
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(20))
-        .user_agent(concat!("SnipMux/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| MediaEngineError::Internal(format!("HTTP client setup failed: {e}")))?;
+    let client = shared_http_client()?;
+    let mut cancel_open = true;
 
-    let mut response = tokio::select! {
-        biased;
-        changed = cancel_rx.changed() => {
-            if changed.is_err() || *cancel_rx.borrow() {
-                return Err(MediaEngineError::Cancelled);
+    let send_fut = client.get(url).send();
+    tokio::pin!(send_fut);
+    let mut response = loop {
+        tokio::select! {
+            biased;
+            changed = cancel_rx.changed(), if cancel_open => {
+                match changed {
+                    Ok(()) if *cancel_rx.borrow() => return Err(MediaEngineError::Cancelled),
+                    Ok(()) => {}
+                    Err(_) => cancel_open = false,
+                }
             }
-            return Err(MediaEngineError::Cancelled);
-        }
-        res = client.get(url).send() => {
-            res.map_err(|e| MediaEngineError::Internal(format!("Download request failed: {e}")))?
+            res = &mut send_fut => {
+                break res.map_err(|e| MediaEngineError::Internal(format!("Download request failed: {e}")))?;
+            }
         }
     };
 
@@ -142,11 +190,15 @@ pub async fn download_whisper_model(
         }
         let next_chunk = tokio::select! {
             biased;
-            changed = cancel_rx.changed() => {
-                if changed.is_err() || *cancel_rx.borrow() {
-                    return Err(MediaEngineError::Cancelled);
+            changed = cancel_rx.changed(), if cancel_open => {
+                match changed {
+                    Ok(()) if *cancel_rx.borrow() => return Err(MediaEngineError::Cancelled),
+                    Ok(()) => continue,
+                    Err(_) => {
+                        cancel_open = false;
+                        continue;
+                    }
                 }
-                continue;
             }
             chunk = response.chunk() => {
                 chunk.map_err(|e| MediaEngineError::Internal(format!("Download stream interrupted: {e}")))?
@@ -205,10 +257,7 @@ pub async fn download_whisper_model(
         )));
     }
 
-    if final_path.exists() {
-        let _ = tokio::fs::remove_file(&final_path).await;
-    }
-    tokio::fs::rename(&part_path, &final_path).await?;
+    replace_file(&part_path, &final_path).await?;
     part_guard.disarm();
 
     let _ = progress_tx.send(ModelDownloadProgress {
@@ -227,7 +276,8 @@ const WHISPER_WIN_X64_FALLBACK: &str =
     "https://github.com/ggml-org/whisper.cpp/releases/download/v1.7.6/whisper-bin-x64.zip";
 
 /// Extracts regular files from a standard ZIP archive (STORE or DEFLATE) safely into `dest_dir`,
-/// placing the executable and its sibling shared libraries in the same directory with zip-slip protection.
+/// placing the executable and its sibling shared libraries in the same directory with zip-slip,
+/// zip-bomb, overflow, and CRC-32 integrity protection.
 fn extract_zip_flat_to_dir(
     zip_bytes: &[u8],
     dest_dir: &Path,
@@ -244,14 +294,20 @@ fn extract_zip_flat_to_dir(
         })?;
 
     let read_u16 = |off: usize| -> Result<u16, MediaEngineError> {
+        let end = off
+            .checked_add(2)
+            .ok_or_else(|| MediaEngineError::Parse("ZIP header offset overflow".into()))?;
         let slice = zip_bytes
-            .get(off..off + 2)
+            .get(off..end)
             .ok_or_else(|| MediaEngineError::Parse("truncated ZIP header".into()))?;
         Ok(u16::from_le_bytes([slice[0], slice[1]]))
     };
     let read_u32 = |off: usize| -> Result<u32, MediaEngineError> {
+        let end = off
+            .checked_add(4)
+            .ok_or_else(|| MediaEngineError::Parse("ZIP header offset overflow".into()))?;
         let slice = zip_bytes
-            .get(off..off + 4)
+            .get(off..end)
             .ok_or_else(|| MediaEngineError::Parse("truncated ZIP header".into()))?;
         Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
     };
@@ -262,25 +318,43 @@ fn extract_zip_flat_to_dir(
     std::fs::create_dir_all(dest_dir)?;
     let mut extracted = Vec::new();
     let mut cursor = cd_offset;
+    let mut total_extracted_bytes: usize = 0;
 
     for _ in 0..entry_count {
-        if zip_bytes.get(cursor..cursor + 4) != Some(b"PK\x01\x02".as_slice()) {
+        let sig_end = cursor
+            .checked_add(4)
+            .ok_or_else(|| MediaEngineError::Parse("ZIP central directory overflow".into()))?;
+        if zip_bytes.get(cursor..sig_end) != Some(b"PK\x01\x02".as_slice()) {
             return Err(MediaEngineError::Parse(
                 "invalid ZIP central directory entry".into(),
             ));
         }
         let method = read_u16(cursor + 10)?;
+        let expected_crc = read_u32(cursor + 16)?;
         let comp_size = read_u32(cursor + 20)? as usize;
+        let expected_uncomp_size = read_u32(cursor + 24)? as usize;
         let name_len = read_u16(cursor + 28)? as usize;
         let extra_len = read_u16(cursor + 30)? as usize;
         let comment_len = read_u16(cursor + 32)? as usize;
         let local_offset = read_u32(cursor + 42)? as usize;
 
+        let name_start = cursor
+            .checked_add(46)
+            .ok_or_else(|| MediaEngineError::Parse("ZIP entry offset overflow".into()))?;
+        let name_end = name_start
+            .checked_add(name_len)
+            .ok_or_else(|| MediaEngineError::Parse("ZIP entry name overflow".into()))?;
         let name_bytes = zip_bytes
-            .get(cursor + 46..cursor + 46 + name_len)
+            .get(name_start..name_end)
             .ok_or_else(|| MediaEngineError::Parse("truncated ZIP entry name".into()))?;
         let raw_name = String::from_utf8_lossy(name_bytes);
-        cursor = cursor + 46 + name_len + extra_len + comment_len;
+
+        cursor = name_end
+            .checked_add(extra_len)
+            .and_then(|v| v.checked_add(comment_len))
+            .ok_or_else(|| {
+                MediaEngineError::Parse("ZIP central directory cursor overflow".into())
+            })?;
 
         if raw_name.ends_with('/') || raw_name.ends_with('\\') {
             continue;
@@ -295,14 +369,27 @@ fn extract_zip_flat_to_dir(
             continue;
         }
 
-        if zip_bytes.get(local_offset..local_offset + 4) != Some(b"PK\x03\x04".as_slice()) {
+        if expected_uncomp_size > MAX_ZIP_ENTRY_BYTES {
+            return Err(MediaEngineError::Parse(format!(
+                "ZIP entry `{leaf}` exceeds maximum allowed size ({MAX_ZIP_ENTRY_BYTES} bytes)"
+            )));
+        }
+
+        let local_sig_end = local_offset
+            .checked_add(4)
+            .ok_or_else(|| MediaEngineError::Parse("ZIP local header offset overflow".into()))?;
+        if zip_bytes.get(local_offset..local_sig_end) != Some(b"PK\x03\x04".as_slice()) {
             return Err(MediaEngineError::Parse(
                 "invalid ZIP local file header".into(),
             ));
         }
         let l_name_len = read_u16(local_offset + 26)? as usize;
         let l_extra_len = read_u16(local_offset + 28)? as usize;
-        let data_start = local_offset + 30 + l_name_len + l_extra_len;
+        let data_start = local_offset
+            .checked_add(30)
+            .and_then(|v| v.checked_add(l_name_len))
+            .and_then(|v| v.checked_add(l_extra_len))
+            .ok_or_else(|| MediaEngineError::Parse("ZIP local data offset overflow".into()))?;
         let data_end = data_start
             .checked_add(comp_size)
             .ok_or_else(|| MediaEngineError::Parse("ZIP entry size overflow".into()))?;
@@ -311,11 +398,24 @@ fn extract_zip_flat_to_dir(
             .ok_or_else(|| MediaEngineError::Parse("truncated ZIP entry payload".into()))?;
 
         let decoded: Vec<u8> = match method {
-            0 => comp_slice.to_vec(),
+            0 => {
+                if comp_slice.len() > MAX_ZIP_ENTRY_BYTES {
+                    return Err(MediaEngineError::Parse(format!(
+                        "ZIP entry `{leaf}` exceeds maximum allowed size"
+                    )));
+                }
+                comp_slice.to_vec()
+            }
             8 => {
-                let mut decoder = DeflateDecoder::new(comp_slice);
-                let mut buf = Vec::new();
-                decoder.read_to_end(&mut buf)?;
+                let decoder = DeflateDecoder::new(comp_slice);
+                let mut limited = decoder.take((MAX_ZIP_ENTRY_BYTES + 1) as u64);
+                let mut buf = Vec::with_capacity(expected_uncomp_size.min(1024 * 1024));
+                limited.read_to_end(&mut buf)?;
+                if buf.len() > MAX_ZIP_ENTRY_BYTES {
+                    return Err(MediaEngineError::Parse(format!(
+                        "ZIP entry `{leaf}` exceeded decompressed size limit (possible zip bomb)"
+                    )));
+                }
                 buf
             }
             other => {
@@ -324,6 +424,31 @@ fn extract_zip_flat_to_dir(
                 )));
             }
         };
+
+        if decoded.len() != expected_uncomp_size {
+            return Err(MediaEngineError::Parse(format!(
+                "ZIP entry `{leaf}` size mismatch (expected {expected_uncomp_size}, got {})",
+                decoded.len()
+            )));
+        }
+
+        total_extracted_bytes = total_extracted_bytes
+            .checked_add(decoded.len())
+            .ok_or_else(|| MediaEngineError::Parse("ZIP total size overflow".into()))?;
+        if total_extracted_bytes > MAX_ZIP_TOTAL_BYTES {
+            return Err(MediaEngineError::Parse(format!(
+                "ZIP archive total extracted size exceeds limit ({MAX_ZIP_TOTAL_BYTES} bytes)"
+            )));
+        }
+
+        let mut crc = Crc::new();
+        crc.update(&decoded);
+        let actual_crc = crc.sum();
+        if actual_crc != expected_crc {
+            return Err(MediaEngineError::Parse(format!(
+                "ZIP entry `{leaf}` CRC-32 mismatch (expected {expected_crc:#010x}, got {actual_crc:#010x})"
+            )));
+        }
 
         let out_path = dest_dir.join(leaf);
         std::fs::write(&out_path, &decoded)?;
@@ -407,12 +532,15 @@ pub async fn install_whisper_cli_from_zip_url(
 /// and installs `whisper-cli` automatically into `default_whisper_bin_dir()`.
 pub async fn install_whisper_cli(
     progress_tx: mpsc::UnboundedSender<ModelDownloadProgress>,
-    cancel_rx: watch::Receiver<bool>,
+    mut cancel_rx: watch::Receiver<bool>,
 ) -> Result<PathBuf, MediaEngineError> {
     if !cfg!(windows) {
         return Err(MediaEngineError::Internal(
             "Prebuilt whisper-cli auto-install is currently provided for Windows x64; on Linux/macOS install whisper.cpp via your package manager (e.g. `brew install whisper-cpp`) or set SNIPMUX_WHISPER_CLI.".into(),
         ));
+    }
+    if *cancel_rx.borrow() {
+        return Err(MediaEngineError::Cancelled);
     }
 
     let _ = progress_tx.send(ModelDownloadProgress {
@@ -422,11 +550,7 @@ pub async fn install_whisper_cli(
         status: "Checking latest whisper.cpp release…".into(),
     });
 
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .user_agent(concat!("SnipMux/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| MediaEngineError::Internal(format!("HTTP client setup failed: {e}")))?;
+    let client = shared_http_client()?;
 
     let target_asset = if cfg!(target_arch = "x86") {
         "whisper-bin-Win32.zip"
@@ -434,7 +558,24 @@ pub async fn install_whisper_cli(
         "whisper-bin-x64.zip"
     };
 
-    let resolved_url = match client.get(WHISPER_RELEASES_API).send().await {
+    let mut cancel_open = true;
+    let api_fut = client.get(WHISPER_RELEASES_API).send();
+    tokio::pin!(api_fut);
+    let api_resp = loop {
+        tokio::select! {
+            biased;
+            changed = cancel_rx.changed(), if cancel_open => {
+                match changed {
+                    Ok(()) if *cancel_rx.borrow() => return Err(MediaEngineError::Cancelled),
+                    Ok(()) => {}
+                    Err(_) => cancel_open = false,
+                }
+            }
+            res = &mut api_fut => break res,
+        }
+    };
+
+    let resolved_url = match api_resp {
         Ok(resp) if resp.status().is_success() => resp
             .text()
             .await
@@ -444,7 +585,10 @@ pub async fn install_whisper_cli(
                 v.get("assets")?.as_array()?.iter().find_map(|a| {
                     let name = a.get("name")?.as_str()?;
                     if name.eq_ignore_ascii_case(target_asset) {
-                        a.get("browser_download_url")?.as_str().map(String::from)
+                        a.get("browser_download_url")?
+                            .as_str()
+                            .filter(|u| is_allowed_whisper_release_url(u))
+                            .map(String::from)
                     } else {
                         None
                     }
@@ -567,6 +711,21 @@ mod tests {
         assert!(matches!(cancel_res, Err(MediaEngineError::Cancelled)));
         assert!(!tmp_dir.join("ggml-cancelled.bin").exists());
 
+        // 4. Path-traversal filenames are rejected immediately.
+        let (ptx4, _prx4) = mpsc::unbounded_channel();
+        let (_ctx4, crx4) = watch::channel(false);
+        let traversal = download_whisper_model(
+            "http://127.0.0.1:1/bad",
+            &tmp_dir,
+            "../escape.bin",
+            None,
+            None,
+            ptx4,
+            crx4,
+        )
+        .await;
+        assert!(matches!(traversal, Err(MediaEngineError::InvalidExport(_))));
+
         // Ensure zero leftover `.part` files remain in `tmp_dir`.
         let leftover_parts: Vec<_> = std::fs::read_dir(&tmp_dir)
             .unwrap()
@@ -590,6 +749,9 @@ mod tests {
         let mut cd = Vec::new();
         for &(name, data, deflate) in entries {
             let local_off = body.len() as u32;
+            let mut crc_hasher = Crc::new();
+            crc_hasher.update(data);
+            let crc = crc_hasher.sum();
             let (method, payload): (u16, Vec<u8>) = if deflate {
                 let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
                 enc.write_all(data).unwrap();
@@ -604,7 +766,7 @@ mod tests {
             body.extend_from_slice(&0u16.to_le_bytes());
             body.extend_from_slice(&method.to_le_bytes());
             body.extend_from_slice(&0u32.to_le_bytes());
-            body.extend_from_slice(&0u32.to_le_bytes());
+            body.extend_from_slice(&crc.to_le_bytes());
             body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
             body.extend_from_slice(&(data.len() as u32).to_le_bytes());
             body.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
@@ -619,7 +781,7 @@ mod tests {
             cd.extend_from_slice(&0u16.to_le_bytes());
             cd.extend_from_slice(&method.to_le_bytes());
             cd.extend_from_slice(&0u32.to_le_bytes());
-            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
             cd.extend_from_slice(&(payload.len() as u32).to_le_bytes());
             cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
             cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
@@ -673,6 +835,53 @@ mod tests {
         assert_eq!(installed.parent(), Some(tmp_dir.as_path()));
         assert!(tmp_dir.join("ggml-base.dll").is_file());
         assert!(!tmp_dir.join("whisper-cli-bundle.zip").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_extract_zip_rejects_corrupted_crc_and_oversized_entry() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "snipmux_zip_sec_test_{}_{}",
+            std::process::id(),
+            DOWNLOAD_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+
+        // 1. Corrupted CRC-32 in central directory must fail.
+        let mut bad_crc_zip = build_test_zip(&[("payload.bin", b"hello world", true)]);
+        let cd_pos = bad_crc_zip
+            .windows(4)
+            .position(|w| w == b"PK\x01\x02")
+            .unwrap();
+        bad_crc_zip[cd_pos + 16] ^= 0xFF;
+        let err = extract_zip_flat_to_dir(&bad_crc_zip, &tmp_dir).unwrap_err();
+        assert!(
+            err.to_string().contains("CRC-32 mismatch"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Declared uncompressed size above MAX_ZIP_ENTRY_BYTES (zip bomb header) must fail immediately.
+        let mut bomb_zip = build_test_zip(&[("bomb.bin", b"tiny", true)]);
+        let cd_pos2 = bomb_zip
+            .windows(4)
+            .position(|w| w == b"PK\x01\x02")
+            .unwrap();
+        let huge = (MAX_ZIP_ENTRY_BYTES as u32) + 1024;
+        bomb_zip[cd_pos2 + 24..cd_pos2 + 28].copy_from_slice(&huge.to_le_bytes());
+        let err2 = extract_zip_flat_to_dir(&bomb_zip, &tmp_dir).unwrap_err();
+        assert!(
+            err2.to_string().contains("exceeds maximum allowed size"),
+            "unexpected error: {err2}"
+        );
+
+        // 3. Allowed release URL host validation.
+        assert!(is_allowed_whisper_release_url(WHISPER_WIN_X64_FALLBACK));
+        assert!(!is_allowed_whisper_release_url(
+            "https://evil.example.com/whisper.zip"
+        ));
+        assert!(!is_allowed_whisper_release_url(
+            "http://github.com/ggml-org/whisper.cpp/x.zip"
+        ));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

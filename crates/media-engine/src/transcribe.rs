@@ -5,10 +5,11 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, watch};
 
 static TRANSCRIBE_COUNTER: AtomicU64 = AtomicU64::new(1);
+const MAX_WHISPER_STDERR_LINE_BYTES: usize = 4_096;
 
 struct TempDirGuard(PathBuf);
 
@@ -306,6 +307,109 @@ pub async fn extract_whisper_wav_16k(
     Ok(())
 }
 
+/// Runs `whisper-cli` with streaming `\r`/`\n` stderr progress parsing and full cancellation support.
+#[allow(clippy::too_many_arguments)]
+async fn run_whisper_cli_streaming(
+    cli_path: &Path,
+    model_path: &Path,
+    wav_path: &Path,
+    language: &str,
+    out_prefix: &Path,
+    use_gpu: bool,
+    with_ojf: bool,
+    progress_tx: &mpsc::UnboundedSender<TranscribeProgress>,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<(std::process::ExitStatus, String), MediaEngineError> {
+    if *cancel_rx.borrow() {
+        return Err(MediaEngineError::Cancelled);
+    }
+
+    let mut cmd = configure_command(cli_path);
+    cmd.arg("-m").arg(model_path).arg("-f").arg(wav_path);
+    if with_ojf {
+        cmd.args(["-l", language, "-osrt", "-ojf", "-pp", "-of"]);
+    } else {
+        cmd.args(["-l", language, "-osrt", "-pp", "-of"]);
+    }
+    cmd.arg(out_prefix);
+    if !use_gpu {
+        cmd.arg("-ng");
+    }
+    cmd.stdout(Stdio::null()).stderr(Stdio::piped());
+
+    let mut child = cmd.spawn()?;
+    let mut err_lines: VecDeque<String> = VecDeque::with_capacity(16);
+
+    let mut process_line = |raw: &[u8]| {
+        let trimmed = String::from_utf8_lossy(raw).trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(pct) = parse_whisper_progress_percent(&trimmed) {
+            let _ = progress_tx.send(TranscribeProgress {
+                fraction: (0.2 + 0.78 * (pct / 100.0)).clamp(0.2, 0.98),
+                status: format!("Transcribing locally... {pct:.0}%"),
+            });
+        } else {
+            if err_lines.len() >= 15 {
+                err_lines.pop_front();
+            }
+            err_lines.push_back(trimmed);
+        }
+    };
+
+    if let Some(mut stderr) = child.stderr.take() {
+        let mut chunk = [0u8; 1024];
+        let mut line_buf = Vec::<u8>::with_capacity(256);
+        let mut cancel_open = true;
+
+        loop {
+            tokio::select! {
+                biased;
+                changed = cancel_rx.changed(), if cancel_open => {
+                    match changed {
+                        Ok(()) if *cancel_rx.borrow() => {
+                            drop(stderr);
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            return Err(MediaEngineError::Cancelled);
+                        }
+                        Ok(()) => {}
+                        Err(_) => cancel_open = false,
+                    }
+                }
+                read_res = stderr.read(&mut chunk) => {
+                    match read_res? {
+                        0 => {
+                            if !line_buf.is_empty() {
+                                process_line(&line_buf);
+                                line_buf.clear();
+                            }
+                            break;
+                        }
+                        n => {
+                            for &b in &chunk[..n] {
+                                if b == b'\n' || b == b'\r' {
+                                    if !line_buf.is_empty() {
+                                        process_line(&line_buf);
+                                        line_buf.clear();
+                                    }
+                                } else if line_buf.len() < MAX_WHISPER_STDERR_LINE_BYTES {
+                                    line_buf.push(b);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let status = child.wait().await?;
+    let joined = err_lines.into_iter().collect::<Vec<_>>().join(" | ");
+    Ok((status, joined))
+}
+
 /// Runs local offline Whisper transcription (via compiled `--features whisper-vulkan` in-process
 /// `whisper-rs` when enabled, or auto-discovered `whisper-cli` sidecar binary).
 pub async fn run_whisper_transcription(
@@ -361,10 +465,14 @@ pub async fn run_whisper_transcription(
 
     #[cfg(feature = "whisper")]
     if use_in_process {
-        return run_in_process_whisper_rs(&wav_path, &req, &progress_tx).await;
+        return run_in_process_whisper_rs(&wav_path, &req, &progress_tx, cancel_rx).await;
     }
 
-    let cli_path = cli_path_opt.expect("verified whisper-cli above");
+    let Some(cli_path) = cli_path_opt else {
+        return Err(MediaEngineError::Internal(
+            "whisper-cli path missing despite non-in-process mode".into(),
+        ));
+    };
     let language = if req.language.trim().is_empty() {
         "auto"
     } else {
@@ -381,95 +489,41 @@ pub async fn run_whisper_transcription(
         },
     });
 
-    let mut cmd = configure_command(&cli_path);
-    cmd.arg("-m")
-        .arg(&req.model_path)
-        .arg("-f")
-        .arg(&wav_path)
-        .args(["-l", language, "-osrt", "-ojf", "-pp", "-of"])
-        .arg(&out_prefix);
-    if !req.use_gpu {
-        cmd.arg("-ng");
-    }
-    cmd.stdout(Stdio::null()).stderr(Stdio::piped());
+    let (status, joined) = run_whisper_cli_streaming(
+        &cli_path,
+        &req.model_path,
+        &wav_path,
+        language,
+        &out_prefix,
+        req.use_gpu,
+        true,
+        &progress_tx,
+        &mut cancel_rx,
+    )
+    .await?;
 
-    let mut child = cmd.spawn()?;
-    let mut err_lines: VecDeque<String> = VecDeque::with_capacity(16);
-
-    if let Some(stderr) = child.stderr.take() {
-        let mut reader = BufReader::new(stderr);
-        let mut raw_line = Vec::<u8>::with_capacity(256);
-        let mut cancel_open = true;
-
-        loop {
-            raw_line.clear();
-            tokio::select! {
-                biased;
-                changed = cancel_rx.changed(), if cancel_open => {
-                    match changed {
-                        Ok(()) if *cancel_rx.borrow() => {
-                            let _ = child.kill().await;
-                            let _ = child.wait().await;
-                            return Err(MediaEngineError::Cancelled);
-                        }
-                        Ok(()) => {}
-                        Err(_) => cancel_open = false,
-                    }
-                }
-                read_res = reader.read_until(b'\n', &mut raw_line) => {
-                    match read_res? {
-                        0 => break,
-                        _ => {
-                            let chunk = String::from_utf8_lossy(&raw_line);
-                            for seg in chunk.split(['\r', '\n']) {
-                                let trimmed = seg.trim();
-                                if trimmed.is_empty() {
-                                    continue;
-                                }
-                                if let Some(pct) = parse_whisper_progress_percent(trimmed) {
-                                    let _ = progress_tx.send(TranscribeProgress {
-                                        fraction: (0.2 + 0.78 * (pct / 100.0)).clamp(0.2, 0.98),
-                                        status: format!("Transcribing locally... {pct:.0}%"),
-                                    });
-                                } else {
-                                    if err_lines.len() >= 15 {
-                                        err_lines.pop_front();
-                                    }
-                                    err_lines.push_back(trimmed.to_string());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let status = child.wait().await?;
     if !status.success() {
-        // Fallback for older whisper-cli builds that do not recognize `-ojf`.
-        let joined = err_lines.into_iter().collect::<Vec<_>>().join(" | ");
-        let looks_like_ojf_unsupported =
-            joined.contains("-ojf") || joined.contains("unknown argument");
+        // Fallback for older whisper-cli builds that do not recognize `-ojf`,
+        // using the exact same cancellable streaming runner so cancel & progress keep working.
+        let looks_like_ojf_unsupported = joined.contains("-ojf")
+            || (joined.contains("unknown argument") && !joined.contains("-ng"));
         if looks_like_ojf_unsupported {
-            let mut retry = configure_command(&cli_path);
-            retry
-                .arg("-m")
-                .arg(&req.model_path)
-                .arg("-f")
-                .arg(&wav_path)
-                .args(["-l", language, "-osrt", "-pp", "-of"])
-                .arg(&out_prefix);
-            if !req.use_gpu {
-                retry.arg("-ng");
-            }
-            let retry_out = retry.output().await?;
-            if !retry_out.status.success() {
+            let (retry_status, retry_err) = run_whisper_cli_streaming(
+                &cli_path,
+                &req.model_path,
+                &wav_path,
+                language,
+                &out_prefix,
+                req.use_gpu,
+                false,
+                &progress_tx,
+                &mut cancel_rx,
+            )
+            .await?;
+            if !retry_status.success() {
                 return Err(MediaEngineError::ProcessFailed {
                     tool: "whisper-cli",
-                    message: String::from_utf8_lossy(&retry_out.stderr)
-                        .trim()
-                        .to_string(),
+                    message: retry_err,
                 });
             }
         } else {
@@ -536,9 +590,16 @@ async fn run_in_process_whisper_rs(
     wav_path: &Path,
     req: &TranscribeRequest,
     progress_tx: &mpsc::UnboundedSender<TranscribeProgress>,
+    mut cancel_rx: watch::Receiver<bool>,
 ) -> Result<SubtitleTrack, MediaEngineError> {
     use media_core::{SubtitleFormat, TimestampUs};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
     use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
+
+    if *cancel_rx.borrow() {
+        return Err(MediaEngineError::Cancelled);
+    }
 
     let wav_bytes = tokio::fs::read(wav_path).await?;
     let model_path = req.model_path.clone();
@@ -549,13 +610,32 @@ async fn run_in_process_whisper_rs(
     };
     let use_gpu = req.use_gpu;
     let tx = progress_tx.clone();
+    let aborted = Arc::new(AtomicBool::new(*cancel_rx.borrow()));
+    let aborted_watcher = aborted.clone();
+    let watcher = tokio::spawn(async move {
+        while cancel_rx.changed().await.is_ok() {
+            if *cancel_rx.borrow() {
+                aborted_watcher.store(true, Ordering::Release);
+                break;
+            }
+        }
+    });
 
-    tokio::task::spawn_blocking(move || {
-        let pcm_bytes = extract_wav_data_chunk(&wav_bytes);
-        let samples: Vec<f32> = pcm_bytes
-            .chunks_exact(2)
-            .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
-            .collect();
+    let aborted_worker = aborted.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let samples: Vec<f32> = {
+            let pcm_bytes = extract_wav_data_chunk(&wav_bytes);
+            pcm_bytes
+                .chunks_exact(2)
+                .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+                .collect()
+        };
+        // Release raw 16-bit WAV buffer before allocating Whisper model tensors (~33-50% RAM savings).
+        drop(wav_bytes);
+
+        if aborted_worker.load(Ordering::Acquire) {
+            return Err(MediaEngineError::Cancelled);
+        }
 
         let _ = tx.send(TranscribeProgress {
             fraction: 0.25,
@@ -582,13 +662,28 @@ async fn run_in_process_whisper_rs(
         params.set_print_realtime(false);
         params.set_print_timestamps(true);
 
+        let abort_cb_flag = aborted_worker.clone();
+        params.set_abort_callback_safe(move || abort_cb_flag.load(Ordering::Acquire));
+
+        let prog_tx = tx.clone();
+        params.set_progress_callback_safe(move |pct: i32| {
+            let p = (pct as f32).clamp(0.0, 100.0);
+            let _ = prog_tx.send(TranscribeProgress {
+                fraction: (0.35 + 0.63 * (p / 100.0)).clamp(0.35, 0.98),
+                status: format!("Transcribing locally... {p:.0}%"),
+            });
+        });
+
         let _ = tx.send(TranscribeProgress {
-            fraction: 0.4,
+            fraction: 0.35,
             status: "Running local Whisper inference...".into(),
         });
 
-        state
-            .full(params, &samples)
+        let full_res = state.full(params, &samples);
+        if aborted_worker.load(Ordering::Acquire) {
+            return Err(MediaEngineError::Cancelled);
+        }
+        full_res
             .map_err(|e| MediaEngineError::Internal(format!("whisper-rs inference failed: {e}")))?;
 
         let n = state.full_n_segments().unwrap_or(0);
@@ -603,8 +698,12 @@ async fn run_in_process_whisper_rs(
             }
             let t0_cs = state.full_get_segment_t0(i).unwrap_or(0);
             let t1_cs = state.full_get_segment_t1(i).unwrap_or(0);
-            let start = TimestampUs((t0_cs * 10_000).max(0));
-            let end = TimestampUs((t1_cs * 10_000).max(start.0 + 100_000));
+            let start = TimestampUs(t0_cs.saturating_mul(10_000).max(0));
+            let end = TimestampUs(
+                t1_cs
+                    .saturating_mul(10_000)
+                    .max(start.0.saturating_add(100_000)),
+            );
             let _ = track.add_cue(start, end, trimmed);
         }
 
@@ -615,7 +714,10 @@ async fn run_in_process_whisper_rs(
         Ok(track)
     })
     .await
-    .map_err(|e| MediaEngineError::Internal(format!("whisper worker panicked: {e}")))?
+    .map_err(|e| MediaEngineError::Internal(format!("whisper worker panicked: {e}")))?;
+
+    watcher.abort();
+    res
 }
 
 fn parse_whisper_progress_percent(line: &str) -> Option<f32> {

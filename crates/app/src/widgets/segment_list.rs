@@ -3,7 +3,12 @@ use crate::theme;
 use crate::widgets::hint;
 use iced::widget::{button, checkbox, column, container, row, rule, scrollable, text, text_input};
 use iced::{Alignment, Element, Font, Length};
-use media_core::{CutList, CutMode, KeyframeIndex, SilenceConfig, SnapMode, TimestampUs};
+use media_core::{CutList, CutMode, EffectiveSegment, KeyframeIndex, SilenceConfig, TimestampUs};
+use std::collections::HashSet;
+
+const SEGMENT_ROW_HEIGHT: f32 = 64.0;
+const SEGMENT_ROW_GAP: f32 = 6.0;
+const SEGMENT_VIRTUAL_THRESHOLD: usize = 40;
 
 #[derive(Debug, Clone)]
 pub enum SegmentAction {
@@ -28,12 +33,14 @@ pub enum SegmentAction {
     SplitByDurationSecs(u64),
     SplitIntoNParts(usize),
     SplitByMaxSizeMb(u64),
+    ScrollList { offset_y: f32, viewport_height: f32 },
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn view<'a, Message: Clone + 'a>(
     cut_list: &'a CutList,
     keyframes: &'a KeyframeIndex,
+    effective: &'a [EffectiveSegment],
     cut_mode: CutMode,
     chapter_count: usize,
     has_video: bool,
@@ -41,17 +48,23 @@ pub fn view<'a, Message: Clone + 'a>(
     detect_busy: bool,
     silence_cfg: SilenceConfig,
     renaming: Option<(u64, &'a str)>,
+    scroll_offset_y: f32,
+    viewport_height: f32,
     on_action: impl Fn(SegmentAction) -> Message + Copy + 'a,
 ) -> Element<'a, Message> {
-    let snap_for_preview = match cut_mode {
-        CutMode::KeyframeSnap(s) => s,
-        CutMode::SmartCut => SnapMode::Exact,
-    };
-    let effective = cut_list.effective_cut_ranges(keyframes, snap_for_preview);
     let enabled_count = effective.len();
     let total_kept_us: i64 = effective.iter().map(|e| e.effective_duration().0).sum();
     let active_id = cut_list.active_segment_id();
     let can_delete = cut_list.segments().len() > 1;
+    let warn_ids: HashSet<u64> = if cut_mode != CutMode::SmartCut {
+        effective
+            .iter()
+            .filter(|e| e.requires_keyframe_warning)
+            .map(|e| e.source_id)
+            .collect()
+    } else {
+        HashSet::new()
+    };
 
     let header = row![
         text("SEGMENTS")
@@ -285,16 +298,35 @@ pub fn view<'a, Message: Clone + 'a>(
     .spacing(3)
     .align_y(Alignment::Center);
 
-    let mut list = column![].spacing(6);
-    let total_segs = cut_list.segments().len();
-    for (idx, seg) in cut_list.segments().iter().enumerate() {
-        let can_move_up = total_segs > 1 && idx > 0;
-        let can_move_down = total_segs > 1 && idx + 1 < total_segs;
+    let mut list = column![].spacing(SEGMENT_ROW_GAP);
+    let all_segs = cut_list.segments();
+    let total_segs = all_segs.len();
+    let virtualize = total_segs > SEGMENT_VIRTUAL_THRESHOLD;
+    let row_stride = SEGMENT_ROW_HEIGHT + SEGMENT_ROW_GAP;
+    let (start_idx, end_idx) = if virtualize {
+        let vp_h = viewport_height.max(360.0);
+        let start = ((scroll_offset_y.max(0.0) / row_stride).floor() as usize)
+            .saturating_sub(6)
+            .min(total_segs.saturating_sub(1));
+        let count = ((vp_h / row_stride).ceil() as usize + 14).max(20);
+        (start, (start + count).min(total_segs))
+    } else {
+        (0, total_segs)
+    };
+
+    if virtualize && start_idx > 0 {
+        let top_h = (start_idx as f32 * row_stride - SEGMENT_ROW_GAP).max(0.0);
+        if top_h > 0.0 {
+            list = list.push(container(text("")).height(Length::Fixed(top_h)));
+        }
+    }
+
+    for (idx, seg) in all_segs[start_idx..end_idx].iter().enumerate() {
+        let abs_idx = start_idx + idx;
+        let can_move_up = total_segs > 1 && abs_idx > 0;
+        let can_move_down = total_segs > 1 && abs_idx + 1 < total_segs;
         let is_active = Some(seg.id) == active_id;
-        let eff = effective.iter().find(|e| e.source_id == seg.id);
-        let warn_keyframe = seg.enabled
-            && cut_mode != CutMode::SmartCut
-            && eff.is_some_and(|e| e.requires_keyframe_warning);
+        let warn_keyframe = seg.enabled && warn_ids.contains(&seg.id);
         let smart_edge = seg.enabled
             && cut_mode == CutMode::SmartCut
             && !keyframes.is_empty()
@@ -359,26 +391,16 @@ pub fn view<'a, Message: Clone + 'a>(
             }
             title_content = title_content.push(container(text("")).width(Length::Fill));
 
-            let title_btn = hint::tip_left(
-                button(title_content)
-                    .padding([2, 4])
-                    .width(Length::Fill)
-                    .style(theme::ghost_button)
-                    .on_press(on_action(SegmentAction::Select(id))),
-                "Select & Jump to Clip",
-                "Click to select and jump to clip start. Double-click to zoom timeline to this clip's duration.",
-                None,
-            );
+            let title_btn = button(title_content)
+                .padding([2, 4])
+                .width(Length::Fill)
+                .style(theme::ghost_button)
+                .on_press(on_action(SegmentAction::Select(id)));
 
-            let rename_btn = hint::tip_left(
-                button(icons::icon(icons::EDIT, 12.0, theme::TEXT_MUTED))
-                    .padding([4, 5])
-                    .style(theme::ghost_button)
-                    .on_press(on_action(SegmentAction::StartRename(id))),
-                "Rename Clip",
-                "Give this clip a custom name (used in separate-clip exports).",
-                None,
-            );
+            let rename_btn = button(icons::icon(icons::EDIT, 12.0, theme::TEXT_MUTED))
+                .padding([4, 5])
+                .style(theme::ghost_button)
+                .on_press(on_action(SegmentAction::StartRename(id)));
 
             let mut del_btn = button(icons::icon(
                 icons::CLOSE,
@@ -394,23 +416,12 @@ pub fn view<'a, Message: Clone + 'a>(
             if can_delete {
                 del_btn = del_btn.on_press(on_action(SegmentAction::Delete(id)));
             }
-            let del_btn = hint::tip_left(
-                del_btn,
-                "Delete Clip",
-                "Remove this clip from the cut list (at least 1 clip must remain).",
-                None,
-            );
 
             let mut row_items = row![
-                hint::tip_left(
-                    checkbox(seg.enabled)
-                        .on_toggle(move |_| on_action(SegmentAction::Toggle(id)))
-                        .size(14)
-                        .style(theme::studio_checkbox),
-                    "Keep / Cut Clip",
-                    "Checked clips are kept in the exported video; unchecked clips are cut out.",
-                    None,
-                ),
+                checkbox(seg.enabled)
+                    .on_toggle(move |_| on_action(SegmentAction::Toggle(id)))
+                    .size(14)
+                    .style(theme::studio_checkbox),
                 title_btn,
             ]
             .spacing(2)
@@ -418,7 +429,7 @@ pub fn view<'a, Message: Clone + 'a>(
 
             if total_segs > 1 {
                 row_items = row_items
-                    .push(hint::tip_left(
+                    .push(
                         button(text("↑").size(11).font(theme::FONT_MONO_SEMIBOLD).color(
                             if can_move_up {
                                 theme::TEXT_SECONDARY
@@ -429,11 +440,8 @@ pub fn view<'a, Message: Clone + 'a>(
                         .padding([2, 4])
                         .style(theme::ghost_button)
                         .on_press_maybe(can_move_up.then(|| on_action(SegmentAction::MoveUp(id)))),
-                        "Move Clip Earlier",
-                        "Reorder this clip earlier in the merged export sequence (non-linear assembly).",
-                        None,
-                    ))
-                    .push(hint::tip_left(
+                    )
+                    .push(
                         button(text("↓").size(11).font(theme::FONT_MONO_SEMIBOLD).color(
                             if can_move_down {
                                 theme::TEXT_SECONDARY
@@ -446,10 +454,7 @@ pub fn view<'a, Message: Clone + 'a>(
                         .on_press_maybe(
                             can_move_down.then(|| on_action(SegmentAction::MoveDown(id))),
                         ),
-                        "Move Clip Later",
-                        "Reorder this clip later in the merged export sequence (non-linear assembly).",
-                        None,
-                    ));
+                    );
             }
 
             row_items.push(rename_btn).push(del_btn).into()
@@ -497,7 +502,7 @@ pub fn view<'a, Message: Clone + 'a>(
 
         let rail = container(text(""))
             .width(Length::Fixed(3.0))
-            .height(Length::Fixed(38.0))
+            .height(Length::Fixed(if is_renaming { 46.0 } else { 40.0 }))
             .style(theme::accent_rail(rail_color));
 
         let card_inner = row![
@@ -509,12 +514,22 @@ pub fn view<'a, Message: Clone + 'a>(
         .spacing(8)
         .align_y(Alignment::Center);
 
-        let card = container(card_inner)
+        let mut card = container(card_inner)
             .padding([7, 8])
             .width(Length::Fill)
             .style(theme::flat_row_card(is_active, seg.enabled));
+        if virtualize && !is_renaming {
+            card = card.height(Length::Fixed(SEGMENT_ROW_HEIGHT));
+        }
 
         list = list.push(card);
+    }
+
+    if virtualize && end_idx < total_segs {
+        let bot_h = ((total_segs - end_idx) as f32 * row_stride - SEGMENT_ROW_GAP).max(0.0);
+        if bot_h > 0.0 {
+            list = list.push(container(text("")).height(Length::Fixed(bot_h)));
+        }
     }
 
     container(
@@ -528,6 +543,12 @@ pub fn view<'a, Message: Clone + 'a>(
             rule::horizontal(1).style(theme::hairline_rule),
             scrollable(list)
                 .height(Length::Fill)
+                .on_scroll(move |vp| {
+                    on_action(SegmentAction::ScrollList {
+                        offset_y: vp.absolute_offset().y,
+                        viewport_height: vp.bounds().height,
+                    })
+                })
                 .style(theme::studio_scrollable),
         ]
         .spacing(8),

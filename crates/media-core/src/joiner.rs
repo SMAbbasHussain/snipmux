@@ -49,7 +49,9 @@ pub struct JoinCompatibility {
 
 /// Validates stream-copy concat compatibility across all queued items relative to item #1.
 pub fn validate_join_compatibility(items: &[JoinItem]) -> JoinCompatibility {
-    let total_us: i64 = items.iter().map(|i| i.duration.0.max(0)).sum();
+    let total_us: i64 = items
+        .iter()
+        .fold(0i64, |acc, i| acc.saturating_add(i.duration.0.max(0)));
     let total_duration = TimestampUs(total_us);
     if items.len() < 2 {
         return JoinCompatibility {
@@ -101,6 +103,13 @@ pub fn validate_join_compatibility(items: &[JoinItem]) -> JoinCompatibility {
                 first.sample_rate.unwrap_or(0),
             ));
         }
+        if item.channels.is_some() && first.channels.is_some() && item.channels != first.channels {
+            warnings.push(format!(
+                "Clip #{n} audio channels ({}) differs from #1 ({})",
+                item.channels.unwrap_or(0),
+                first.channels.unwrap_or(0),
+            ));
+        }
     }
 
     JoinCompatibility {
@@ -144,8 +153,28 @@ mod tests {
         assert_eq!(ok.total_duration, TimestampUs::from_millis(4_000));
 
         let c = mk_item("c.mp4", "hevc", (1280, 720), 44_100);
-        let bad = validate_join_compatibility(&[a, c]);
+        let bad = validate_join_compatibility(&[a.clone(), c]);
         assert!(!bad.lossless_compatible);
         assert!(bad.warnings.len() >= 3);
+
+        // Channel mismatch (mono vs stereo) must disable lossless copy compatibility.
+        let mut mono = mk_item("mono.mp4", "h264", (1920, 1080), 48_000);
+        mono.channels = Some(1);
+        let ch_mismatch = validate_join_compatibility(&[a, mono]);
+        assert!(!ch_mismatch.lossless_compatible);
+        assert!(
+            ch_mismatch
+                .warnings
+                .iter()
+                .any(|w| w.contains("audio channels"))
+        );
+
+        // Extreme durations saturate cleanly without overflow.
+        let mut huge1 = mk_item("h1.mp4", "h264", (1920, 1080), 48_000);
+        huge1.duration = TimestampUs(i64::MAX - 10);
+        let mut huge2 = mk_item("h2.mp4", "h264", (1920, 1080), 48_000);
+        huge2.duration = TimestampUs(1_000);
+        let sat = validate_join_compatibility(&[huge1, huge2]);
+        assert_eq!(sat.total_duration, TimestampUs(i64::MAX));
     }
 }

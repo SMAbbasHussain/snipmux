@@ -2,8 +2,10 @@ use crate::subtitle::CaptionStylePreset;
 use crate::timeline::CutMode;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const MAX_RECENT_FILES: usize = 8;
+static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Persistent cross-session user preferences stored as lightweight JSON in the platform config directory.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -116,11 +118,34 @@ impl AppPreferences {
         }
         let body = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, body.as_bytes())?;
+        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let base_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("prefs.json");
+        let tmp = path.with_file_name(format!("{base_name}.{}.{seq}.tmp", std::process::id()));
+        if let Err(err) = std::fs::write(&tmp, body.as_bytes()) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
         if std::fs::rename(&tmp, path).is_err() {
-            let _ = std::fs::remove_file(path);
-            std::fs::rename(&tmp, path)?;
+            // Back up existing file before swapping so a transient lock never deletes prefs.
+            let bak = path.with_file_name(format!("{base_name}.{}.{seq}.bak", std::process::id()));
+            let backed_up = path.exists() && std::fs::rename(path, &bak).is_ok();
+            match std::fs::rename(&tmp, path) {
+                Ok(()) => {
+                    if backed_up {
+                        let _ = std::fs::remove_file(&bak);
+                    }
+                }
+                Err(err) => {
+                    if backed_up {
+                        let _ = std::fs::rename(&bak, path);
+                    }
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(err);
+                }
+            }
         }
         Ok(())
     }
@@ -133,9 +158,7 @@ impl AppPreferences {
         self.recent_files.retain(|existing| {
             #[cfg(windows)]
             {
-                !existing
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(&path.to_string_lossy())
+                !paths_eq_windows(existing, &path)
             }
             #[cfg(not(windows))]
             {
@@ -149,6 +172,28 @@ impl AppPreferences {
     pub fn clear_recent(&mut self) {
         self.recent_files.clear();
     }
+}
+
+#[cfg(windows)]
+fn paths_eq_windows(a: &Path, b: &Path) -> bool {
+    let sa = a.to_string_lossy();
+    let sb = b.to_string_lossy();
+    if sa.len() != sb.len() {
+        return false;
+    }
+    sa.bytes().zip(sb.bytes()).all(|(ba, bb)| {
+        let na = if ba == b'/' {
+            b'\\'
+        } else {
+            ba.to_ascii_lowercase()
+        };
+        let nb = if bb == b'/' {
+            b'\\'
+        } else {
+            bb.to_ascii_lowercase()
+        };
+        na == nb
+    })
 }
 
 #[cfg(test)]

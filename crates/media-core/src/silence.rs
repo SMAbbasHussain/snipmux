@@ -45,13 +45,26 @@ pub fn detect_silences_from_pyramid(
     }
 
     let threshold = config.threshold_linear();
+    // Precompute exact integer peak threshold matching `bucket.peak_abs_f32() <= threshold`.
+    let mut threshold_amp: u32 = ((threshold * i16::MAX as f32).clamp(0.0, i16::MAX as f32)) as u32;
+    while threshold_amp <= i16::MAX as u32
+        && ((threshold_amp + 1) as f32 / i16::MAX as f32) <= threshold
+    {
+        threshold_amp += 1;
+    }
+    while threshold_amp > 0 && (threshold_amp as f32 / i16::MAX as f32) > threshold {
+        threshold_amp -= 1;
+    }
     let bucket_us = pyramid.level0_bucket_us();
     let min_silence_us = config.min_silence.0.max(1);
     let mut silences = Vec::new();
     let mut run_start_idx: Option<usize> = None;
 
     for (idx, bucket) in buckets.iter().enumerate() {
-        let is_silent = bucket.peak_abs_f32() <= threshold;
+        let peak_amp = (bucket.min as i32)
+            .unsigned_abs()
+            .max((bucket.max as i32).unsigned_abs());
+        let is_silent = peak_amp <= threshold_amp;
         match (is_silent, run_start_idx) {
             (true, None) => run_start_idx = Some(idx),
             (false, Some(start_idx)) => {
@@ -102,39 +115,13 @@ pub fn non_silent_ranges(
     let mut sorted = silences.to_vec();
     sorted.sort_by_key(|r| r.start);
 
-    // Invert silence gaps into raw audible spans.
-    let mut raw_keep: Vec<TimeRange> = Vec::new();
-    let mut cursor = TimestampUs::ZERO;
-    for s in sorted {
-        let s_start = s.start.clamp(TimestampUs::ZERO, total_duration);
-        let s_end = s.end.clamp(TimestampUs::ZERO, total_duration);
-        if s_end <= s_start {
-            continue;
-        }
-        if s_start > cursor {
-            raw_keep.push(TimeRange {
-                start: cursor,
-                end: s_start,
-            });
-        }
-        if s_end > cursor {
-            cursor = s_end;
-        }
-    }
-    if cursor < total_duration {
-        raw_keep.push(TimeRange {
-            start: cursor,
-            end: total_duration,
-        });
-    }
-
-    // Apply padding and merge overlapping ranges.
-    let mut merged: Vec<TimeRange> = Vec::with_capacity(raw_keep.len());
-    for range in raw_keep {
-        let padded_start = TimestampUs(range.start.0.saturating_sub(pad).max(0));
-        let padded_end = TimestampUs(range.end.0.saturating_add(pad).min(total_duration.0));
+    // Invert silence gaps into padded audible spans and merge overlaps in a single pass.
+    let mut merged: Vec<TimeRange> = Vec::with_capacity(sorted.len() + 1);
+    let mut push_padded = |start: TimestampUs, end: TimestampUs| {
+        let padded_start = TimestampUs(start.0.saturating_sub(pad).max(0));
+        let padded_end = TimestampUs(end.0.saturating_add(pad).min(total_duration.0));
         if padded_end <= padded_start {
-            continue;
+            return;
         }
         if let Some(last) = merged.last_mut()
             && padded_start <= last.end
@@ -146,6 +133,24 @@ pub fn non_silent_ranges(
                 end: padded_end,
             });
         }
+    };
+
+    let mut cursor = TimestampUs::ZERO;
+    for s in sorted {
+        let s_start = s.start.clamp(TimestampUs::ZERO, total_duration);
+        let s_end = s.end.clamp(TimestampUs::ZERO, total_duration);
+        if s_end <= s_start {
+            continue;
+        }
+        if s_start > cursor {
+            push_padded(cursor, s_start);
+        }
+        if s_end > cursor {
+            cursor = s_end;
+        }
+    }
+    if cursor < total_duration {
+        push_padded(cursor, total_duration);
     }
 
     merged
